@@ -53,13 +53,13 @@ export default function SatellitePanel({
     : `${(tleAge / 86400e3).toFixed(1)} 天`
 
   return (
-    <div className="panel">
-      <div className="panel-title">
+    <section className="panel" id="satellite" aria-labelledby="satellite-title">
+      <h2 id="satellite-title" className="panel-title">
         🛰 卫星追踪
         <span className={error || tleWarn ? 'badge demo' : 'badge live'}>
           {error ? '加载失败' : tleExpired ? 'TLE 已过期' : tleWarn ? 'TLE 非实时' : 'CelesTrak 实时'}
         </span>
-      </div>
+      </h2>
       {error && <div className="error-tip">TLE 加载失败:{error} · 将自动重试</div>}
       {!error && tleWarn && (
         <div className="error-tip">
@@ -90,10 +90,10 @@ export default function SatellitePanel({
         </div>
       </div>
 
-      <div className="section-title">
+      <h3 className="section-title">
         ⏱ 时间控制
         <span className="section-sub clock">{clock}</span>
-      </div>
+      </h3>
       <div className="control-row">
         <div className="seg">
           {SPEED_OPTIONS.map((s) => (
@@ -110,7 +110,7 @@ export default function SatellitePanel({
         <button className="speed-btn" onClick={resetTime} title="回到当前时间">⏮ 现在</button>
       </div>
 
-      <div className="section-title">星座分组</div>
+      <h3 className="section-title">星座分组</h3>
       <div className="group-grid">
         {Object.entries(GROUP_LABELS).map(([key, label]) => (
           <button
@@ -172,7 +172,7 @@ export default function SatellitePanel({
 
           {cat && (
             <div className="satcat-box">
-              <div className="section-title" style={{ margin: '10px 0 6px' }}>📋 档案(SATCAT)</div>
+              <h3 className="section-title" style={{ margin: '10px 0 6px' }}>📋 档案(SATCAT)</h3>
               <div className="flight-detail-grid">
                 {cat.owner && <div><i>所属</i>{cat.owner}</div>}
                 {cat.launch && <div><i>发射日期</i>{cat.launch}</div>}
@@ -193,10 +193,10 @@ export default function SatellitePanel({
         </div>
       )}
 
-      <div className="list-title">
+      <h3 className="list-title">
         卫星列表
         <span className="section-sub">{query ? `${filtered.length} 匹配` : `${total.toLocaleString()} 颗`}</span>
-      </div>
+      </h3>
       <div className="quake-list">
         {filtered.slice(0, 300).map((s) => (
           <div
@@ -216,9 +216,9 @@ export default function SatellitePanel({
         {!loading && !filtered.length && <div className="empty">{query ? '没有匹配的卫星' : '正在加载 TLE 数据…'}</div>}
       </div>
 
-      <div className="foot-note">
+      <footer className="foot-note">
         数据:CelesTrak NORAD GP(TLE,每 2h 刷新/构建快照,顶部显示纪元时效)+ SATCAT 档案 · SGP4 本地推算,卫星逐帧连续运动 · 时间可加速至 1000× · 3D 地球可拖拽/缩放/旋转,点任意卫星查看照片与档案
-      </div>
-    </div>
+      </footer>
+    </section>
   )
 }

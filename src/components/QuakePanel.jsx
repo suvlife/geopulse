@@ -31,11 +31,11 @@ export default function QuakePanel({ quakes, params, setParams, selected, onSele
   }, [quakes])
 
   return (
-    <div className="panel">
-      <div className="panel-title">
+    <section className="panel" id="quake" aria-labelledby="quake-title">
+      <h2 id="quake-title" className="panel-title">
         🌍 全球地震监测
         <span className="badge live">USGS 实时</span>
-      </div>
+      </h2>
 
       {error && <div className="error-tip">数据加载失败：{error}，将自动重试</div>}
 
@@ -120,7 +120,7 @@ export default function QuakePanel({ quakes, params, setParams, selected, onSele
         </div>
       )}
 
-      <div className="list-title">最新地震（点击定位）</div>
+      <h3 className="list-title">最新地震（点击定位）</h3>
       <div className="quake-list">
         {quakes.slice(0, 100).map((q) => (
           <div
@@ -139,6 +139,6 @@ export default function QuakePanel({ quakes, params, setParams, selected, onSele
         ))}
         {!loading && !quakes.length && <div className="empty">当前筛选条件下暂无地震记录</div>}
       </div>
-    </div>
+    </section>
   )
 }

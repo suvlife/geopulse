@@ -1,15 +1,38 @@
+# GeoPulse 响应头策略(Cloudflare Pages)
+#
+# 语法:以 # 开头的是注释;顶格、以 / 或 * 开头的是路径规则;其下缩进的 Name: value 是该规则的响应头。
+#       注意 /* 是路径规则而不是注释起点,块注释(/* … */)会被当成规则和响应头。
+# 匹配:所有命中的规则都会生效。为避免"同一响应头出现在多条规则时谁优先"的实现差异,
+#       /* 只放安全头,路径规则只放 Cache-Control,两者互不重叠。
+# 范围:_headers 只作用于本静态站的资源响应,不影响 Worker(geopulse-api.guofeng.me)。
+# 校验:node scripts/seo-report.mjs
+
 /*
+  Strict-Transport-Security: max-age=31536000; includeSubDomains
   X-Content-Type-Options: nosniff
   X-Frame-Options: SAMEORIGIN
   Referrer-Policy: strict-origin-when-cross-origin
-  Permissions-Policy: geolocation=(self), camera=(), microphone=(), payment=()
+  Permissions-Policy: accelerometer=(), camera=(), geolocation=(), gyroscope=(), magnetometer=(), microphone=(), payment=(), usb=()
+  Cross-Origin-Opener-Policy: same-origin
+  X-XSS-Protection: 0
+  Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https://upload.wikimedia.org https://*.planespotters.net https://rt0.map.gtimg.com https://rt1.map.gtimg.com https://rt2.map.gtimg.com https://rt3.map.gtimg.com https://basemaps.cartocdn.com https://server.arcgisonline.com https://webrd01.is.autonavi.com https://webrd02.is.autonavi.com https://webrd03.is.autonavi.com https://webrd04.is.autonavi.com; font-src 'self'; connect-src 'self' https://data.istrongcloud.com https://geopulse-api.guofeng.me wss://geopulse-api.guofeng.me https://earthquake.usgs.gov https://api.adsbdb.com https://rt0.map.gtimg.com https://rt1.map.gtimg.com https://rt2.map.gtimg.com https://rt3.map.gtimg.com https://basemaps.cartocdn.com https://server.arcgisonline.com https://webrd01.is.autonavi.com https://webrd02.is.autonavi.com https://webrd03.is.autonavi.com https://webrd04.is.autonavi.com; worker-src 'self' blob:; manifest-src 'self'; object-src 'none'; frame-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'self'; upgrade-insecure-requests
 
-# 卫星快照约 9MB,允许浏览器短期复用;文件每 6 小时由 CI 重建
-/data/*
-  Cache-Control: public, max-age=3600
-
-/assets/*
-  Cache-Control: public, max-age=31536000, immutable
+# 文档入口:每次访问都向边缘验证,发版后立刻拿到新的资源清单
+# 首页("/")与 "/index.html" 各写一条:文档未说明 /index.html 规则是否覆盖 "/",两条都写最稳妥
+/
+  Cache-Control: public, max-age=0, must-revalidate
 
 /index.html
   Cache-Control: public, max-age=0, must-revalidate
+
+# Vite 产物:文件名带内容哈希,内容不变则 URL 不变,可永久缓存
+/assets/*
+  Cache-Control: public, max-age=31536000, immutable
+
+# 卫星快照(active.tle / satcat.csv,合计约 9MB):无哈希,CI 每 6 小时重建
+# 1 小时内直接复用;过期后先返回旧副本再后台刷新,避免大文件阻塞卫星页
+# X-Robots-Tag: noindex 只阻止这些原始数据文件进入索引,不影响抓取与渲染
+# (robots.txt 不能 Disallow /data/,否则搜索引擎渲染页面时拿不到数据)
+/data/*
+  Cache-Control: public, max-age=3600, stale-while-revalidate=3600
+  X-Robots-Tag: noindex

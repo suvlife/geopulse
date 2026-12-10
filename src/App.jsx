@@ -30,6 +30,21 @@ const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => (
   { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]
 ))
 
+// 模式 id 既是导航锚点(#typhoon …),也是对应面板 section 的 id
+const MODES = [
+  { id: 'typhoon', label: '🌀 台风' },
+  { id: 'quake', label: '🌍 地震' },
+  { id: 'flight', label: '✈️ 航班' },
+  { id: 'satellite', label: '🛰 卫星' },
+  { id: 'ship', label: '🚢 船舶' },
+]
+
+function modeFromHash() {
+  if (typeof window === 'undefined') return null
+  const id = window.location.hash.slice(1)
+  return MODES.some((m) => m.id === id) ? id : null
+}
+
 // 地图视野 → AIS 视野 bbox [w,s,e,n];全球视野返回 null(不过滤)
 function shipViewport(map) {
   const b = map.getBounds()
@@ -78,7 +93,7 @@ export default function App() {
   const mapRef = useRef(null)
   const overlayRef = useRef(null)
 
-  const [mode, setMode] = useState('typhoon')
+  const [mode, setMode] = useState(() => modeFromHash() || 'typhoon')
   const [now, setNow] = useState(Date.now())
   const isSatellite = mode === 'satellite'
 
@@ -183,6 +198,16 @@ export default function App() {
     appliedBasemapRef.current = basemapId
     map.setStyle(getBasemap(basemapId).style)
   }, [basemapId])
+
+  // 导航是锚点链接,模式跟随地址栏片段:可直达、刷新保留、支持浏览器前进/后退
+  useEffect(() => {
+    const onHashChange = () => {
+      const id = modeFromHash()
+      if (id) setMode(id) // 未知片段(其他页内锚点)不打断当前模式
+    }
+    window.addEventListener('hashchange', onHashChange)
+    return () => window.removeEventListener('hashchange', onHashChange)
+  }, [])
 
   // 倒计时/相对时间时钟
   useEffect(() => {
@@ -364,17 +389,22 @@ export default function App() {
   return (
     <div className="app">
       <header className="header">
-        <div className="brand">
+        <h1 className="brand">
           <span className="brand-logo">🌐</span>
           <span className="brand-name">GeoPulse</span>
           <span className="brand-sub">台风 · 地震 · 航班 · 卫星 · 船舶</span>
-        </div>
+        </h1>
         <nav className="tabs">
-          <button className={mode === 'typhoon' ? 'tab active' : 'tab'} onClick={() => setMode('typhoon')}>🌀 台风</button>
-          <button className={mode === 'quake' ? 'tab active' : 'tab'} onClick={() => setMode('quake')}>🌍 地震</button>
-          <button className={mode === 'flight' ? 'tab active' : 'tab'} onClick={() => setMode('flight')}>✈️ 航班</button>
-          <button className={mode === 'satellite' ? 'tab active' : 'tab'} onClick={() => setMode('satellite')}>🛰 卫星</button>
-          <button className={mode === 'ship' ? 'tab active' : 'tab'} onClick={() => setMode('ship')}>🚢 船舶</button>
+          {MODES.map((m) => (
+            <a
+              key={m.id}
+              href={`#${m.id}`}
+              className={mode === m.id ? 'tab active' : 'tab'}
+              aria-current={mode === m.id ? 'page' : undefined}
+            >
+              {m.label}
+            </a>
+          ))}
         </nav>
         <div className="header-right">
           {!isSatellite && (
@@ -395,7 +425,7 @@ export default function App() {
         </div>
       </header>
 
-      <div className="map-wrap">
+      <main className="map-wrap">
         {/* 地图常驻:卫星模式只隐藏,不卸载(卸载会让 MapLibre canvas 脱离 DOM,返回后白屏) */}
         <div ref={mapEl} className="map" style={{ visibility: isSatellite ? 'hidden' : 'visible' }} />
         {!mapReady && !isSatellite && <div className="map-loading"><span className="spinner" />底图加载中…</div>}
@@ -463,7 +493,7 @@ export default function App() {
           />
         )}
         <Legend mode={mode} colorBy={quakeParams.colorBy} />
-      </div>
+      </main>
     </div>
   )
 }

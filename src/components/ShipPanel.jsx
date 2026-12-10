@@ -30,13 +30,13 @@ export default function ShipPanel({
   }, [ships, query, visibleTypes, visibleCountries])
 
   return (
-    <div className="panel">
-      <div className="panel-title">
+    <section className="panel" id="ship" aria-labelledby="ship-title">
+      <h2 id="ship-title" className="panel-title">
         🚢 船舶追踪
         <span className={mode === 'live' ? 'badge live' : mode === 'connecting' ? 'badge demo' : 'badge demo'}>
           {mode === 'live' ? 'aisstream 实时' : mode === 'connecting' ? '连接中…' : '演示数据'}
         </span>
-      </div>
+      </h2>
       {error && <div className="error-tip">{error}</div>}
 
       <div className="stat-grid">
@@ -64,7 +64,7 @@ export default function ShipPanel({
         </div>
       )}
 
-      <div className="section-title">着色方式</div>
+      <h3 className="section-title">着色方式</h3>
       <div className="control-row">
         <div className="seg">
           {[['type', '按船型'], ['country', '按国籍'], ['speed', '按航速']].map(([k, l]) => (
@@ -73,7 +73,7 @@ export default function ShipPanel({
         </div>
       </div>
 
-      <div className="section-title">船型过滤</div>
+      <h3 className="section-title">船型过滤</h3>
       <div className="control-row wrap">
         {Object.entries(SHIP_TYPE_LABELS).map(([k, l]) => (
           <button
@@ -87,7 +87,7 @@ export default function ShipPanel({
         ))}
       </div>
 
-      <div className="section-title">国籍过滤(点击筛选,再点取消)</div>
+      <h3 className="section-title">国籍过滤(点击筛选,再点取消)</h3>
       <div className="control-row wrap">
         {stats.countries.map(([country, count]) => (
           <button
@@ -106,7 +106,7 @@ export default function ShipPanel({
 
       {mode === 'demo' && (
         <>
-          <div className="section-title">⏱ 模拟速度 <span className="section-sub">{simTimeRef.current ? new Date(simTimeRef.current.time).toISOString().slice(0, 19).replace('T', ' ') + 'Z' : ''}</span></div>
+          <h3 className="section-title">⏱ 模拟速度 <span className="section-sub">{simTimeRef.current ? new Date(simTimeRef.current.time).toISOString().slice(0, 19).replace('T', ' ') + 'Z' : ''}</span></h3>
           <div className="control-row">
             <div className="seg">
               {[1, 10, 60, 300].map((s) => (
@@ -147,10 +147,10 @@ export default function ShipPanel({
         </div>
       )}
 
-      <div className="list-title">
+      <h3 className="list-title">
         船舶列表
         <span className="section-sub">{filtered.length} / {stats.total}</span>
-      </div>
+      </h3>
       <div className="quake-list">
         {filtered.slice(0, 200).map((s) => (
           <div
@@ -170,9 +170,9 @@ export default function ShipPanel({
         {!filtered.length && <div className="empty">{query ? '没有匹配的船舶' : '暂无船舶数据'}</div>}
       </div>
 
-      <div className="foot-note">
+      <footer className="foot-note">
         数据源:{source} · 实时流经 Worker 单例代理 aisstream(Key 存服务端),连续重连失败时自动回退到基于真实航道的演示数据 · 国籍按 MMSI MID 识别 · 点击船查看完整档案
-      </div>
-    </div>
+      </footer>
+    </section>
   )
 }

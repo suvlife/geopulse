@@ -38,7 +38,8 @@ body {
   background: linear-gradient(90deg, #4da3ff, #7c5cff);
   -webkit-background-clip: text; background-clip: text; color: transparent;
 }
-.brand-sub { font-size: 12px; color: var(--text-dim); }
+/* h1 继承的 bold 会落到副标题上,显式还原为常规字重 */
+.brand-sub { font-size: 12px; color: var(--text-dim); font-weight: 400; }
 
 .tabs { display: flex; gap: 6px; }
 .tab {
@@ -46,6 +47,7 @@ body {
   background: transparent; color: var(--text-dim);
   font-size: 14px; cursor: pointer; transition: all 0.18s;
   white-space: nowrap; flex-shrink: 0;
+  text-decoration: none; /* 导航项是锚点,去掉链接默认下划线 */
 }
 .tab:hover { color: var(--text); background: rgba(255, 255, 255, 0.05); }
 .tab.active {

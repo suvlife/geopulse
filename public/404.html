@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <!-- 404 状态码本身已足够;再加 noindex,防止被当作普通页面收录 -->
+    <meta name="robots" content="noindex" />
+    <meta name="theme-color" content="#0a0e1a" />
+    <title>404 · 页面不存在 — GeoPulse</title>
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <!-- 本文件放在 public/ 下,Vite 原样拷贝、不处理资源引用,所以样式必须内联、不依赖外部文件 -->
+    <style>
+      :root { color-scheme: dark; }
+      * { margin: 0; padding: 0; box-sizing: border-box; }
+      html, body { height: 100%; }
+      body {
+        display: flex; align-items: center; justify-content: center;
+        padding: 24px;
+        font-family: -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Microsoft YaHei', system-ui, sans-serif;
+        background: #0a0e1a; color: #e8ecf6;
+      }
+      main { max-width: 520px; text-align: center; }
+      .code {
+        font-size: 96px; font-weight: 800; line-height: 1;
+        background: linear-gradient(90deg, #4da3ff, #7c5cff);
+        -webkit-background-clip: text; background-clip: text; color: transparent;
+      }
+      h1 { margin-top: 16px; font-size: 22px; font-weight: 700; }
+      p { margin-top: 12px; font-size: 14px; line-height: 1.7; color: #97a0b8; }
+      a {
+        display: inline-block; margin-top: 28px; padding: 10px 22px;
+        border-radius: 10px; border: 1px solid rgba(77, 163, 255, 0.35);
+        background: rgba(77, 163, 255, 0.14); color: #e8ecf6;
+        font-size: 14px; text-decoration: none;
+      }
+      a:hover { background: rgba(77, 163, 255, 0.24); }
+    </style>
+  </head>
+  <body>
+    <main>
+      <p class="code">404</p>
+      <h1>页面不存在</h1>
+      <p>你访问的地址没有对应的页面。台风、地震、航班、卫星、船舶五个模块都在首页,点击下方按钮返回。</p>
+      <a href="/">返回 GeoPulse 首页</a>
+    </main>
+  </body>
+</html>

@@ -29,10 +29,10 @@ export default function Legend({ mode, colorBy }) {
   }
 
   return (
-    <div className="legend" onClick={() => { if (window.innerWidth <= 860) setOpen(false) }}>
+    <section className="legend" aria-labelledby="legend-title" onClick={() => { if (window.innerWidth <= 860) setOpen(false) }}>
       {mode === 'quake' ? (
         <>
-          <div className="legend-title">{colorBy === 'depth' ? '震源深度' : '震级'}</div>
+          <h2 id="legend-title" className="legend-title">{colorBy === 'depth' ? '震源深度' : '震级'}</h2>
           <div className="legend-items">
             {(colorBy === 'depth' ? DEPTH_ITEMS : MAG_ITEMS).map(([label, c]) => (
               <span key={label} className="legend-item">
@@ -44,7 +44,7 @@ export default function Legend({ mode, colorBy }) {
         </>
       ) : mode === 'flight' ? (
         <>
-          <div className="legend-title">飞行高度</div>
+          <h2 id="legend-title" className="legend-title">飞行高度</h2>
           <div className="legend-items">
             {ALT_ITEMS.map(([label, c]) => (
               <span key={label} className="legend-item">
@@ -56,7 +56,7 @@ export default function Legend({ mode, colorBy }) {
         </>
       ) : mode === 'satellite' ? (
         <>
-          <div className="legend-title">卫星类型</div>
+          <h2 id="legend-title" className="legend-title">卫星类型</h2>
           <div className="legend-items">
             {SAT_ITEMS.map(([label, c]) => (
               <span key={label} className="legend-item">
@@ -68,7 +68,7 @@ export default function Legend({ mode, colorBy }) {
         </>
       ) : mode === 'ship' ? (
         <>
-          <div className="legend-title">船型</div>
+          <h2 id="legend-title" className="legend-title">船型</h2>
           <div className="legend-items">
             {Object.entries(SHIP_TYPE_LABELS).map(([k, l]) => (
               <span key={k} className="legend-item">
@@ -80,7 +80,7 @@ export default function Legend({ mode, colorBy }) {
         </>
       ) : (
         <>
-          <div className="legend-title">台风等级</div>
+          <h2 id="legend-title" className="legend-title">台风等级</h2>
           <div className="legend-items">
             {Object.values(TY_CATS).map((c) => (
               <span key={c.label} className="legend-item">
@@ -98,6 +98,6 @@ export default function Legend({ mode, colorBy }) {
           <div className="legend-note">实线 = 已观测路径 · 虚线 = 预报 · 黄/橙/红圈 = 7/10/12 级风圈</div>
         </>
       )}
-    </div>
+    </section>
   )
 }

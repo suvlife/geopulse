@@ -1,0 +1,13 @@
+# GeoPulse · https://geopulse.guofeng.me/
+# 单页应用:台风 / 地震 / 航班 / 卫星 / 船舶 五个模块共用首页一个 URL
+# 自部署请把下面 Sitemap 的域名换成自己的
+
+User-agent: *
+Allow: /
+
+# 不屏蔽任何真实资源:/assets/(JS/CSS/worker)是渲染必需,/data/(active.tle、satcat.csv)是卫星模块
+# 运行时 fetch 的数据快照,一旦 Disallow,搜索引擎渲染页面时就拿不到它们。
+# 这些原始数据文件不进索引,改由 public/_headers 里 /data/* 的 X-Robots-Tag: noindex 控制
+# (noindex 只影响收录,不影响抓取与渲染)。
+
+Sitemap: https://geopulse.guofeng.me/sitemap.xml
