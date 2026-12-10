@@ -18,12 +18,22 @@ import QuakePanel from './components/QuakePanel.jsx'
 import TyphoonPanel from './components/TyphoonPanel.jsx'
 import FlightPanel from './components/FlightPanel.jsx'
 import ShipPanel from './components/ShipPanel.jsx'
-import SatelliteGlobe from './components/SatelliteGlobe.jsx'
+// 懒加载包装:deck.gl GlobeView + @deck.gl/geo-layers 只有卫星模式用得到,
+// 放进独立 chunk 后首屏不再为它付解析/执行成本(props 原样透传)。
+import SatelliteGlobe from './components/SatelliteGlobeLazy.jsx'
 import SatellitePanel from './components/SatellitePanel.jsx'
 import Legend from './components/Legend.jsx'
+import LiveRegion from './components/ui/LiveRegion.jsx'
+import MapControls from './components/ui/MapControls.jsx'
+import { usePrefersReducedMotion } from './components/ui/hooks.js'
 import { fmtTime } from './utils/geo.js'
 import { TY_CATS } from './utils/scales.js'
 import { BASEMAPS, getBasemap, loadBasemapPref, saveBasemapPref, pickFastestBasemap } from './utils/basemaps.js'
+import {
+  MODES, modeIndex, STALE_MS, resolveDataStatus, statusCopy, shouldAnnounce,
+  describeSelection, rovingIndex, flyDuration, shouldAnimatePulse,
+  tleStatusCopy, computeViewportInsets, applyControlOffset,
+} from './utils/interaction.js'
 
 // deck.gl tooltip 支持 html 字符串,第三方字段必须先转义,防注入
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => (
@@ -74,13 +84,33 @@ function getTooltip({ object }) {
 }
 
 export default function App() {
+  const appRef = useRef(null)
   const mapEl = useRef(null)
   const mapRef = useRef(null)
   const overlayRef = useRef(null)
+  const tabRefs = useRef([])
 
   const [mode, setMode] = useState('typhoon')
   const [now, setNow] = useState(Date.now())
   const isSatellite = mode === 'satellite'
+  const modeLabel = MODES[modeIndex(mode)]?.label || '数据'
+
+  // ── 减少动态效果：镜头动画与脉冲循环都要尊重 ──
+  const reduceMotion = usePrefersReducedMotion()
+  const reduceMotionRef = useRef(reduceMotion)
+  reduceMotionRef.current = reduceMotion
+
+  // ── 面板开合（五个模块互斥显示，面板与图例并存） ──
+  const [panelOpen, setPanelOpen] = useState(true)
+  const panelOpenRef = useRef(panelOpen)
+  panelOpenRef.current = panelOpen
+  const togglePanel = useCallback(() => setPanelOpen((v) => !v), [])
+  const ensurePanelOpen = useCallback(() => {
+    if (!panelOpenRef.current) setPanelOpen(true)
+  }, [])
+
+  // ── 唯一播报通道：状态跃迁 + 选中变化 ──
+  const [announce, setAnnounce] = useState('')
 
   // ── 底图：本地偏好 → 默认腾讯（国内快），无偏好时后台测速自动切换 ──
   const [basemapId, setBasemapId] = useState(() => loadBasemapPref() || 'tencent-dark')
@@ -119,6 +149,7 @@ export default function App() {
   const fl = useFlights(flightCenter, mode === 'flight')
   const [selectedFlight, setSelectedFlight] = useState(null)
   const [flightInfo, setFlightInfo] = useState(null) // { route, photo }
+  const [flightInfoLoading, setFlightInfoLoading] = useState(false)
 
   // ── 卫星状态 ──
   const sat = useSatellites(mode === 'satellite')
@@ -137,6 +168,83 @@ export default function App() {
   const [visibleCountries, setVisibleCountries] = useState(new Set())
   const [shipSimSpeed, setShipSimSpeed] = useState(60)
 
+  // 镜头/选中相关的新鲜值走 ref，避免把回调身份带进图层依赖
+  const typhoonRef = useRef(typhoon)
+  typhoonRef.current = typhoon
+  const flightCenterRef = useRef(flightCenter)
+  flightCenterRef.current = flightCenter
+
+  // ── 模块状态（单一事实来源：顶栏、面板徽标、状态块、播报都用它） ──
+  // 卫星单独走 TLE 契约：原因码 / 来源 / stale 副本都要落到中文说明上，绝不把旧副本说成实时
+  const satStatus = useMemo(() => tleStatusCopy({
+    count: sat.satellites.length,
+    now,
+    updatedAt: sat.updatedAt,
+    tleAge: sat.tleAge,
+    loading: sat.loading,
+    refreshing: sat.refreshing,
+    error: sat.error,
+    tleStatus: sat.tleStatus,
+    tleSource: sat.tleSource,
+    stale: sat.stale,
+    degraded: sat.degraded,
+    tleWarn: sat.tleWarn,
+    tleExpired: sat.tleExpired,
+    clockSkewMs: sat.clockSkewMs,
+    degradedReasons: sat.tleDegradedReasons,
+    sourceNotes: sat.tleSourceNotes,
+    meta: sat.tleMeta,
+    dropped: sat.tleDropped,
+    refreshError: sat.tleRefreshError,
+  }), [
+    now, sat.satellites.length, sat.updatedAt, sat.tleAge, sat.loading, sat.refreshing, sat.error,
+    sat.tleStatus, sat.tleSource, sat.stale, sat.degraded, sat.tleWarn, sat.tleExpired,
+    sat.clockSkewMs, sat.tleDegradedReasons, sat.tleSourceNotes, sat.tleMeta, sat.tleDropped,
+    sat.tleRefreshError,
+  ])
+
+  const statuses = useMemo(() => ({
+    typhoon: statusCopy(resolveDataStatus({
+      loading: ty.source === 'loading', refreshing: ty.refreshing, error: ty.error,
+      count: ty.typhoons.length, updatedAt: ty.updatedAt, now, staleMs: STALE_MS.typhoon,
+      stale: ty.stale, degraded: ty.degraded, demo: ty.source === 'sample', snapshot: ty.source === 'history',
+    }), { module: 'typhoon', error: ty.error, updatedAt: ty.updatedAt, now }),
+    quake: statusCopy(resolveDataStatus({
+      loading: eq.loading, refreshing: eq.refreshing, error: eq.error,
+      count: quakes.length, updatedAt: eq.updatedAt, now, staleMs: STALE_MS.quake,
+      stale: eq.stale, degraded: eq.degraded,
+    }), { module: 'quake', error: eq.error, updatedAt: eq.updatedAt, now }),
+    flight: statusCopy(resolveDataStatus({
+      loading: fl.loading, refreshing: fl.refreshing, error: fl.error,
+      count: fl.flights.length, updatedAt: fl.updatedAt, now, staleMs: STALE_MS.flight,
+      stale: fl.stale, degraded: fl.degraded,
+    }), { module: 'flight', error: fl.error, updatedAt: fl.updatedAt, now }),
+    satellite: satStatus,
+    ship: statusCopy(resolveDataStatus({
+      connecting: ship.mode === 'connecting', refreshing: ship.refreshing, error: ship.error,
+      count: ship.ships.length, updatedAt: ship.updatedAt, now, staleMs: STALE_MS.ship,
+      stale: ship.stale, degraded: ship.degraded, demo: ship.mode === 'demo',
+    }), { module: 'ship', error: ship.error, updatedAt: ship.updatedAt, now }),
+  }), [
+    now,
+    ty.source, ty.error, ty.typhoons.length, ty.updatedAt, ty.refreshing, ty.stale, ty.degraded,
+    eq.loading, eq.error, eq.updatedAt, eq.refreshing, eq.stale, eq.degraded, quakes.length,
+    fl.loading, fl.error, fl.updatedAt, fl.refreshing, fl.stale, fl.degraded, fl.flights.length,
+    satStatus,
+    ship.mode, ship.error, ship.updatedAt, ship.refreshing, ship.stale, ship.degraded, ship.ships.length,
+  ])
+
+  const status = statuses[mode]
+
+  // 状态跃迁播报（同一模块内比较，切换模块不误报）
+  const lastCodeRef = useRef({})
+  useEffect(() => {
+    const code = status.code
+    const prev = lastCodeRef.current[mode]
+    lastCodeRef.current[mode] = code
+    if (shouldAnnounce(prev, code)) setAnnounce(`${modeLabel}：${status.headline}`)
+  }, [mode, modeLabel, status.code, status.headline])
+
   // 初始化地图
   useEffect(() => {
     const map = new maplibregl.Map({
@@ -149,6 +257,16 @@ export default function App() {
     map.on('load', () => {
       setMapReady(true)
       setShipBbox(shipViewport(map))
+      // MapLibre 自带英文 aria-label / title，改成中文并说明键盘用法
+      const canvas = map.getCanvas?.()
+      canvas?.setAttribute('aria-label', '交互式地图：方向键平移，加号与减号缩放；地图上的目标也可在左侧列表中选择')
+      const container = map.getContainer?.()
+      const zoomIn = container?.querySelector('.maplibregl-ctrl-zoom-in')
+      const zoomOut = container?.querySelector('.maplibregl-ctrl-zoom-out')
+      zoomIn?.setAttribute('aria-label', '放大地图')
+      zoomIn?.setAttribute('title', '放大地图')
+      zoomOut?.setAttribute('aria-label', '缩小地图')
+      zoomOut?.setAttribute('title', '缩小地图')
     })
     // 地图移动后更新航班查询中心(防抖)
     let moveTimer
@@ -207,52 +325,122 @@ export default function App() {
     return () => clearInterval(iv)
   }, [playing, speed, typhoon])
 
-  // 模式切换 → 镜头
+  // ── 视口内边距：实测顶栏与面板，避免目标被遮住 ──
+  // 面板收起/展开、顶栏变两行、窗口缩放都会改变可用区域，必须重新测量并同步给地图。
+  const insetsRef = useRef(null)
+  const measureInsets = useCallback(() => {
+    const root = appRef.current
+    if (!root || typeof window === 'undefined') return null
+    const headerEl = root.querySelector('.header')
+    const panelEl = root.querySelector('.panel')
+    const next = computeViewportInsets({
+      panelRect: panelEl?.getBoundingClientRect?.() || null,
+      headerHeight: headerEl?.getBoundingClientRect?.().height ?? null,
+      viewportWidth: window.innerWidth,
+      viewportHeight: window.innerHeight,
+    })
+    insetsRef.current = next
+    return next
+  }, [])
+
+  // 面板开合后：重新测量 → 抬升右下控件（内联样式，不依赖样式表的 --sheet-h）→ resize 地图
+  const syncMapViewport = useCallback(() => {
+    const map = mapRef.current
+    const next = measureInsets()
+    const ctrl = map?.getContainer?.()?.querySelector?.('.maplibregl-ctrl-bottom-right')
+    applyControlOffset(ctrl, next)
+    map?.resize?.()
+    return next
+  }, [measureInsets])
+
   useEffect(() => {
+    if (typeof window === 'undefined') return
+    const raf = requestAnimationFrame(() => { syncMapViewport() })
+    return () => cancelAnimationFrame(raf)
+  }, [panelOpen, mode, mapReady, syncMapViewport])
+
+  useEffect(() => {
+    const root = appRef.current
+    if (!root || typeof window === 'undefined') return
+    const onResize = () => { syncMapViewport() }
+    window.addEventListener('resize', onResize)
+    let ro = null
+    if (typeof ResizeObserver !== 'undefined') {
+      ro = new ResizeObserver(() => { syncMapViewport() })
+      const headerEl = root.querySelector('.header')
+      const panelEl = root.querySelector('.panel')
+      if (headerEl) ro.observe(headerEl)
+      if (panelEl) ro.observe(panelEl)
+    }
+    return () => {
+      window.removeEventListener('resize', onResize)
+      ro?.disconnect()
+    }
+  }, [mode, panelOpen, mapReady, syncMapViewport])
+
+  // 模块默认镜头（模式切换与"复位视野"共用；force=true 时强制回到默认视角）
+  const flyToMode = useCallback((targetMode, { force = false } = {}) => {
     const map = mapRef.current
     if (!map) return
-    if (mode === 'satellite') {
+    if (targetMode === 'satellite') {
       // 卫星模式用独立 3D 地球,MapLibre 常驻后台(不卸载,避免白屏)
       overlayRef.current?.setProps({ layers: [] })
       return
     }
     // 从卫星模式返回时容器尺寸可能变化,恢复渲染
     requestAnimationFrame(() => map.resize())
-    if (mode === 'quake') {
-      map.flyTo({ center: [150, 8], zoom: 1.6, duration: 1200 })
-    } else if (mode === 'ship') {
+    const dur = (ms) => flyDuration(ms, reduceMotionRef.current)
+    if (targetMode === 'quake') {
+      map.flyTo({ center: [150, 8], zoom: 1.6, duration: dur(1200) })
+    } else if (targetMode === 'ship') {
       // 马六甲海峡视角
-      map.flyTo({ center: [101.0, 2.0], zoom: 6, duration: 1200 })
-    } else if (mode === 'flight') {
-      if (firstFlightVisitRef.current) {
-        // 首次进入航班页:无论此前地图在哪,都以北京为起始视角
+      map.flyTo({ center: [101.0, 2.0], zoom: 6, duration: dur(1200) })
+    } else if (targetMode === 'flight') {
+      if (force || firstFlightVisitRef.current) {
+        // 首次进入/手动复位:无论此前地图在哪,都以北京为起始视角
         firstFlightVisitRef.current = false
         setFlightCenter(BEIJING)
-        map.flyTo({ center: BEIJING, zoom: 5.5, duration: 1200 })
+        map.flyTo({ center: BEIJING, zoom: 5.5, duration: dur(1200) })
       } else if (map.getZoom() < 4) {
-        map.flyTo({ center: flightCenter, zoom: 5, duration: 1000 })
+        map.flyTo({ center: flightCenterRef.current, zoom: 5, duration: dur(1000) })
       }
-    } else if (typhoon) {
-      const pts = [...typhoon.track.map((p) => p.coord), ...Object.values(typhoon.forecasts).flat().map((p) => p.coord)]
+    } else {
+      const t = typhoonRef.current
+      if (!t) return
+      const pts = [...t.track.map((p) => p.coord), ...Object.values(t.forecasts).flat().map((p) => p.coord)]
+      if (!pts.length) return
       const lons = pts.map((p) => p[0]), lats = pts.map((p) => p[1])
-      // 手机:面板贴底占 46vh → 用下方 padding;桌面:面板悬浮在左 → 用左侧 padding
-      const mobile = window.innerWidth <= 860
+      // padding 一律来自实测（顶栏真实高度 + 面板真实占位），不再写死 70 / 50% 视口
+      const insets = insetsRef.current || measureInsets() || computeViewportInsets({})
       map.fitBounds(
         [[Math.min(...lons), Math.min(...lats)], [Math.max(...lons), Math.max(...lats)]],
         {
-          padding: mobile
-            ? { left: 30, right: 30, top: 70, bottom: Math.round(window.innerHeight * 0.5) }
-            : { left: 400, right: 60, top: 80, bottom: 60 },
-          duration: 1200,
+          padding: { top: insets.top, bottom: insets.bottom, left: insets.left, right: insets.right },
+          duration: dur(1200),
           maxZoom: 6,
         }
       )
     }
-  }, [mode, typhoon?.id])
+  }, [measureInsets])
 
+  // 模式切换 → 镜头
+  useEffect(() => {
+    flyToMode(mode)
+  }, [mode, typhoon?.id, flyToMode])
+
+  const onResetView = useCallback(() => { flyToMode(mode, { force: true }) }, [mode, flyToMode])
+
+  // ── 选中：统一走"展开面板 + 播报" ──
   const onSelectQuake = useCallback((q) => {
     setSelectedQuake(q)
-    mapRef.current?.flyTo({ center: q.coord, zoom: 5.5, duration: 900 })
+    ensurePanelOpen()
+    setAnnounce(describeSelection('quake', q))
+    mapRef.current?.flyTo({ center: q.coord, zoom: 5.5, duration: flyDuration(900, reduceMotionRef.current) })
+  }, [ensurePanelOpen])
+
+  const onClearQuake = useCallback(() => {
+    setSelectedQuake(null)
+    setAnnounce('已取消选中地震')
   }, [])
 
   const onClickTrackPoint = useCallback((info) => {
@@ -262,23 +450,74 @@ export default function App() {
   const onSelectFlight = useCallback((f) => {
     setSelectedFlight(f.hex)
     setFlightInfo(null)
+    setFlightInfoLoading(true)
+    ensurePanelOpen()
+    setAnnounce(describeSelection('flight', f))
     fl.loadServerTrail(f.hex)
-    fl.loadFlightInfo(f.hex, f.callsign).then((info) => { if (info) setFlightInfo(info) })
+    fl.loadFlightInfo(f.hex, f.callsign)
+      .then((info) => { if (info) setFlightInfo(info) })
+      .finally(() => setFlightInfoLoading(false))
     const map = mapRef.current
-    if (map && map.getZoom() < 6) map.flyTo({ center: f.coord, zoom: 6.5, duration: 800 })
-  }, [fl.loadServerTrail, fl.loadFlightInfo])
+    if (map && map.getZoom() < 6) {
+      map.flyTo({ center: f.coord, zoom: 6.5, duration: flyDuration(800, reduceMotionRef.current) })
+    }
+  }, [fl.loadServerTrail, fl.loadFlightInfo, ensurePanelOpen])
+
+  const onClearFlight = useCallback(() => {
+    setSelectedFlight(null)
+    setFlightInfo(null)
+    setFlightInfoLoading(false)
+    setAnnounce('已取消选中航班')
+  }, [])
 
   const onSelectSat = useCallback((s) => {
     setSelectedSat(s)
     if (s) setOrbitPath(sat.getOrbitPath(s))
     else setOrbitPath([])
-  }, [sat.getOrbitPath])
+    ensurePanelOpen()
+    setAnnounce(describeSelection('satellite', s))
+  }, [sat.getOrbitPath, ensurePanelOpen])
+
+  const onClearSat = useCallback(() => {
+    setSelectedSat(null)
+    setOrbitPath([])
+    setAnnounce('已取消选中卫星')
+  }, [])
 
   const onSelectShip = useCallback((s) => {
     setSelectedShip(s)
+    ensurePanelOpen()
+    setAnnounce(describeSelection('ship', s))
     const map = mapRef.current
-    if (map && map.getZoom() < 7) map.flyTo({ center: s.coord, zoom: 8, duration: 800 })
+    if (map && map.getZoom() < 7) {
+      map.flyTo({ center: s.coord, zoom: 8, duration: flyDuration(800, reduceMotionRef.current) })
+    }
+  }, [ensurePanelOpen])
+
+  const onClearShip = useCallback(() => {
+    setSelectedShip(null)
+    setAnnounce('已取消选中船舶')
   }, [])
+
+  // "定位选中"目标
+  const locateTarget = useMemo(() => {
+    if (mode === 'quake') return selectedQuake
+    if (mode === 'flight') return fl.flights.find((f) => f.hex === selectedFlight) || null
+    if (mode === 'ship') return selectedShip
+    if (mode === 'typhoon') return typhoon?.track?.[safeIdx] || null
+    return null
+  }, [mode, selectedQuake, fl.flights, selectedFlight, selectedShip, typhoon, safeIdx])
+
+  const onLocateSelected = useCallback(() => {
+    const map = mapRef.current
+    const t = locateTarget
+    if (!map || !t?.coord) return
+    map.flyTo({
+      center: t.coord,
+      zoom: Math.max(map.getZoom(), 6),
+      duration: flyDuration(800, reduceMotionRef.current),
+    })
+  }, [locateTarget])
 
   // 模拟速度同步
   useEffect(() => {
@@ -336,8 +575,8 @@ export default function App() {
     if (!overlay) return
     // 静态图层立即应用（rAF 在后台标签页会被节流，不能依赖它做首次渲染）
     overlay.setProps({ layers })
-    // 无脉冲动画的模式(如船舶)只需静态图层,不需要动画循环
-    if (!pulseSource || pulseSource.type === 'ship') return
+    // 无脉冲动画的模式(如船舶)只需静态图层,不需要动画循环；减少动态效果时同样跳过
+    if (!pulseSource || pulseSource.type === 'ship' || !shouldAnimatePulse(reduceMotion, false)) return
     let raf, last = 0
     const loop = (t) => {
       // window.__animPaused: 测试/截图时暂停动画,让渲染管线进入空闲
@@ -354,51 +593,177 @@ export default function App() {
     }
     raf = requestAnimationFrame(loop)
     return () => cancelAnimationFrame(raf)
-  }, [layers, pulseSource])
+  }, [layers, pulseSource, reduceMotion])
 
-  const updatedAt = mode === 'quake' ? eq.updatedAt : mode === 'flight' ? fl.updatedAt : mode === 'satellite' ? sat.updatedAt : mode === 'ship' ? ship.updatedAt : ty.updatedAt
   const refresh = mode === 'quake' ? eq.refresh : mode === 'flight' ? fl.refresh : mode === 'satellite' ? sat.refresh : mode === 'ship' ? ship.refresh : ty.refresh
 
+  // 刷新按钮：busy 时用 aria-disabled（不丢焦点），避免连点
+  const [busy, setBusy] = useState(false)
+  const busyRef = useRef(false)
+  const onRefresh = useCallback(() => {
+    if (busyRef.current) return
+    busyRef.current = true
+    setBusy(true)
+    Promise.resolve()
+      .then(() => refresh?.())
+      .catch(() => { /* 失败由各模块状态块呈现 */ })
+      .finally(() => { busyRef.current = false; setBusy(false) })
+  }, [refresh])
+
+  // 切换模块时不要让上一个模块的 busy 状态卡住新模块
+  useEffect(() => {
+    busyRef.current = false
+    setBusy(false)
+  }, [mode])
+
+  // tablist 方向键：只移动焦点（手动激活），Enter/Space 由 button 原生行为切换模块
+  const onTabKeyDown = (e, i) => {
+    const next = rovingIndex(i, e.key, MODES.length)
+    if (next < 0) return
+    e.preventDefault()
+    tabRefs.current[next]?.focus()
+  }
+
   const isShip = mode === 'ship'
+  const staleish = status.tone === 'warn' || status.tone === 'error'
+
+  const panel = isSatellite ? (
+    <SatellitePanel
+      satellites={sat.satellites}
+      satinfo={sat.satinfo}
+      selected={selectedSat}
+      onSelect={onSelectSat}
+      onClear={onClearSat}
+      visibleGroups={sat.visibleGroups}
+      setVisibleGroups={sat.setVisibleGroups}
+      speed={sat.speed}
+      setTimeSpeed={sat.setTimeSpeed}
+      resetTime={sat.resetTime}
+      simTimeRef={sat.simTimeRef}
+      showFootprint={showFootprint}
+      setShowFootprint={setShowFootprint}
+      loading={sat.loading}
+      progress={sat.progress}
+      error={sat.error}
+      updatedAt={sat.updatedAt}
+      tleAge={sat.tleAge}
+      tleWarn={sat.tleWarn}
+      tleExpired={sat.tleExpired}
+      status={statuses.satellite}
+      open={panelOpen}
+      onToggle={togglePanel}
+      onRetry={onRefresh}
+    />
+  ) : mode === 'quake' ? (
+    <QuakePanel
+      quakes={quakes} params={quakeParams} setParams={setQuakeParams}
+      selected={selectedQuake} onSelect={onSelectQuake} onClear={onClearQuake}
+      loading={eq.loading} error={eq.error} now={now} updatedAt={eq.updatedAt}
+      status={statuses.quake}
+      open={panelOpen}
+      onToggle={togglePanel}
+      onRetry={onRefresh}
+    />
+  ) : mode === 'flight' ? (
+    <FlightPanel
+      flights={fl.flights} selected={selectedFlight} onSelect={onSelectFlight} onClear={onClearFlight}
+      flightInfo={flightInfo} infoLoading={flightInfoLoading}
+      loading={fl.loading} error={fl.error} updatedAt={fl.updatedAt} source={fl.source} now={now}
+      status={statuses.flight}
+      open={panelOpen}
+      onToggle={togglePanel}
+      onRetry={onRefresh}
+    />
+  ) : isShip ? (
+    <ShipPanel
+      ships={ship.ships} selected={selectedShip} onSelect={onSelectShip} onClear={onClearShip}
+      mode={ship.mode} error={ship.error} source={ship.source} updatedAt={ship.updatedAt}
+      colorBy={shipColorBy} setColorBy={setShipColorBy}
+      visibleTypes={visibleTypes} setVisibleTypes={setVisibleTypes}
+      visibleCountries={visibleCountries} setVisibleCountries={setVisibleCountries}
+      simSpeed={shipSimSpeed} setSimSpeed={setShipSimSpeed}
+      resetSim={ship.resetSim} simTimeRef={ship.simRef}
+      status={statuses.ship}
+      open={panelOpen}
+      onToggle={togglePanel}
+      onRetry={onRefresh}
+    />
+  ) : (
+    <TyphoonPanel
+      typhoons={ty.typhoons} activeId={typhoon?.id} setActiveId={setActiveId} typhoon={typhoon}
+      timeIdx={safeIdx} setTimeIdx={setTimeIdx}
+      playing={playing} setPlaying={setPlaying} speed={speed} setSpeed={setSpeed}
+      agencies={agencies} setAgencies={setAgencies}
+      source={ty.source} error={ty.error} now={now} updatedAt={ty.updatedAt}
+      status={statuses.typhoon}
+      open={panelOpen}
+      onToggle={togglePanel}
+      onRetry={onRefresh}
+    />
+  )
 
   return (
-    <div className="app">
+    <div ref={appRef} className="app" data-mode={mode} data-panel-open={panelOpen ? 'true' : 'false'}>
+      <a className="gp-skip-link" href="#gp-main">跳到主内容</a>
+
       <header className="header">
         <div className="brand">
-          <span className="brand-logo">🌐</span>
+          <span className="brand-logo" aria-hidden="true">🌐</span>
           <span className="brand-name">GeoPulse</span>
           <span className="brand-sub">台风 · 地震 · 航班 · 卫星 · 船舶</span>
         </div>
-        <nav className="tabs">
-          <button className={mode === 'typhoon' ? 'tab active' : 'tab'} onClick={() => setMode('typhoon')}>🌀 台风</button>
-          <button className={mode === 'quake' ? 'tab active' : 'tab'} onClick={() => setMode('quake')}>🌍 地震</button>
-          <button className={mode === 'flight' ? 'tab active' : 'tab'} onClick={() => setMode('flight')}>✈️ 航班</button>
-          <button className={mode === 'satellite' ? 'tab active' : 'tab'} onClick={() => setMode('satellite')}>🛰 卫星</button>
-          <button className={mode === 'ship' ? 'tab active' : 'tab'} onClick={() => setMode('ship')}>🚢 船舶</button>
+        <nav className="tabs" role="tablist" aria-label="数据模块" aria-orientation="horizontal">
+          {MODES.map((m, i) => (
+            <button
+              key={m.id}
+              ref={(el) => { tabRefs.current[i] = el }}
+              type="button"
+              role="tab"
+              id={`gp-tab-${m.id}`}
+              aria-selected={mode === m.id}
+              aria-controls="gp-tabpanel"
+              tabIndex={mode === m.id ? 0 : -1}
+              className={mode === m.id ? 'tab active gp-focusable' : 'tab gp-focusable'}
+              onClick={() => setMode(m.id)}
+              onKeyDown={(e) => onTabKeyDown(e, i)}
+            >{m.icon} {m.label}</button>
+          ))}
         </nav>
         <div className="header-right">
           {!isSatellite && (
-            <select
-              className="basemap-select"
-              value={basemapId}
-              onChange={(e) => { setBasemapId(e.target.value); saveBasemapPref(e.target.value) }}
-              title="切换底图"
-            >
-              {BASEMAPS.map((b) => <option key={b.id} value={b.id}>{b.name}</option>)}
-            </select>
+            <>
+              <label className="gp-sr-only" htmlFor="gp-basemap">选择底图</label>
+              <select
+                id="gp-basemap"
+                className="basemap-select gp-focusable"
+                value={basemapId}
+                onChange={(e) => { setBasemapId(e.target.value); saveBasemapPref(e.target.value) }}
+                title="切换底图"
+              >
+                {BASEMAPS.map((b) => <option key={b.id} value={b.id}>{b.name}</option>)}
+              </select>
+            </>
           )}
-          <span className="pulse-dot" />
-          <span className="updated">
-            {updatedAt ? `更新于 ${fmtTime(updatedAt)}` : isShip ? (ship.mode === 'demo' ? '演示数据' : 'AIS 连接中…') : '加载中…'}
-          </span>
-          <button className="refresh-btn" onClick={refresh} title="立即刷新">⟳</button>
+          {/* 绿色脉冲点只在"实时"时出现，避免把旧数据/演示数据暗示成实时 */}
+          {status.tone === 'live' && <span className="pulse-dot" aria-hidden="true" />}
+          <span className={`updated${staleish ? ' is-stale' : ''}`}>{status.headline}</span>
+          <button
+            type="button"
+            className="refresh-btn gp-focusable"
+            aria-label={`立即刷新${modeLabel}数据`}
+            aria-disabled={busy || undefined}
+            aria-busy={busy || undefined}
+            onClick={onRefresh}
+          >⟳</button>
         </div>
       </header>
 
-      <div className="map-wrap">
+      <main className="map-wrap" id="gp-main" tabIndex={-1} aria-label="地图与数据面板">
         {/* 地图常驻:卫星模式只隐藏,不卸载(卸载会让 MapLibre canvas 脱离 DOM,返回后白屏) */}
         <div ref={mapEl} className="map" style={{ visibility: isSatellite ? 'hidden' : 'visible' }} />
-        {!mapReady && !isSatellite && <div className="map-loading"><span className="spinner" />底图加载中…</div>}
+        {!mapReady && !isSatellite && (
+          <div className="map-loading" role="status"><span className="spinner" aria-hidden="true" />底图加载中…</div>
+        )}
         {isSatellite && (
           <SatelliteGlobe
             positionsRef={sat.positionsRef}
@@ -410,60 +775,20 @@ export default function App() {
             onClick={onSelectSat}
           />
         )}
-        {isSatellite ? (
-          <SatellitePanel
-            satellites={sat.satellites}
-            satinfo={sat.satinfo}
-            selected={selectedSat}
-            onSelect={onSelectSat}
-            visibleGroups={sat.visibleGroups}
-            setVisibleGroups={sat.setVisibleGroups}
-            speed={sat.speed}
-            setTimeSpeed={sat.setTimeSpeed}
-            resetTime={sat.resetTime}
-            simTimeRef={sat.simTimeRef}
-            showFootprint={showFootprint}
-            setShowFootprint={setShowFootprint}
-            loading={sat.loading}
-            progress={sat.progress}
-            error={sat.error}
-            updatedAt={sat.updatedAt}
-            tleAge={sat.tleAge}
-            tleWarn={sat.tleWarn}
-            tleExpired={sat.tleExpired}
-          />
-        ) : mode === 'quake' ? (
-          <QuakePanel
-            quakes={quakes} params={quakeParams} setParams={setQuakeParams}
-            selected={selectedQuake} onSelect={onSelectQuake}
-            loading={eq.loading} error={eq.error} now={now}
-          />
-        ) : mode === 'flight' ? (
-          <FlightPanel
-            flights={fl.flights} selected={selectedFlight} onSelect={onSelectFlight} flightInfo={flightInfo}
-            loading={fl.loading} error={fl.error} updatedAt={fl.updatedAt} source={fl.source} now={now}
-          />
-        ) : isShip ? (
-          <ShipPanel
-            ships={ship.ships} selected={selectedShip} onSelect={onSelectShip}
-            mode={ship.mode} error={ship.error} source={ship.source}
-            colorBy={shipColorBy} setColorBy={setShipColorBy}
-            visibleTypes={visibleTypes} setVisibleTypes={setVisibleTypes}
-            visibleCountries={visibleCountries} setVisibleCountries={setVisibleCountries}
-            simSpeed={shipSimSpeed} setSimSpeed={setShipSimSpeed}
-            resetSim={ship.resetSim} simTimeRef={ship.simRef}
-          />
-        ) : (
-          <TyphoonPanel
-            typhoons={ty.typhoons} activeId={typhoon?.id} setActiveId={setActiveId} typhoon={typhoon}
-            timeIdx={safeIdx} setTimeIdx={setTimeIdx}
-            playing={playing} setPlaying={setPlaying} speed={speed} setSpeed={setSpeed}
-            agencies={agencies} setAgencies={setAgencies}
-            source={ty.source} error={ty.error} now={now}
+        {!isSatellite && (
+          <MapControls
+            onReset={onResetView}
+            onLocate={onLocateSelected}
+            canLocate={!!locateTarget?.coord}
+            locateLabel={`定位到当前选中的${modeLabel}目标`}
           />
         )}
+        <div id="gp-tabpanel" role="tabpanel" aria-labelledby={`gp-tab-${mode}`} tabIndex={-1}>
+          {panel}
+        </div>
         <Legend mode={mode} colorBy={quakeParams.colorBy} />
-      </div>
+        <LiveRegion text={announce} />
+      </main>
     </div>
   )
 }

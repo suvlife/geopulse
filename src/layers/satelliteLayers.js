@@ -1,33 +1,13 @@
 import { BitmapLayer, ScatterplotLayer, PathLayer, TextLayer } from '@deck.gl/layers'
 import { TileLayer } from '@deck.gl/geo-layers'
 import { _GlobeView } from '@deck.gl/core'
+import { reuseLayer, stableFilter, endLayerCachePass, clearLayerCache } from './layerCache.js'
+// 常量表放在零依赖模块里:首屏(Legend / SatellitePanel)从那里取,
+// 不必为了两张表把 @deck.gl/geo-layers 拉进首屏 chunk。
+import { GROUP_COLORS, GROUP_LABELS } from './satelliteGroups.js'
 
-// 星座颜色(参考 OrbitLive)
-export const GROUP_COLORS = {
-  starlink: [91, 192, 235],
-  oneweb: [190, 132, 255],
-  stations: [255, 255, 255],
-  gps: [61, 220, 151],
-  beidou: [255, 200, 60],
-  glonass: [255, 140, 70],
-  galileo: [150, 170, 255],
-  iridium: [255, 105, 150],
-  weather: [60, 230, 220],
-  others: [160, 165, 185],
-}
-
-export const GROUP_LABELS = {
-  starlink: '星链 Starlink',
-  oneweb: '一网 OneWeb',
-  stations: '空间站',
-  gps: 'GPS',
-  beidou: '北斗 BeiDou',
-  glonass: '格洛纳斯 GLONASS',
-  galileo: '伽利略 Galileo',
-  iridium: '铱星 Iridium',
-  weather: '气象 Weather',
-  others: '其他 Others',
-}
+// 兼容既有导入方:仍从本文件 re-export,但首屏组件请直接用 satelliteGroups.js
+export { GROUP_COLORS, GROUP_LABELS }
 
 // 地球纹理:Esri World Dark Gray(免费、无需 Key)
 // 原 CARTO dark_all 栅格现在返回 "API KEY REQUIRED" 水印,CelesTrak/OSM 之外最稳的免费暗色底图
@@ -59,6 +39,18 @@ function footprintRing(lon, lat, alt, radiusKm) {
 
 export function getGlobeView() {
   return new _GlobeView({ id: 'globe', resolution: 10 })
+}
+
+// 可见卫星集合的稳定过滤缓存(跨帧复用同一个数组实例)
+const visibleState = {}
+
+/** Deck 销毁后调用:清掉所有缓存实例(finalize 后的图层不能被新 Deck 复用) */
+export function resetSatelliteLayerCache() {
+  clearLayerCache()
+  visibleState.items = null
+  visibleState.key = null
+  visibleState.out = null
+  visibleState.flags = null
 }
 
 // 判断轨道点是否在相机朝向的一侧(中心角 < 90° 为近侧)
@@ -95,131 +87,153 @@ function splitOrbitByVisibility(path, camLon, camLat) {
 export function buildSatelliteLayers({ satellites, selected, orbitPath, visibleGroups, showFootprint, frame, camera }) {
   const layers = []
 
-  // 地球纹理:必须写深度,否则远侧轨道会穿透地球可见
-  layers.push(
-    new TileLayer({
-      id: 'globe-tiles',
-      data: RASTER_TILES,
-      minZoom: 0,
-      maxZoom: 13,
-      tileSize: 256,
-      parameters: { depthWriteEnabled: true, depthTest: true },
-      renderSubLayers: (props) => {
-        const { bbox: { west, south, east, north } } = props.tile
-        return new BitmapLayer(props, {
-          data: null,
-          image: props.data,
-          bounds: [west, south, east, north],
-          parameters: { depthWriteEnabled: true, depthTest: true },
-        })
-      },
-      onTileError: () => {},
-    })
-  )
-
-  if (!satellites.length) return layers
-
-  // 分组过滤 + 按组着色
-  const visible = satellites.filter((s) => visibleGroups[s.group] !== false && s.alt > 0)
-
-  // 选中卫星:完整轨道线(近侧亮、远侧暗)
-  if (selected && orbitPath?.length > 1) {
-    const cam = camera || { lon: selected.lon, lat: selected.lat }
-    const { near, far } = splitOrbitByVisibility(orbitPath, cam.lon, cam.lat)
-    const mk = (segments, color, widthPx) => segments.map((seg, i) => new PathLayer({
-      id: `sel-orbit-${color[3] > 100 ? 'near' : 'far'}-${i}`,
-      data: [{ path: seg }],
-      getPath: (d) => d.path,
-      getColor: color,
-      getWidth: widthPx,
-      widthUnits: 'pixels',
-      jointRounded: true,
-      parameters: { depthTest: true, depthWriteEnabled: false },
-    }))
-    layers.push(...mk(far, [255, 255, 255, 60], 1.2))
-    layers.push(...mk(near, [255, 255, 255, 230], 2))
-  }
-
-  // 选中卫星覆盖圈
-  if (selected && showFootprint) {
+  try {
+    // 地球纹理:必须写深度,否则远侧轨道会穿透地球可见。
+    // props 恒定 → 全局只建一次实例并跨帧复用,避免每帧 propsChanged 触发
+    // TileLayer 清空全部瓦片子图层(重建 BitmapLayer + 纹理重传)。
     layers.push(
-      new PathLayer({
-        id: 'sel-footprint',
-        data: [selected],
-        getPath: (d) => footprintRing(d.lon, d.lat, d.alt),
-        getColor: [255, 255, 255, 90],
-        getWidth: 1.2,
-        widthUnits: 'pixels',
-      })
+      reuseLayer('globe-tiles', [], () => new TileLayer({
+        id: 'globe-tiles',
+        data: RASTER_TILES,
+        minZoom: 0,
+        maxZoom: 13,
+        tileSize: 256,
+        parameters: { depthWriteEnabled: true, depthTest: true },
+        renderSubLayers: (props) => {
+          const { bbox: { west, south, east, north } } = props.tile
+          return new BitmapLayer(props, {
+            data: null,
+            image: props.data,
+            bounds: [west, south, east, north],
+            parameters: { depthWriteEnabled: true, depthTest: true },
+          })
+        },
+        onTileError: () => {},
+      }))
     )
-  }
 
-  // 选中卫星高亮点
-  if (selected) {
+    if (!satellites.length) return layers
+
+    // 分组过滤 + 按组着色;成员集合不变时复用同一个数组实例,
+    // 让 deck 只重算 getPosition 属性,而不是 invalidateAll
+    const visible = stableFilter(
+      visibleState,
+      satellites,
+      visibleGroups,
+      (s) => visibleGroups[s.group] !== false && s.alt > 0
+    )
+
+    // 选中卫星:完整轨道线(近侧亮、远侧暗)。只依赖 orbitPath 与相机,
+    // 相机静止时(常见:只是卫星在动)跨帧复用同一批 PathLayer 实例
+    if (selected && orbitPath?.length > 1) {
+      const cam = camera || { lon: selected.lon, lat: selected.lat }
+      const camLon = cam.lon ?? 0
+      const camLat = cam.lat ?? 0
+      const { near, far } = splitOrbitByVisibility(orbitPath, camLon, camLat)
+      const mk = (segments, color, widthPx, side) => segments.map((seg, i) => reuseLayer(
+        `sel-orbit-${side}-${i}`,
+        [orbitPath, orbitPath.length, camLon, camLat, side, i],
+        () => new PathLayer({
+          id: `sel-orbit-${side}-${i}`,
+          data: [{ path: seg }],
+          getPath: (d) => d.path,
+          getColor: color,
+          getWidth: widthPx,
+          widthUnits: 'pixels',
+          jointRounded: true,
+          parameters: { depthTest: true, depthWriteEnabled: false },
+        })
+      ))
+      layers.push(...mk(far, [255, 255, 255, 60], 1.2, 'far'))
+      layers.push(...mk(near, [255, 255, 255, 230], 2, 'near'))
+    }
+
+    // 选中卫星覆盖圈(位置随卫星移动 → 把经纬高放进 deps,位置不变才复用)
+    if (selected && showFootprint) {
+      layers.push(
+        reuseLayer('sel-footprint', [selected, selected.lon, selected.lat, selected.alt], () => new PathLayer({
+          id: 'sel-footprint',
+          data: [selected],
+          getPath: (d) => footprintRing(d.lon, d.lat, d.alt),
+          getColor: [255, 255, 255, 90],
+          getWidth: 1.2,
+          widthUnits: 'pixels',
+        }))
+      )
+    }
+
+    // 选中卫星高亮点
+    if (selected) {
+      layers.push(
+        reuseLayer('sel-highlight', [selected, selected.lon, selected.lat, selected.alt], () => new ScatterplotLayer({
+          id: 'sel-highlight',
+          data: [selected],
+          getPosition: (d) => [d.lon, d.lat, d.alt],
+          getRadius: 120000,
+          radiusUnits: 'meters',
+          radiusMinPixels: 7,
+          radiusMaxPixels: 16,
+          getFillColor: [255, 255, 255, 240],
+          stroked: true,
+          getLineColor: [...(GROUP_COLORS[selected.group] || GROUP_COLORS.others), 220],
+          lineWidthMinPixels: 2,
+        }))
+      )
+    }
+
+    // 卫星散点(全量);位置被 rAF 原地更新,用 frame 作 updateTrigger 强制重读。
+    // 这一层必须每帧新建实例(否则 deck 收不到新的 updateTrigger),
+    // 但 data 数组引用保持稳定 → 只重算位置属性
     layers.push(
       new ScatterplotLayer({
-        id: 'sel-highlight',
-        data: [selected],
+        id: 'satellites',
+        data: visible,
+        pickable: true,
         getPosition: (d) => [d.lon, d.lat, d.alt],
-        getRadius: 120000,
+        getRadius: (d) => {
+          if (d.id === selected?.id) return 0 // 选中点用高亮层
+          switch (d.group) {
+            case 'stations': return 100000
+            case 'starlink': return 18000
+            case 'gps': case 'beidou': case 'glonass': case 'galileo': return 35000
+            default: return 22000
+          }
+        },
         radiusUnits: 'meters',
-        radiusMinPixels: 7,
-        radiusMaxPixels: 16,
-        getFillColor: [255, 255, 255, 240],
-        stroked: true,
-        getLineColor: [...(GROUP_COLORS[selected.group] || GROUP_COLORS.others), 220],
-        lineWidthMinPixels: 2,
+        radiusMinPixels: (d) => (d.group === 'starlink' ? 1 : 1.5),
+        radiusMaxPixels: (d) => (d.group === 'stations' ? 10 : 5),
+        getFillColor: (d) => [...(GROUP_COLORS[d.group] || GROUP_COLORS.others), 220],
+        updateTriggers: {
+          getPosition: [frame],
+          getFillColor: [visibleGroups],
+          getRadius: [selected?.id],
+        },
       })
     )
+
+    // 选中卫星标签
+    if (selected) {
+      layers.push(
+        reuseLayer('sel-label', [selected, selected.lon, selected.lat, selected.alt], () => new TextLayer({
+          id: 'sel-label',
+          data: [selected],
+          getPosition: (d) => [d.lon, d.lat, d.alt],
+          getText: (d) => d.name,
+          getSize: 14,
+          getColor: [255, 255, 255, 240],
+          getPixelOffset: [0, -22],
+          background: true,
+          getBackgroundColor: [10, 14, 26, 190],
+          backgroundPadding: [6, 3],
+          characterSet: 'auto',
+          fontFamily: 'system-ui, sans-serif',
+        }))
+      )
+    }
+
+    return layers
+  } finally {
+    // 淘汰本轮没用到的缓存实例(它们已被 deck finalize,不能再复用)
+    endLayerCachePass()
   }
-
-  // 卫星散点(全量);位置被 rAF 原地更新,用 frame 作 updateTrigger 强制重读
-  layers.push(
-    new ScatterplotLayer({
-      id: 'satellites',
-      data: visible,
-      pickable: true,
-      getPosition: (d) => [d.lon, d.lat, d.alt],
-      getRadius: (d) => {
-        if (d.id === selected?.id) return 0 // 选中点用高亮层
-        switch (d.group) {
-          case 'stations': return 100000
-          case 'starlink': return 18000
-          case 'gps': case 'beidou': case 'glonass': case 'galileo': return 35000
-          default: return 22000
-        }
-      },
-      radiusUnits: 'meters',
-      radiusMinPixels: (d) => (d.group === 'starlink' ? 1 : 1.5),
-      radiusMaxPixels: (d) => (d.group === 'stations' ? 10 : 5),
-      getFillColor: (d) => [...(GROUP_COLORS[d.group] || GROUP_COLORS.others), 220],
-      updateTriggers: {
-        getPosition: [frame],
-        getFillColor: [visibleGroups],
-        getRadius: [selected?.id],
-      },
-    })
-  )
-
-  // 选中卫星标签
-  if (selected) {
-    layers.push(
-      new TextLayer({
-        id: 'sel-label',
-        data: [selected],
-        getPosition: (d) => [d.lon, d.lat, d.alt],
-        getText: (d) => d.name,
-        getSize: 14,
-        getColor: [255, 255, 255, 240],
-        getPixelOffset: [0, -22],
-        background: true,
-        getBackgroundColor: [10, 14, 26, 190],
-        backgroundPadding: [6, 3],
-        characterSet: 'auto',
-        fontFamily: 'system-ui, sans-serif',
-      })
-    )
-  }
-
-  return layers
 }

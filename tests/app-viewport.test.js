@@ -1,0 +1,55 @@
+// App 侧的地图工作流守卫：面板开合、fitBounds padding、减少动态效果。
+// 这些行为落在 effect / 回调里，SSR 渲染测不到，这里用源码守卫锁定接线，
+// 真正的数值逻辑由 tests/interaction.test.js 的纯函数测试覆盖。
+import { describe, it, expect } from 'vitest'
+import { readFileSync } from 'node:fs'
+
+const src = readFileSync(new URL('../src/App.jsx', import.meta.url), 'utf8')
+
+describe('面板开合与地图可视区域', () => {
+  it('fitBounds 的 padding 来自实测，不再写死 70 / 50% 视口', () => {
+    expect(src).not.toMatch(/innerHeight \* 0\.5/)
+    expect(src).not.toMatch(/top:\s*70\b/)
+    expect(src).toMatch(/computeViewportInsets/)
+  })
+
+  it('实测顶栏与面板尺寸，并在变化时重新测量', () => {
+    expect(src).toMatch(/getBoundingClientRect/)
+    expect(src).toMatch(/ResizeObserver/)
+    expect(src).toMatch(/measureInsets/)
+  })
+
+  it('面板开合后 resize 地图并把右下控件抬到实测面板之上', () => {
+    expect(src).toMatch(/applyControlOffset/)
+    expect(src).toMatch(/\.resize\(\)/)
+    expect(src).toMatch(/maplibregl-ctrl-bottom-right/)
+    // 面板开合必须触发一次同步
+    expect(src).toMatch(/\[\s*panelOpen[^\]]*syncMapViewport/)
+  })
+})
+
+describe('减少动态效果', () => {
+  it('所有镜头动画时长都经过 flyDuration / dur()', () => {
+    const durations = [...src.matchAll(/duration:\s*([^\n,}]+)/g)].map((m) => m[1].trim())
+    expect(durations.length).toBeGreaterThan(3)
+    for (const d of durations) expect(d, `未走 flyDuration：${d}`).toMatch(/^(dur|flyDuration)\(/)
+  })
+
+  it('脉冲动画循环受 shouldAnimatePulse 约束', () => {
+    expect(src).toMatch(/shouldAnimatePulse\(reduceMotion/)
+  })
+
+  it('面板开合与选中高亮不使用 JS 动画', () => {
+    expect(src).not.toMatch(/\.animate\(/)
+    expect(src).not.toMatch(/scrollIntoView\(\{[^}]*smooth/)
+  })
+})
+
+describe('卫星状态契约', () => {
+  it('App 消费架构专家新增的 TLE 字段', () => {
+    for (const field of ['tleStatus', 'tleSource', 'tleDegradedReasons', 'tleSourceNotes', 'tleMeta', 'tleDropped', 'tleRefreshError']) {
+      expect(src, `App 未消费 ${field}`).toContain(field)
+    }
+    expect(src).toMatch(/tleStatusCopy/)
+  })
+})

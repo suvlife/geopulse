@@ -1,8 +1,17 @@
-import { useEffect, useMemo, useState } from 'react'
-import { GROUP_COLORS, GROUP_LABELS } from '../layers/satelliteLayers.js'
+import { useEffect, useMemo, useRef, useState } from 'react'
+import { GROUP_COLORS, GROUP_LABELS } from '../layers/satelliteGroups.js'
 import { getSatPhoto, ORBIT_FALLBACK } from '../data/satPhotos.js'
+import PanelFrame from './ui/PanelFrame.jsx'
+import RowButton from './ui/RowButton.jsx'
+import SearchField from './ui/SearchField.jsx'
+import SegmentedControl from './ui/SegmentedControl.jsx'
+import ToggleChip from './ui/ToggleChip.jsx'
+import {
+  resultCountCopy, tleStatusCopy,
+} from '../utils/interaction.js'
 
 const SPEED_OPTIONS = [0, 1, 10, 60, 300, 1000]
+const LIST_LIMIT = 300
 
 function fmtSimTime(ms) {
   const d = new Date(ms)
@@ -16,6 +25,7 @@ export default function SatellitePanel({
   speed, setTimeSpeed, resetTime, simTimeRef,
   showFootprint, setShowFootprint,
   loading, progress, error, updatedAt, tleAge, tleWarn, tleExpired,
+  status = null, open = true, onToggle = null, onRetry = null, onClear = null,
 }) {
   const [query, setQuery] = useState('')
   const [clock, setClock] = useState('')
@@ -23,7 +33,7 @@ export default function SatellitePanel({
   // 时钟显示
   useEffect(() => {
     const t = setInterval(() => {
-      if (simTimeRef.current) setClock(fmtSimTime(simTimeRef.current.time))
+      if (simTimeRef?.current) setClock(fmtSimTime(simTimeRef.current.time))
     }, 1000)
     return () => clearInterval(t)
   }, [simTimeRef])
@@ -47,28 +57,54 @@ export default function SatellitePanel({
     ? ORBIT_FALLBACK.find((o) => selected.alt <= o.maxAlt) || ORBIT_FALLBACK[0]
     : null
   const total = satellites.length
-  const ageText = tleAge == null ? null
-    : tleAge < 3600e3 ? `${Math.round(tleAge / 60000)} 分钟`
-    : tleAge < 86400e3 ? `${(tleAge / 3600e3).toFixed(1)} 小时`
-    : `${(tleAge / 86400e3).toFixed(1)} 天`
+  // TLE 是构建快照：过期/stale 副本必须说"历史快照"，不能显示"实时"。
+  // App 传入的 status 已包含原因码与来源；这里只做缺省兜底（旧字段也兼容）。
+  const st = status ?? tleStatusCopy({
+    count: total, now: Date.now(), updatedAt, tleAge, loading, error, tleWarn, tleExpired,
+  })
+  const reasons = Array.isArray(st.reasons) ? st.reasons : []
+
+  const rows = filtered.slice(0, LIST_LIMIT)
+  const countText = resultCountCopy({
+    shown: filtered.length, total, query: query.trim(), unit: '颗', limit: LIST_LIMIT,
+  })
+  const listRef = useRef(null)
+
+  // 取消选中后焦点必须回到列表行（详情卡卸载会让焦点丢失）
+  const clearSelection = () => {
+    const row = listRef.current?.querySelector('.quake-row[aria-current="true"]')
+    onClear?.()
+    if (row) requestAnimationFrame(() => row.focus?.())
+  }
 
   return (
-    <div className="panel">
-      <div className="panel-title">
-        🛰 卫星追踪
-        <span className={error || tleWarn ? 'badge demo' : 'badge live'}>
-          {error ? '加载失败' : tleExpired ? 'TLE 已过期' : tleWarn ? 'TLE 非实时' : 'CelesTrak 实时'}
-        </span>
-      </div>
-      {error && <div className="error-tip">TLE 加载失败:{error} · 将自动重试</div>}
-      {!error && tleWarn && (
-        <div className="error-tip">
-          TLE 快照已 {ageText}未更新{tleExpired ? ',低轨卫星位置误差可能很大' : ''}。请等待构建快照刷新或点击 ⟳ 重试。
-        </div>
+    <PanelFrame
+      mode="satellite"
+      title="🛰 卫星追踪"
+      source={st.sourceLabel || 'CelesTrak'}
+      status={st}
+      open={open}
+      onToggle={onToggle}
+      onRetry={onRetry}
+      onEscape={clearSelection}
+    >
+      {reasons.length > 0 && (
+        <ul className="gp-reason-list" aria-label="数据状态说明">
+          {reasons.map((r) => (
+            <li key={r.code} className="gp-reason-item">{r.text}</li>
+          ))}
+        </ul>
       )}
 
       {loading && progress > 0 && progress < 1 && (
-        <div className="load-bar"><i style={{ width: `${Math.round(progress * 100)}%` }} /></div>
+        <div
+          className="load-bar"
+          role="progressbar"
+          aria-label="TLE 加载进度"
+          aria-valuemin={0}
+          aria-valuemax={100}
+          aria-valuenow={Math.round(progress * 100)}
+        ><i style={{ width: `${Math.round(progress * 100)}%` }} /></div>
       )}
 
       <div className="stat-grid">
@@ -92,55 +128,58 @@ export default function SatellitePanel({
 
       <div className="section-title">
         ⏱ 时间控制
-        <span className="section-sub clock">{clock}</span>
+        <span className="section-sub clock" aria-label={`模拟时间 ${clock}`}>{clock}</span>
       </div>
       <div className="control-row">
-        <div className="seg">
-          {SPEED_OPTIONS.map((s) => (
-            <button
-              key={s}
-              className={speed === s ? 'seg-btn active' : 'seg-btn'}
-              onClick={() => setTimeSpeed(s)}
-              title={s === 0 ? '暂停' : `${s}倍速`}
-            >
-              {s === 0 ? '⏸' : `${s}×`}
-            </button>
-          ))}
-        </div>
-        <button className="speed-btn" onClick={resetTime} title="回到当前时间">⏮ 现在</button>
+        <SegmentedControl
+          label="时间流速"
+          options={SPEED_OPTIONS.map((s) => ({ key: s, label: s === 0 ? '⏸' : `${s}×` }))}
+          value={speed}
+          onChange={(s) => setTimeSpeed(s)}
+        />
+        <button
+          type="button"
+          className="speed-btn gp-focusable"
+          aria-label="把模拟时间回到当前真实时间"
+          onClick={resetTime}
+        >⏮ 现在</button>
       </div>
 
       <div className="section-title">星座分组</div>
       <div className="group-grid">
         {Object.entries(GROUP_LABELS).map(([key, label]) => (
-          <button
+          <ToggleChip
             key={key}
-            className={visibleGroups[key] !== false ? 'group-chip active' : 'group-chip'}
+            className="group-chip"
+            active={visibleGroups[key] !== false}
+            label={`${label}（${counts[key] || 0} 颗）`}
             style={{ '--c': `rgb(${GROUP_COLORS[key].join(',')})` }}
             onClick={() => setVisibleGroups((g) => ({ ...g, [key]: g[key] === false }))}
           >
             <i className="group-dot" />{label}
             <span className="group-count">{counts[key] || 0}</span>
-          </button>
+          </ToggleChip>
         ))}
       </div>
 
       <div className="control-row wrap" style={{ marginTop: 10 }}>
-        <button
-          className={showFootprint ? 'toggle-btn active' : 'toggle-btn'}
+        <ToggleChip
+          active={showFootprint}
           onClick={() => setShowFootprint(!showFootprint)}
-        >🔵 选中显示覆盖圈</button>
+        >🔵 选中显示覆盖圈</ToggleChip>
       </div>
 
-      <input
-        className="search-input"
+      <SearchField
+        id="gp-search-satellite"
+        label="搜索卫星名称或 NORAD ID"
         placeholder="🔍 搜索卫星名称 / NORAD ID(如 ISS、STARLINK-1008)…"
         value={query}
-        onChange={(e) => setQuery(e.target.value)}
+        onChange={setQuery}
+        countText={countText}
       />
 
-      {selected && (
-        <div className="detail-card">
+      {selected ? (
+        <div className="detail-card" role="group" aria-label="选中的卫星详情">
           <div className="detail-head">
             <span
               className="mag-badge"
@@ -152,11 +191,19 @@ export default function SatellitePanel({
               {selected.name}
             </span>
             <span className="detail-place">{GROUP_LABELS[selected.group]}</span>
+            {onClear && (
+              <button
+                type="button"
+                className="gp-detail-close gp-btn-reset gp-focusable"
+                aria-label="取消选中这颗卫星"
+                onClick={clearSelection}
+              >×</button>
+            )}
           </div>
 
           {photo && (
             <div className="plane-photo">
-              <img src={photo.src} alt={selected.name} loading="lazy" />
+              <img src={photo.src} alt={`${selected.name} 卫星照片`} loading="lazy" />
               <span className="photo-credit">📷 {photo.credit}</span>
             </div>
           )}
@@ -191,17 +238,20 @@ export default function SatellitePanel({
             rel="noreferrer"
           >N2YO 详情页 ↗</a>
         </div>
+      ) : (
+        <p className="gp-hint">暂未选中卫星。可在下方列表或 3D 地球上点选一颗，查看轨道、照片与档案。</p>
       )}
 
       <div className="list-title">
         卫星列表
-        <span className="section-sub">{query ? `${filtered.length} 匹配` : `${total.toLocaleString()} 颗`}</span>
+        <span className="section-sub">{countText}</span>
       </div>
-      <div className="quake-list">
-        {filtered.slice(0, 300).map((s) => (
-          <div
+      <div className="quake-list" ref={listRef}>
+        {rows.map((s) => (
+          <RowButton
             key={s.id}
             className={selected?.id === s.id ? 'quake-row active' : 'quake-row'}
+            active={selected?.id === s.id}
             onClick={() => onSelect(s)}
           >
             <span className="flight-dot" style={{ background: `rgb(${(GROUP_COLORS[s.group] || GROUP_COLORS.others).join(',')})` }} />
@@ -211,7 +261,7 @@ export default function SatellitePanel({
                 NORAD {s.norad} · {(s.alt / 1000).toFixed(0)} km · {GROUP_LABELS[s.group]}
               </div>
             </div>
-          </div>
+          </RowButton>
         ))}
         {!loading && !filtered.length && <div className="empty">{query ? '没有匹配的卫星' : '正在加载 TLE 数据…'}</div>}
       </div>
@@ -219,6 +269,6 @@ export default function SatellitePanel({
       <div className="foot-note">
         数据:CelesTrak NORAD GP(TLE,每 2h 刷新/构建快照,顶部显示纪元时效)+ SATCAT 档案 · SGP4 本地推算,卫星逐帧连续运动 · 时间可加速至 1000× · 3D 地球可拖拽/缩放/旋转,点任意卫星查看照片与档案
       </div>
-    </div>
+    </PanelFrame>
   )
 }

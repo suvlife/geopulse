@@ -12,7 +12,7 @@
 const CORS = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Methods': 'GET, OPTIONS',
-  'Access-Control-Expose-Headers': 'X-Cache, X-Source',
+  'Access-Control-Expose-Headers': 'X-Cache, X-Source, X-Stale, X-Stale-Age, X-Upstream-Error',
   'Access-Control-Max-Age': '86400',
 }
 
@@ -20,6 +20,9 @@ const CORS = {
 const CACHE_VERSION = 'v3'
 const cacheKeyFor = (upstreamUrl) =>
   new Request(`https://cache.geopulse.internal/${CACHE_VERSION}?u=${encodeURIComponent(upstreamUrl)}`)
+// 最后已知良好副本:与新鲜缓存分键存放,只在回源失败时兜底,并显式标记 stale
+const staleCacheKeyFor = (upstreamUrl) =>
+  new Request(`https://cache.geopulse.internal/${CACHE_VERSION}?u=${encodeURIComponent(upstreamUrl)}&stale=1`)
 
 const json = (obj, status = 200, extra = {}) =>
   new Response(JSON.stringify(obj), {
@@ -27,11 +30,32 @@ const json = (obj, status = 200, extra = {}) =>
     headers: { 'Content-Type': 'application/json', 'X-Content-Type-Options': 'nosniff', ...CORS, ...extra },
   })
 
+// 可审计的上游计划(测试直接断言这些值,防止回退成硬编码 9000ms)。
+// /tle 与 /satcat 的上游响应是 2~3MB,CelesTrak 对数据中心 IP 常常需要 10s 以上,
+// 旧的 9000ms 硬超时会让 /tle 稳定返回 502 TimeoutError(线上实测 9.6s 即 502)。
+export const UPSTREAM = {
+  '/route': { timeoutMs: 9000, attempts: 1, staleTtl: 0, retryDelayMs: 0 },
+  '/photo': { timeoutMs: 9000, attempts: 1, staleTtl: 0, retryDelayMs: 0 },
+  '/typhoon/list': { timeoutMs: 9000, attempts: 1, staleTtl: 0, retryDelayMs: 0 },
+  '/typhoon/detail': { timeoutMs: 9000, attempts: 1, staleTtl: 0, retryDelayMs: 0 },
+  '/tle': { timeoutMs: 30000, attempts: 2, staleTtl: 604800, retryDelayMs: 500 },
+  '/satcat': { timeoutMs: 30000, attempts: 2, staleTtl: 604800, retryDelayMs: 500 },
+}
+
+const DEDUP_RE = /has not updated|too many requests/i
+const delay = (ms) => (ms > 0 ? new Promise((r) => setTimeout(r, ms)) : Promise.resolve())
+
 // 以规范化的 upstream URL 为缓存键;坐标已在调用方取整,全体用户共享同一份缓存
 async function cachedProxy(upstreamUrl, ttl, ctx, opts = {}) {
-  const { fallbackUrl = null, contentType = 'application/json', minBytes = 0 } = opts
+  const {
+    fallbackUrl = null,
+    contentType = 'application/json',
+    minBytes = 0,
+    plan = { timeoutMs: 9000, attempts: 1, staleTtl: 0, retryDelayMs: 0 },
+  } = opts
   const cache = caches.default
   const cacheKey = cacheKeyFor(upstreamUrl)
+  const staleKey = plan.staleTtl ? staleCacheKeyFor(upstreamUrl) : null
   const hit = await cache.match(cacheKey)
   if (hit) {
     const out = new Response(hit.body, hit)
@@ -41,45 +65,131 @@ async function cachedProxy(upstreamUrl, ttl, ctx, opts = {}) {
   }
 
   const UA = 'GeoPulse/1.0 (satellite tracker; +https://geopulse.guofeng.me)'
-  let up
-  let used = upstreamUrl
-  try {
-    up = await fetch(upstreamUrl, { headers: { 'User-Agent': UA }, signal: AbortSignal.timeout(9000) })
-    if (!up.ok && fallbackUrl) throw new Error(`upstream ${up.status}`)
-  } catch (e) {
-    if (!fallbackUrl) return json({ error: String(e) }, 502, { 'Cache-Control': 'no-store' })
-    try {
-      used = fallbackUrl
-      up = await fetch(fallbackUrl, { headers: { 'User-Agent': UA }, signal: AbortSignal.timeout(9000) })
-    } catch (e2) {
-      return json({ error: String(e2) }, 502, { 'Cache-Control': 'no-store' })
+  const targets = fallbackUrl ? [upstreamUrl, fallbackUrl] : [upstreamUrl]
+  const maxAttempts = Math.max(1, plan.attempts || 1)
+  let lastCode = 'UPSTREAM_NETWORK'
+  let lastErr = 'upstream failed'
+  let lastStatus = null
+  let dedup = false
+
+  outer:
+  for (const target of targets) {
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      let up
+      try {
+        up = await fetch(target, { headers: { 'User-Agent': UA }, signal: AbortSignal.timeout(plan.timeoutMs) })
+      } catch (e) {
+        // 超时/网络错误:有限重试
+        const isTimeout = /timeout|abort/i.test(`${e?.name || ''} ${e?.message || ''}`)
+        lastCode = isTimeout ? 'UPSTREAM_TIMEOUT' : 'UPSTREAM_NETWORK'
+        lastErr = String(e)
+        lastStatus = null
+        if (attempt < maxAttempts) { await delay(plan.retryDelayMs); continue }
+        continue outer
+      }
+
+      if (up.status === 403) {
+        // CelesTrak 去重:数据自上次成功下载后未更新,重试无意义
+        const text = await up.text().catch(() => '')
+        if (DEDUP_RE.test(text)) {
+          dedup = true
+          lastCode = 'UPSTREAM_DEDUP'
+          lastErr = 'upstream has no new data'
+          lastStatus = 403
+          break outer
+        }
+        lastCode = 'UPSTREAM_HTTP'
+        lastErr = 'upstream 403'
+        lastStatus = 403
+        continue outer
+      }
+
+      if (!up.ok) {
+        lastCode = 'UPSTREAM_HTTP'
+        lastErr = `upstream ${up.status}`
+        lastStatus = up.status
+        const retryable = up.status >= 500 || up.status === 429
+        if (retryable && attempt < maxAttempts) { await delay(plan.retryDelayMs); continue }
+        continue outer
+      }
+
+      const ct = (up.headers.get('content-type') || '').toLowerCase()
+      if (contentType === 'application/json' && ct.includes('text/html')) {
+        // 上游把错误页/维护页当 200 返回时,不要污染缓存
+        lastCode = 'UPSTREAM_BAD_BODY'
+        lastErr = 'upstream returned html'
+        lastStatus = up.status
+        continue outer
+      }
+
+      let body
+      try {
+        body = await up.arrayBuffer()
+      } catch (e) {
+        // 超时可能发生在 body 传输阶段:必须兜住,否则会抛出未捕获异常变成 500
+        lastCode = 'UPSTREAM_BAD_BODY'
+        lastErr = String(e)
+        lastStatus = up.status
+        if (attempt < maxAttempts) { await delay(plan.retryDelayMs); continue }
+        continue outer
+      }
+      if (body.byteLength < minBytes) {
+        lastCode = 'UPSTREAM_BAD_BODY'
+        lastErr = `upstream too small (${body.byteLength})`
+        lastStatus = up.status
+        continue outer
+      }
+
+      const res = new Response(body, {
+        status: 200,
+        headers: {
+          'Content-Type': contentType,
+          'Cache-Control': `public, max-age=${ttl}`,
+          'X-Content-Type-Options': 'nosniff',
+          ...CORS,
+          'X-Cache': 'MISS',
+          'X-Source': target === upstreamUrl ? 'primary' : 'fallback',
+        },
+      })
+      if (ttl >= 60) ctx.waitUntil(cache.put(cacheKey, res.clone()))
+      if (staleKey) {
+        ctx.waitUntil(cache.put(staleKey, new Response(body, {
+          status: 200,
+          headers: {
+            'Content-Type': contentType,
+            'Cache-Control': `public, max-age=${plan.staleTtl}`,
+            'X-Stored-At': String(Date.now()),
+          },
+        })))
+      }
+      return res
     }
   }
-  if (!up.ok) return json({ error: `upstream ${up.status}` }, 502, { 'Cache-Control': 'no-store' })
 
-  const ct = (up.headers.get('content-type') || '').toLowerCase()
-  if (contentType === 'application/json' && ct.includes('text/html')) {
-    // 上游把错误页/维护页当 200 返回时,不要污染缓存
-    return json({ error: 'upstream returned html' }, 502, { 'Cache-Control': 'no-store' })
+  // 回源失败:优先返回最后已知良好副本,并显式标记 stale(绝不冒充实时)
+  if (staleKey) {
+    const stale = await cache.match(staleKey)
+    if (stale) {
+      const storedAt = Number(stale.headers.get('X-Stored-At') || 0)
+      const out = new Response(stale.body, stale)
+      out.headers.set('X-Cache', 'STALE')
+      out.headers.set('X-Stale', '1')
+      out.headers.set('X-Stale-Age', String(storedAt ? Math.max(0, Math.round((Date.now() - storedAt) / 1000)) : 0))
+      out.headers.set('X-Upstream-Error', lastCode)
+      out.headers.set('Cache-Control', 'no-store')
+      Object.entries(CORS).forEach(([k, v]) => out.headers.set(k, v))
+      return out
+    }
   }
 
-  const body = await up.arrayBuffer()
-  if (body.byteLength < minBytes) {
-    return json({ error: `upstream too small (${body.byteLength})` }, 502, { 'Cache-Control': 'no-store' })
+  if (dedup) {
+    // 上游"无新数据"是可用状态,不是网关错误:503 + Retry-After,前端可继续用本地快照
+    return json({ error: lastErr, code: 'UPSTREAM_DEDUP' }, 503, {
+      'Cache-Control': 'no-store',
+      'Retry-After': '1800',
+    })
   }
-  const res = new Response(body, {
-    status: 200,
-    headers: {
-      'Content-Type': contentType,
-      'Cache-Control': `public, max-age=${ttl}`,
-      'X-Content-Type-Options': 'nosniff',
-      ...CORS,
-      'X-Cache': 'MISS',
-      'X-Source': used === upstreamUrl ? 'primary' : 'fallback',
-    },
-  })
-  if (ttl >= 60) ctx.waitUntil(cache.put(cacheKey, res.clone()))
-  return res
+  return json({ error: lastErr, code: lastCode, status: lastStatus }, 502, { 'Cache-Control': 'no-store' })
 }
 
 const GRID = (v) => Math.round(v * 2) / 2
@@ -257,7 +367,7 @@ export default {
         `https://celestrak.org/NORAD/elements/gp.php?GROUP=${group}&FORMAT=tle`,
         7200, // 2h,与 CelesTrak 数据更新周期一致
         ctx,
-        { contentType: 'text/plain; charset=utf-8', minBytes: 10000 }
+        { contentType: 'text/plain; charset=utf-8', minBytes: 10000, plan: UPSTREAM['/tle'] }
       )
     }
 
@@ -265,6 +375,7 @@ export default {
       return cachedProxy('https://celestrak.org/pub/satcat.csv', 86400, ctx, {
         contentType: 'text/csv; charset=utf-8',
         minBytes: 100000,
+        plan: UPSTREAM['/satcat'],
       })
     }
 

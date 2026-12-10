@@ -1,0 +1,339 @@
+// TLE 加载协调器(框架无关,可离线确定性测试):
+//   - 并发合并:同一时刻只跑一轮;in-flight 期间的 force 只追加一轮
+//   - 卸载中止:dispose() 后不再发起请求,in-flight 请求被 abort 且结果丢弃
+//   - 来源选择:本地快照优先,本地不新鲜才回源 Worker,取参考纪元更新的一份
+//   - 降级归因:区分"数据本身不新鲜/被隔离/时钟偏差"与"某个来源失败"
+//   - 元数据:可选、严格校验、与实际记录数交叉核对,不一致即丢弃
+import { TLE_POLICY, classifyTle, parseTleMeta } from './tleStats.js'
+
+// 轮询判定:页面隐藏时不轮询;距上次成功加载超过刷新窗口才轮询
+export function shouldPoll({ lastFetch, now, hidden, policy = TLE_POLICY }) {
+  if (hidden) return false
+  if (!lastFetch) return true
+  return now - lastFetch >= policy.REFRESH_MS
+}
+
+// 加载轮次追踪:并发/排队中的轮次必须都结束,UI 才能退出 loading/refreshing。
+// 之前"每一轮结束就 setRefreshing(false)"会让 force 排队的那一轮被提前清零。
+export function createLoadTracker() {
+  let pending = 0
+  return {
+    begin() { pending += 1; return pending },
+    end() { pending = Math.max(0, pending - 1); return pending },
+    get pending() { return pending },
+    flags({ hasData }) {
+      return { loading: pending > 0 && !hasData, refreshing: pending > 0 && hasData }
+    },
+  }
+}
+
+// 只有真正带来新数据的结果才需要重新应用:
+// 缓存命中(fromCache)重新应用会重置 SGP4 推算帧,造成画面跳变与无谓状态抖动。
+export function shouldApplyResult(r) {
+  return Boolean(r && r.ok && !r.aborted && !r.fromCache)
+}
+
+// Worker 用 JSON body 的 code / 响应头 X-Upstream-Error 区分失败原因
+const UPSTREAM_ERROR_NOTES = {
+  UPSTREAM_TIMEOUT: 'worker-upstream-timeout',
+  UPSTREAM_NETWORK: 'worker-upstream-network',
+  UPSTREAM_HTTP: 'worker-upstream-http',
+  UPSTREAM_BAD_BODY: 'worker-upstream-bad-body',
+  UPSTREAM_DEDUP: 'worker-upstream-dedup',
+}
+
+const headerGet = (headers, name) => {
+  if (!headers) return null
+  if (typeof headers.get === 'function') return headers.get(name)
+  if (typeof headers === 'object') return headers[name] ?? headers[name.toLowerCase()] ?? null
+  return null
+}
+
+// 读取 Worker 响应头契约:X-Cache / X-Stale / X-Stale-Age / X-Upstream-Error
+function readWorkerSignals(res) {
+  const cacheRaw = headerGet(res?.headers, 'X-Cache')
+  const cache = cacheRaw ? String(cacheRaw).toUpperCase() : null
+  const stale = headerGet(res?.headers, 'X-Stale') === '1' || cache === 'STALE'
+  const ageRaw = headerGet(res?.headers, 'X-Stale-Age')
+  // 头缺失时必须保持 null(Number(null) 会变成 0,会被误读成"刚存下的 stale 副本")
+  const ageSec = ageRaw == null || ageRaw === '' ? NaN : Number(ageRaw)
+  const upstreamError = headerGet(res?.headers, 'X-Upstream-Error')
+  return {
+    cache,
+    stale,
+    staleAgeMs: Number.isFinite(ageSec) ? ageSec * 1000 : null,
+    upstreamError: upstreamError ? String(upstreamError) : null,
+  }
+}
+
+const abortedResult = () => ({
+  ok: false,
+  aborted: true,
+  fromCache: false,
+  source: null,
+  status: 'aborted',
+  stale: false,
+  recs: [],
+  text: null,
+  referenceEpochMs: 0,
+  ageMs: Infinity,
+  clockSkewMs: 0,
+  dropped: [],
+  meta: null,
+  degraded: false,
+  degradedReasons: [],
+  sourceNotes: [],
+  workerCache: null,
+  workerStaleAgeMs: null,
+  error: null,
+})
+
+const errorResult = (error, notes) => ({
+  ok: false,
+  aborted: false,
+  fromCache: false,
+  source: null,
+  status: 'error',
+  stale: false,
+  recs: [],
+  text: null,
+  referenceEpochMs: 0,
+  ageMs: Infinity,
+  clockSkewMs: 0,
+  dropped: [],
+  meta: null,
+  degraded: true,
+  degradedReasons: [],
+  sourceNotes: notes,
+  workerCache: null,
+  workerStaleAgeMs: null,
+  error,
+})
+
+// 只有"数据可信度/可刷新性"问题才算降级;单纯"数据旧"由 stale/status 表达,
+// 否则前端状态机(DEGRADED 优先于 SNAPSHOT)会永远盖掉"历史快照"态。
+// 导出给交互层消费:UI 的降级判定必须与这里完全一致,不能各自维护一份名单。
+export const DEGRADING_REASONS = new Set([
+  'clock-skew',
+  'future-reference',
+  'future-outliers-quarantined',
+  'meta-invalid',
+  'meta-mismatch',
+  'worker-failed',
+  'worker-unavailable',
+  // 上游失败但用了 stale 副本:绝不允许在 UI 语义上冒充实时
+  'worker-stale-copy',
+  'worker-upstream-timeout',
+  'worker-upstream-network',
+  'worker-upstream-http',
+  'worker-upstream-bad-body',
+])
+
+export function createTleLoader({
+  fetchText,
+  parse,
+  now = Date.now,
+  policy = TLE_POLICY,
+  urls,
+  minRecords = 1000,
+}) {
+  let inflight = null
+  let followUp = null
+  let disposed = false
+  let controller = null
+  let last = null
+  let lastFetch = 0
+  let runs = 0
+
+  const stats = () => ({ runs, lastFetch })
+
+  async function fetchSource(url, timeoutMs) {
+    const res = await fetchText(url, { timeoutMs, signal: controller?.signal })
+    const text = typeof res === 'string' ? res : res.text
+    const parsed = parse(text, { now: now(), policy })
+    if (!parsed || parsed.recs.length < minRecords) {
+      return { url, ok: false, reason: 'too-few-records', parsed }
+    }
+    return { url, ok: true, text, parsed, res: typeof res === 'string' ? null : res }
+  }
+
+  const evaluate = (source) => {
+    const cls = classifyTle({ summary: source.parsed.summary, now: now(), policy })
+    return { ...source, cls, usable: source.ok && cls.usable }
+  }
+
+  async function run() {
+    runs++
+    controller = new AbortController()
+    const notes = []
+    const reasons = []
+    const isAborted = () => disposed || controller.signal.aborted
+
+    try {
+      // 1) 本地快照
+      let local = null
+      try {
+        local = evaluate(await fetchSource(urls.local, policy.LOCAL_TIMEOUT_MS))
+        if (!local.usable) {
+          notes.push('local-unavailable')
+          // 记录数不足等更精确的原因一并上报(交互层的 TLE_REASON_COPY 已为其准备文案)
+          if (local.reason) notes.push(local.reason)
+        }
+      } catch {
+        if (isAborted()) return abortedResult()
+        notes.push('local-unavailable')
+        local = null
+      }
+      if (isAborted()) return abortedResult()
+
+      let best = local && local.usable ? local : null
+      const localFresh = Boolean(best && best.cls.status === 'fresh')
+
+      // 2) 本地不新鲜才回源 Worker;取参考纪元更新的一份(更旧的数据不得冒充实时)
+      if (!localFresh) {
+        let worker = null
+        try {
+          worker = evaluate(await fetchSource(urls.worker, policy.WORKER_TIMEOUT_MS))
+          if (!worker.usable) {
+            notes.push('worker-unavailable')
+            if (worker.reason) notes.push(worker.reason)
+          }
+        } catch (e) {
+          if (isAborted()) return abortedResult()
+          // Worker 明确返回了失败原因码就映射成稳定原因码,否则退回通用 worker-failed
+          notes.push((e && e.code && UPSTREAM_ERROR_NOTES[e.code]) || 'worker-failed')
+          worker = null
+        }
+        if (isAborted()) return abortedResult()
+        if (worker && worker.usable) {
+          if (!best || worker.parsed.epochRef > best.parsed.epochRef) {
+            if (best) notes.push('local-snapshot-stale')
+            best = worker
+          } else {
+            notes.push('worker-older-than-local')
+          }
+        }
+      } else {
+        notes.push('worker-not-needed')
+      }
+
+      if (!best) {
+        return errorResult('TLE 不可用(本地快照缺失且 Worker 代理失败)', notes)
+      }
+
+      // 2b) Worker 响应头契约:stale 副本 / 边缘缓存命中 / 上游失败原因
+      let workerCache = null
+      let workerStaleAgeMs = null
+      if (best.url === urls.worker) {
+        const sig = readWorkerSignals(best.res)
+        workerCache = sig.cache
+        workerStaleAgeMs = sig.staleAgeMs
+        if (sig.stale) {
+          notes.push('worker-stale-copy')
+          reasons.push('worker-stale-copy')
+        }
+        if (sig.upstreamError && UPSTREAM_ERROR_NOTES[sig.upstreamError]) {
+          notes.push(UPSTREAM_ERROR_NOTES[sig.upstreamError])
+        }
+        if (sig.cache === 'HIT') notes.push('worker-cache-hit')
+      }
+
+      // 3) 元数据(可选):严格校验 + 与实际记录数交叉核对
+      let meta = null
+      try {
+        const res = await fetchText(urls.meta, { timeoutMs: policy.META_TIMEOUT_MS, signal: controller?.signal })
+        const raw = typeof res === 'string' ? res : res.text
+        meta = parseTleMeta(raw)
+        if (!meta) {
+          reasons.push('meta-invalid')
+        } else {
+          const n = best.parsed.recs.length
+          const tolerance = Math.max(5, Math.ceil(n * 0.05))
+          if (Math.abs(meta.records - n) > tolerance) {
+            meta = null
+            reasons.push('meta-mismatch')
+          }
+        }
+      } catch {
+        if (isAborted()) return abortedResult()
+        reasons.push('no-meta')
+      }
+      if (isAborted()) return abortedResult()
+
+      const cls = best.cls
+      const degradedReasons = [...cls.reasons, ...reasons]
+      if (best.parsed.dropped?.length) degradedReasons.push('future-outliers-quarantined')
+      const degraded = degradedReasons.some((r) => DEGRADING_REASONS.has(r))
+        || notes.some((n) => DEGRADING_REASONS.has(n))
+
+      return {
+        ok: true,
+        aborted: false,
+        fromCache: false,
+        source: best.url === urls.local ? 'local' : 'worker',
+        status: best.parsed.recs.length ? cls.status : 'empty',
+        stale: cls.status === 'stale' || cls.status === 'expired',
+        recs: best.parsed.recs,
+        text: best.text,
+        referenceEpochMs: cls.referenceEpochMs,
+        ageMs: cls.ageMs,
+        // 只有"数据比本机时钟超前"才是时钟偏差;数据落后属于陈旧,由 stale 表达
+        clockSkewMs: Math.max(0, cls.clockSkewMs),
+        dropped: best.parsed.dropped || [],
+        meta,
+        degraded,
+        degradedReasons,
+        sourceNotes: notes,
+        workerCache,
+        workerStaleAgeMs,
+        error: null,
+      }
+    } catch (e) {
+      if (disposed) return abortedResult()
+      return errorResult(String(e?.message || e), notes)
+    }
+  }
+
+  function start() {
+    const p = run().then((r) => {
+      if (r.ok && !r.aborted) {
+        last = r
+        lastFetch = now()
+      }
+      return r
+    })
+    inflight = p
+    const clear = () => { if (inflight === p) inflight = null }
+    p.then(clear, clear)
+    return p
+  }
+
+  async function load({ force = false } = {}) {
+    if (disposed) return abortedResult()
+    if (inflight) {
+      if (!force) return inflight
+      // in-flight 期间的强制刷新:等当前轮结束后再跑一轮,且只追加一轮
+      if (!followUp) {
+        followUp = inflight
+          .then(() => {
+            followUp = null
+            return disposed ? abortedResult() : start()
+          })
+          .catch((e) => {
+            followUp = null
+            throw e
+          })
+      }
+      return followUp
+    }
+    if (!force && last && now() - lastFetch < policy.REFRESH_MS) return { ...last, fromCache: true }
+    return start()
+  }
+
+  function dispose() {
+    disposed = true
+    try { controller?.abort() } catch { /* ignore */ }
+  }
+
+  return { load, dispose, stats }
+}

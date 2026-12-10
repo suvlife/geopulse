@@ -1,0 +1,619 @@
+// 交互与无障碍的纯逻辑层：不依赖 DOM / React，便于单测。
+// 约定：hooks 旧字段（loading / error / updatedAt / source）保持兼容，
+// 架构专家新增的 refreshing / stale / degraded / snapshot 字段按"有则优先"消费。
+import { fmtTime } from './geo.js'
+// 降级名单的唯一事实来源在架构侧(tleLoader):UI 不得自行维护一份,
+// 否则新增原因码时两边会漂移,出现"loader 说不降级、UI 说降级"或反之。
+import { DEGRADING_REASONS as TLE_DEGRADING_REASONS } from '../hooks/tleLoader.js'
+
+// 模块顺序必须与现有 .tab 顺序一致（scripts/*.mjs 依赖第 5 个 tab 为船舶）
+export const MODES = [
+  { id: 'typhoon', label: '台风', icon: '🌀' },
+  { id: 'quake', label: '地震', icon: '🌍' },
+  { id: 'flight', label: '航班', icon: '✈️' },
+  { id: 'satellite', label: '卫星', icon: '🛰' },
+  { id: 'ship', label: '船舶', icon: '🚢' },
+]
+
+export const modeIndex = (id) => MODES.findIndex((m) => m.id === id)
+
+// 数据状态：区分"加载中 / 刷新中 / 实时 / 无数据 / 请求失败 / 旧数据 / 降级 / 历史快照"
+export const STATUS = Object.freeze({
+  LOADING: 'loading',
+  REFRESHING: 'refreshing',
+  READY: 'ready',
+  EMPTY: 'empty',
+  ERROR: 'error',
+  STALE_ERROR: 'stale-error',
+  STALE_DELAY: 'stale-delay',
+  DEGRADED: 'degraded',
+  SNAPSHOT: 'snapshot',
+})
+
+// 多久没更新就算"数据延迟"（各模块轮询周期不同）
+export const STALE_MS = {
+  typhoon: 15 * 60e3, // 5 分钟轮询
+  quake: 5 * 60e3, // 2 分钟轮询
+  flight: 3 * 60e3, // 60 秒轮询 + 180 秒边缘缓存
+  satellite: 6 * 3600e3, // TLE 快照
+  ship: 3 * 60e3, // AIS 流 1.5s 同步
+}
+
+const EMPTY_HINTS = {
+  typhoon: '当前没有可展示的台风。可稍后刷新，或等待数据源更新。',
+  quake: '当前筛选条件下没有地震记录。可放宽最小震级或切换时间范围。',
+  flight: '当前视野内暂无航班。可移动或缩小地图到其他区域。',
+  satellite: '当前没有可展示的卫星。可清除搜索词或开启更多星座分组。',
+  ship: '当前视野内暂无船舶。可移动地图到繁忙航道后再试。',
+}
+
+export const emptyHint = (mode) =>
+  EMPTY_HINTS[mode] || '当前条件下没有可展示的数据。'
+
+/**
+ * 判定模块的数据状态。字段全部可选，缺省时按"无数据"处理。
+ * 优先级：失败(无数据) > 加载中 > 降级 > 历史快照 > 失败(有旧数据) > 无数据 > 延迟 > 刷新中 > 实时
+ */
+export function resolveDataStatus(input = {}) {
+  const {
+    loading = false,
+    refreshing = false,
+    connecting = false,
+    error = null,
+    count = 0,
+    updatedAt = null,
+    now = Date.now(),
+    staleMs = null,
+    stale = false,
+    degraded = false,
+    demo = false,
+    snapshot = false,
+  } = input || {}
+
+  const n = Number.isFinite(Number(count)) ? Number(count) : 0
+  const hasError = !!error
+
+  // 失败且手上没有任何数据：必须说"请求失败"，不能因为正在重试而说成"加载中"
+  if (hasError && n === 0) return STATUS.ERROR
+  if ((loading || connecting) && n === 0) return STATUS.LOADING
+  if (degraded || demo) return STATUS.DEGRADED
+  if (snapshot) return STATUS.SNAPSHOT
+  if (hasError) return STATUS.STALE_ERROR
+  if (n === 0) return STATUS.EMPTY
+  if (stale) return STATUS.STALE_DELAY
+  if (staleMs != null && Number.isFinite(updatedAt) && now - updatedAt > staleMs) {
+    return STATUS.STALE_DELAY
+  }
+  if (loading || refreshing) return STATUS.REFRESHING
+  return STATUS.READY
+}
+
+const TONES = {
+  [STATUS.READY]: 'live',
+  [STATUS.REFRESHING]: 'live',
+  [STATUS.LOADING]: 'muted',
+  [STATUS.EMPTY]: 'muted',
+  [STATUS.ERROR]: 'error',
+  [STATUS.STALE_ERROR]: 'warn',
+  [STATUS.STALE_DELAY]: 'warn',
+  [STATUS.DEGRADED]: 'warn',
+  [STATUS.SNAPSHOT]: 'warn',
+}
+
+// 复用现有 .badge / .badge.live / .badge.demo，附加 gp- 语义 class 供视觉专家细化
+const BADGE_CLASS = {
+  live: 'badge live',
+  warn: 'badge demo gp-badge-warn',
+  error: 'badge demo gp-badge-error',
+  muted: 'badge gp-badge-muted',
+}
+
+const timeText = (t) => (Number.isFinite(t) ? fmtTime(t) : null)
+
+/**
+ * 状态 → 中文 microcopy。
+ * 返回 { code, tone, badgeClass, badge, headline, detail, alert }
+ * 铁律：除 ready/refreshing 外，绝不出现"实时"字样。
+ */
+export function statusCopy(status, ctx = {}) {
+  const { error = null, updatedAt = null, now = Date.now(), module: mod = null, detail: detailOverride = null } = ctx || {}
+  const code = TONES[status] ? status : 'unknown'
+  const tone = TONES[code] || 'muted'
+  const when = timeText(updatedAt)
+  const errText = error ? `：${error}` : ''
+
+  let badge = '状态未知'
+  let headline = '数据状态未知'
+  let detail = '请稍后重试或刷新页面。'
+  let alert = false
+
+  switch (code) {
+    case STATUS.READY:
+      badge = '实时数据'
+      headline = when ? `更新于 ${when}` : '数据已就绪'
+      detail = ''
+      break
+    case STATUS.REFRESHING:
+      badge = '实时数据'
+      headline = when ? `更新于 ${when} · 正在刷新…` : '正在刷新…'
+      detail = ''
+      break
+    case STATUS.LOADING:
+      badge = '加载中'
+      headline = '正在加载数据…'
+      detail = '首次加载可能需要数秒；若长时间无响应，可点击右上角刷新重试。'
+      break
+    case STATUS.EMPTY:
+      badge = '暂无数据'
+      headline = '暂无数据'
+      detail = emptyHint(mod)
+      break
+    case STATUS.ERROR:
+      badge = '加载失败'
+      headline = `请求失败${errText}`
+      detail = '尚未获取到任何数据。可点击"重试"，系统也会自动重试。'
+      alert = true
+      break
+    case STATUS.STALE_ERROR:
+      badge = '数据未更新'
+      headline = `刷新失败${errText}`
+      detail = `当前显示的是${when ? ` ${when} 的` : ''}旧数据，不是实时数据。`
+      alert = true
+      break
+    case STATUS.STALE_DELAY:
+      badge = '数据延迟'
+      headline = `数据延迟：已 ${fmtAgeZh(now - updatedAt)}未更新`
+      detail = `当前显示的是${when ? ` ${when} 的` : ''}数据，可能不是最新状态。`
+      break
+    case STATUS.DEGRADED:
+      badge = '演示数据'
+      headline = '当前为演示数据（非实时）'
+      detail = `数据源不可用${errText}，已切换为演示数据；系统会自动重连。`
+      break
+    case STATUS.SNAPSHOT:
+      badge = '历史快照'
+      headline = '历史快照（非实时）'
+      detail = detailOverride || '当前展示的是历史记录，不是实时数据。'
+      break
+    default:
+      break
+  }
+
+  // 允许调用方覆盖说明文案（如卫星 TLE 纪元时效），但绝不覆盖"不是实时"的事实
+  const finalDetail = detailOverride || detail
+  return { code, tone, badgeClass: BADGE_CLASS[tone], badge, headline, detail: finalDetail, alert }
+}
+
+// 只有"值得打断用户"的状态变化才播报，避免每次轮询都刷屏
+const ANNOUNCE = new Set([
+  STATUS.ERROR, STATUS.STALE_ERROR, STATUS.STALE_DELAY,
+  STATUS.DEGRADED, STATUS.SNAPSHOT, STATUS.EMPTY,
+])
+
+export function shouldAnnounce(prev, next) {
+  if (!next || next === prev) return false
+  if (next === STATUS.REFRESHING || next === STATUS.LOADING) return false
+  if (next === STATUS.READY) return true
+  return ANNOUNCE.has(next)
+}
+
+export function fmtAgeZh(ms) {
+  if (!Number.isFinite(ms) || ms < 0) return '未知时长'
+  const s = Math.floor(ms / 1000)
+  if (s < 60) return `${s} 秒`
+  const m = Math.floor(s / 60)
+  if (m < 60) return `${m} 分钟`
+  const h = Math.floor(m / 60)
+  if (h < 24) return `${h} 小时`
+  return `${Math.floor(h / 24)} 天`
+}
+
+const num = (v, digits = 1) => (Number.isFinite(Number(v)) ? Number(v).toFixed(digits) : null)
+
+/** 选中某条数据时给读屏用户的一句中文播报；字段缺失时降级为通用文案 */
+export function describeSelection(mode, item) {
+  if (!item) return ''
+  const parts = []
+  switch (mode) {
+    case 'quake': {
+      const mag = num(item.mag)
+      if (mag) parts.push(`M${mag}`)
+      if (item.place) parts.push(String(item.place))
+      const depth = Number.isFinite(Number(item.depth)) ? Math.round(Number(item.depth)) : null
+      if (depth != null) parts.push(`深度 ${depth} 公里`)
+      return `已选中地震${parts.length ? ` ${parts.join(' · ')}` : ''}`
+    }
+    case 'flight': {
+      if (item.callsign) parts.push(String(item.callsign))
+      if (item.type) parts.push(String(item.type))
+      return `已选中航班${parts.length ? ` ${parts.join(' · ')}` : ''}`
+    }
+    case 'satellite': {
+      if (item.name) parts.push(String(item.name))
+      if (item.norad != null) parts.push(`NORAD ${item.norad}`)
+      return `已选中卫星${parts.length ? ` ${parts.join(' · ')}` : ''}`
+    }
+    case 'ship': {
+      if (item.name) parts.push(String(item.name))
+      if (item.mmsi != null) parts.push(`MMSI ${item.mmsi}`)
+      return `已选中船舶${parts.length ? ` ${parts.join(' · ')}` : ''}`
+    }
+    case 'typhoon': {
+      if (item.name) parts.push(String(item.name))
+      return `已选中台风${parts.length ? ` ${parts.join(' · ')}` : ''}`
+    }
+    default:
+      return '已选中一条数据'
+  }
+}
+
+/** tablist 的方向键索引计算；返回 -1 表示"不接管该按键"（Tab / Enter / Escape 等保持原生行为） */
+export function rovingIndex(current, key, count) {
+  if (!Number.isFinite(count) || count <= 0) return -1
+  const i = Number.isFinite(current) ? current : 0
+  switch (key) {
+    case 'ArrowRight':
+    case 'ArrowDown':
+      return (i + 1) % count
+    case 'ArrowLeft':
+    case 'ArrowUp':
+      return (i - 1 + count) % count
+    case 'Home':
+      return 0
+    case 'End':
+      return count - 1
+    default:
+      return -1
+  }
+}
+
+export function cycleValue(list, current) {
+  if (!Array.isArray(list) || !list.length) return current
+  const i = list.indexOf(current)
+  return list[(i + 1) % list.length]
+}
+
+export function panelToggleCopy(open, title = '数据') {
+  return {
+    text: open ? '收起' : '展开',
+    label: `${open ? '收起' : '展开'}${title}面板`,
+    expanded: !!open,
+  }
+}
+
+export function prefersReducedMotion(win) {
+  try {
+    return !!win?.matchMedia?.('(prefers-reduced-motion: reduce)').matches
+  } catch {
+    return false
+  }
+}
+
+export function flyDuration(ms, reduced) {
+  return reduced ? 0 : ms
+}
+
+export function shouldAnimatePulse(reduced, animPaused) {
+  return !reduced && !animPaused
+}
+
+/** 列表计数文案：总数 / 筛选数 / 截断提示（列表只渲染前 N 条，必须如实告知） */
+export function resultCountCopy({ shown = 0, total = 0, query = '', unit = '条', limit = 0 } = {}) {
+  const parts = [query ? `筛选出 ${shown} ${unit}` : `共 ${total} ${unit}`]
+  if (limit && shown > limit) parts.push(`仅显示前 ${limit} ${unit}`)
+  return parts.join('，')
+}
+
+// ── 卫星 TLE：稳定原因码 → 用户可读中文 ────────────────────────────────
+// 原因码全集来自 src/hooks/tleStats.js、src/hooks/tleLoader.js 与 scripts/tle-snapshot.mjs。
+// 架构专家新增原因码时：未收录的码只会进 unknown（不渲染文案），但状态一律按"降级"处理，
+// 绝不因为"看不懂"就把可疑数据说成实时。新增码请在这里补一条中文说明。
+export const TLE_REASON_COPY = Object.freeze({
+  // 纪元 / 时钟
+  'clock-skew': '本机时钟与星历纪元相差较大，推算位置可能整体偏移',
+  'future-reference': '参考纪元晚于当前时间，至少 1% 的记录位于未来',
+  'future-systemic': '上游数据整体晚于当前时间，疑似上游时钟错乱',
+  'future-outliers-quarantined': '已隔离纪元严重超前的个别异常记录',
+  // 快照时效
+  'snapshot-stale': '星历快照已超过 24 小时未更新',
+  'snapshot-expired': '星历快照已超过 7 天，低轨位置误差可能很大',
+  'snapshot-too-old': '星历快照过于陈旧，已判定不可用',
+  'empty': '上游没有返回任何星历记录',
+  'too-few-records': '星历记录数量异常偏少，已拒绝该来源',
+  // 元数据
+  'meta-invalid': '星历元数据格式校验未通过，已忽略',
+  'meta-mismatch': '星历元数据与实际记录数不符，已忽略',
+  'no-meta': '缺少星历元数据，无法交叉核对记录数',
+  // 本地快照
+  'local-unavailable': '本地星历快照不可用',
+  'local-snapshot-stale': '本地星历快照比 Worker 返回的数据旧',
+  // Worker / 上游（运行期）
+  'worker-unavailable': 'Worker 代理不可用',
+  'worker-failed': 'Worker 取数失败',
+  'worker-not-needed': '本地快照足够新，无需回源 Worker',
+  'worker-older-than-local': 'Worker 返回的数据比本地快照更旧，已保留本地快照',
+  'worker-stale-copy': 'Worker 返回的是过期副本，不是实时数据',
+  'worker-cache-hit': 'Worker 命中边缘缓存',
+  'worker-upstream-timeout': '上游请求超时',
+  'worker-upstream-network': '上游网络错误',
+  'worker-upstream-http': '上游返回 HTTP 错误',
+  'worker-upstream-bad-body': '上游返回的数据无法解析',
+  'worker-upstream-dedup': '上游对重复请求做了去重限流',
+  'refresh-failed': '后台刷新失败，仍在使用旧副本',
+  // 上游（构建期 / 通用别名，保持与既有原因码命名兼容）
+  'upstream-dedup': '上游对重复请求做了去重限流',
+  'upstream-timeout': '上游请求超时',
+  'upstream-network-error': '上游网络错误',
+  'upstream-http-error': '上游返回 HTTP 错误',
+  'upstream-corrupt': '上游返回的数据无法解析',
+  'upstream-too-many-future': '上游数据中未来纪元记录过多',
+  'upstream-future-systemic': '上游数据整体晚于当前时间',
+  'upstream-too-old': '上游数据过于陈旧',
+  'http-error': '构建期上游返回 HTTP 错误',
+  'network-error': '构建期上游网络错误',
+  'too-many-future': '构建期数据中未来纪元记录过多',
+  'too-old': '构建期数据过于陈旧',
+  'kept-existing': '构建期保留了上一份可用快照',
+  'skipped-fresh': '构建期快照仍新鲜，已跳过回源',
+  'no-snapshot': '构建期没有可用快照',
+})
+
+const asCodeList = (v) => (Array.isArray(v) ? v.filter((c) => typeof c === 'string' && c.trim()) : [])
+
+/**
+ * 原因码 → 中文条目。顺序：degradedReasons → sourceNotes → （隔离记录）→ 后台刷新失败。
+ * 未知码只进 unknown，不产生文案（"有则用、无则忽略"）。
+ * 返回 { items: [{ code, text }], unknown: [code], lines: [text] }
+ */
+export function describeTleReasons(input = {}) {
+  const i = input || {}
+  const droppedRaw = i.dropped
+  const droppedCount = Array.isArray(droppedRaw)
+    ? droppedRaw.length
+    : Number.isFinite(Number(droppedRaw)) && Number(droppedRaw) > 0 ? Number(droppedRaw) : 0
+  const quarantineNote = droppedCount ? `（已隔离 ${droppedCount} 条）` : ''
+
+  const items = []
+  const unknown = []
+  const seen = new Set()
+  const push = (code) => {
+    if (typeof code !== 'string' || !code || seen.has(code)) return
+    seen.add(code)
+    const base = TLE_REASON_COPY[code]
+    if (!base) { unknown.push(code); return }
+    items.push({
+      code,
+      text: code === 'future-outliers-quarantined' && quarantineNote ? `${base}${quarantineNote}` : base,
+    })
+  }
+
+  for (const code of asCodeList(i.reasons ?? i.tleDegradedReasons)) push(code)
+  for (const code of asCodeList(i.notes ?? i.tleSourceNotes)) push(code)
+  if (droppedCount && !seen.has('future-outliers-quarantined')) push('future-outliers-quarantined')
+
+  const err = i.refreshError ?? i.tleRefreshError
+  if (err) {
+    const suffix = `（${String(err)}）`
+    const hit = items.find((it) => it.code === 'refresh-failed')
+    if (hit) hit.text = `${hit.text}${suffix}`
+    else items.push({ code: 'refresh-failed', text: `${TLE_REASON_COPY['refresh-failed']}${suffix}` })
+  }
+
+  return { items, unknown, lines: items.map((it) => it.text) }
+}
+
+/**
+ * 卫星模块的状态机（与 resolveDataStatus 平行，但以 TLE 纪元/来源契约为准）。
+ * 输入同时接受新字段（tleStatus / tleSource / tleDegradedReasons / tleSourceNotes /
+ * tleMeta / tleDropped / tleRefreshError）与旧字段（tleWarn / tleExpired / tleAge）。
+ * 返回除 statusCopy 的字段外，额外给出 live / reasons / unknown / sourceLabel。
+ * 铁律：只有 fresh 且无任何降级/快照信号时 live 才为 true。
+ */
+export function tleStatusCopy(input = {}) {
+  const i = input || {}
+  const count = Number.isFinite(Number(i.count)) ? Number(i.count) : 0
+  const now = Number.isFinite(Number(i.now)) ? Number(i.now) : Date.now()
+  const updatedAt = Number.isFinite(Number(i.updatedAt)) ? Number(i.updatedAt) : null
+  const tleAge = Number.isFinite(Number(i.tleAge)) ? Number(i.tleAge) : null
+  const rawStatus = i.tleStatus ?? i.status
+  const tleStatus = typeof rawStatus === 'string' ? rawStatus : null
+  const rawSource = i.tleSource ?? i.source
+  const tleSource = typeof rawSource === 'string' ? rawSource : null
+  const rawMeta = i.tleMeta ?? i.meta
+  const meta = rawMeta && typeof rawMeta === 'object' ? rawMeta : null
+  const error = i.error ?? null
+  const refreshError = i.refreshError ?? i.tleRefreshError ?? null
+  const loading = !!i.loading || tleStatus === 'loading'
+  const refreshing = !!i.refreshing
+  const skew = Number.isFinite(Number(i.clockSkewMs)) ? Number(i.clockSkewMs) : null
+  const skewStale = skew != null && Math.abs(skew) > 60e3
+
+  const info = describeTleReasons({
+    reasons: i.degradedReasons ?? i.tleDegradedReasons,
+    notes: i.sourceNotes ?? i.tleSourceNotes,
+    dropped: i.dropped ?? i.tleDropped,
+    refreshError,
+  })
+
+  const snapshotLike = tleStatus === 'stale' || tleStatus === 'expired' || !!i.stale
+    || !!i.tleWarn || !!i.tleExpired || meta?.source === 'last-known-good'
+  // 降级判定只有三个来源,且必须与架构侧一致:
+  //   1) loader 自己算出的 degraded 标志;
+  //   2) 架构侧 DEGRADING_REASONS 里的原因码(纯信息性 note 如 worker-cache-hit /
+  //      worker-upstream-dedup,以及纯时效码如 snapshot-stale,都**不**降级 ——
+  //      否则会盖掉"历史快照"态,或把边缘缓存命中说成降级);
+  //   3) 未知原因码:看不懂 ≠ 没问题,一律降级,绝不显示实时。
+  const allCodes = [
+    ...asCodeList(i.degradedReasons ?? i.tleDegradedReasons),
+    ...asCodeList(i.sourceNotes ?? i.tleSourceNotes),
+  ]
+  const hasDegradingCode = allCodes.some((c) => TLE_DEGRADING_REASONS.has(c))
+  const degradedLike = !!i.degraded || hasDegradingCode || info.unknown.length > 0
+
+  let code
+  if (count === 0) {
+    if (error) code = STATUS.ERROR
+    else if (loading) code = STATUS.LOADING
+    else code = STATUS.EMPTY
+  } else if (error || refreshError) {
+    code = STATUS.STALE_ERROR
+  } else if (degradedLike) {
+    code = STATUS.DEGRADED
+  } else if (snapshotLike) {
+    code = STATUS.SNAPSHOT
+  } else if (skewStale) {
+    code = STATUS.STALE_DELAY
+  } else if (loading || refreshing) {
+    code = STATUS.REFRESHING
+  } else {
+    code = STATUS.READY
+  }
+
+  const when = timeText(updatedAt)
+  const ageText = tleAge != null ? fmtAgeZh(tleAge) : null
+  const errText = error ? `：${error}` : refreshError ? `：${refreshError}` : ''
+  const reasonText = info.lines.join('；')
+  const live = code === STATUS.READY || code === STATUS.REFRESHING
+  let badge = '状态未知'
+  let headline = '数据状态未知'
+  let detail = '请稍后重试或刷新页面。'
+  let alert = false
+
+  switch (code) {
+    case STATUS.READY:
+      badge = '实时数据'
+      headline = when ? `更新于 ${when}` : '数据已就绪'
+      detail = ''
+      break
+    case STATUS.REFRESHING:
+      badge = '实时数据'
+      headline = when ? `更新于 ${when} · 正在刷新…` : '正在刷新…'
+      detail = ''
+      break
+    case STATUS.LOADING:
+      badge = '加载中'
+      headline = '正在加载数据…'
+      detail = '首次加载星历数据可能需要数秒；若长时间无响应，可点击右上角刷新重试。'
+      break
+    case STATUS.EMPTY:
+      badge = '暂无数据'
+      headline = '暂无数据'
+      detail = emptyHint('satellite')
+      break
+    case STATUS.ERROR:
+      badge = '加载失败'
+      headline = `请求失败${errText}`
+      detail = '尚未获取到任何星历数据。可点击"重试"，系统也会自动重试。'
+      alert = true
+      break
+    case STATUS.STALE_ERROR:
+      badge = '数据未更新'
+      headline = `刷新失败${errText}`
+      detail = `当前仍使用${ageText ? ` ${ageText}前的` : ''}旧星历副本，不是实时数据；位置由本地 SGP4 推算。`
+      alert = true
+      break
+    case STATUS.DEGRADED:
+      badge = '降级数据'
+      headline = '数据可信度降级（非实时）'
+      detail = [
+        reasonText,
+        info.unknown.length ? '数据源报告了未识别的原因码，已按降级处理' : '',
+        '当前位置由本地 SGP4 推算，不是实时观测。',
+      ].filter(Boolean).join('；')
+      break
+    case STATUS.SNAPSHOT:
+      badge = '历史快照'
+      headline = '历史快照（非实时）'
+      detail = `当前使用${ageText ? ` ${ageText}前的` : ''}星历快照副本，不是实时数据；位置由本地 SGP4 推算。`
+      break
+    case STATUS.STALE_DELAY:
+      badge = '数据延迟'
+      headline = `数据延迟：星历已 ${ageText || '较久'}未更新`
+      detail = `当前显示的是${when ? ` ${when} 的` : ''}推算结果，不是实时观测。`
+      break
+    default:
+      break
+  }
+
+  let sourceLabel
+  if (tleSource === 'worker') sourceLabel = '数据来源：Worker 服务'
+  else if (tleSource === 'local') sourceLabel = '数据来源：本地快照'
+  else if (meta?.source === 'last-known-good') sourceLabel = '数据来源：本地最后可用副本'
+  else if (meta?.source === 'celestrak') sourceLabel = '数据来源：CelesTrak 快照'
+  else sourceLabel = '数据来源：TLE 快照'
+
+  const tone = TONES[code] || 'muted'
+  return {
+    code, tone, badgeClass: BADGE_CLASS[tone], badge, live, headline, detail, alert,
+    reasons: info.items, unknown: info.unknown, lines: info.lines, sourceLabel,
+  }
+}
+
+// ── 地图视口内边距：按真实 DOM 测量，避免目标被顶栏/面板遮住 ──────────
+const numOr = (v, d) => (Number.isFinite(Number(v)) ? Number(v) : d)
+
+/**
+ * 计算 fitBounds / 控件避让所需的 padding。
+ * - top    = 实测顶栏高度 + 16（窄屏顶栏变两行时自动跟随）
+ * - sheet  = 面板是否贴底（占满宽度）→ 用 bottom；否则用 left（面板右边缘 + 24）
+ * - controlBottom = 右下 MapLibre 控件需要上移的像素（桌面为 0）
+ * 缺少测量时回退到启发式，绝不抛错。
+ */
+export function computeViewportInsets(input = {}) {
+  const {
+    panelRect = null,
+    viewportWidth = null,
+    viewportHeight = null,
+    headerHeight = null,
+  } = input || {}
+  const vw = numOr(viewportWidth, 1280)
+  const vh = numOr(viewportHeight, 800)
+  const GAP = 16
+  const top = Math.round(Math.max(0, numOr(headerHeight, 64)) + GAP)
+  const maxBottom = Math.round(vh * 0.6)
+
+  const rect = panelRect && typeof panelRect === 'object' ? panelRect : null
+  const rw = rect ? Math.max(0, numOr(rect.width, 0)) : 0
+  const rh = rect ? Math.max(0, numOr(rect.height, 0)) : 0
+  const rr = rect ? Math.max(0, numOr(rect.right, 0)) : 0
+  const sheet = rect ? rw >= vw * 0.8 : vw <= 860
+
+  let left
+  let right
+  let bottom
+  let controlBottom
+  if (sheet) {
+    const h = rect ? rh : Math.round(vh * 0.46)
+    bottom = Math.min(maxBottom, Math.round(h + GAP))
+    // 控件必须留在面板之上；面板过高时也要给地图留出可操作区域
+    controlBottom = Math.max(0, Math.min(Math.round(h + GAP), vh - top - 96))
+    left = 16
+    right = 16
+  } else {
+    left = rr > 0 ? Math.round(rr + 24) : 24
+    right = 48
+    bottom = Math.min(maxBottom, 48)
+    controlBottom = 0
+  }
+
+  // 顶栏 + 面板不得吞掉整张地图
+  if (top + bottom >= vh) bottom = Math.max(0, Math.floor(vh - top - 1))
+
+  return { top, bottom, left, right, sheet, controlBottom }
+}
+
+/**
+ * 把实测出来的偏移写到 MapLibre 右下控件容器上（内联样式优先于样式表的 --sheet-h）。
+ * 没有测量值时清除内联样式，回退到视觉专家的 CSS。
+ */
+export function applyControlOffset(el, insets) {
+  if (!el || !el.style) return false
+  const px = insets && Number.isFinite(Number(insets.controlBottom)) ? Math.round(Number(insets.controlBottom)) : null
+  // 桌面端不需要避让（0）：清除内联样式，保留样式表里的安全区内边距
+  if (px == null || px <= 0) {
+    el.style.removeProperty?.('bottom')
+    return false
+  }
+  el.style.bottom = `${px}px`
+  return true
+}
