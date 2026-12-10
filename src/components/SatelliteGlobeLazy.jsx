@@ -1,4 +1,5 @@
 import { Component, Suspense, lazy, useMemo, useState } from 'react'
+import { COPY } from '../copy.js'
 
 // 卫星地球懒加载包装:deck.gl GlobeView + @deck.gl/geo-layers(TileLayer)只有卫星模式用得到,
 // 放进独立 chunk 后首屏不再为它付解析/执行成本。
@@ -20,7 +21,7 @@ function GlobeLoading() {
   return (
     <div className="map-loading" style={centerStyle} role="status" aria-live="polite">
       <span className="spinner" />
-      卫星地球加载中…
+      {COPY.common.globeLoading}
     </div>
   )
 }
@@ -37,18 +38,18 @@ class GlobeErrorBoundary extends Component {
 
   componentDidCatch(error) {
     // 保留原始堆栈,便于定位 chunk 加载失败 / WebGL 初始化失败
-    console.error('[SatelliteGlobe] 加载失败', error)
+    console.error('[SatelliteGlobe] chunk 载入失败', error)
   }
 
   render() {
     if (!this.state.error) return this.props.children
     return (
       <div className="map-loading" style={centerStyle} role="alert">
-        <span>🛰 卫星地球加载失败</span>
+        <span>{COPY.common.globeLoadFailed}</span>
         <button
           type="button"
           className="refresh-btn"
-          title="重新加载卫星地球"
+          title={COPY.common.globeRetry}
           onClick={() => this.props.onRetry?.()}
         >
           ⟳

@@ -327,6 +327,7 @@ export const TLE_REASON_COPY = Object.freeze({
   // 本地快照
   'local-unavailable': '本地星历快照不可用',
   'local-snapshot-stale': '本地星历快照比 Worker 返回的数据旧',
+  'tle-unavailable': '本地快照与 Worker 代理均不可用',
   // Worker / 上游（运行期）
   'worker-unavailable': 'Worker 代理不可用',
   'worker-failed': 'Worker 取数失败',

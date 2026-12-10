@@ -20,6 +20,13 @@ function coordOf(lon, lat) {
   return Number.isFinite(x) && Number.isFinite(y) && Math.abs(y) <= 90 ? [x, y] : null
 }
 
+// 来源标签:Worker 用 X-Source 响应头(缓存副本同样带)标明这一份数据真实来自哪个上游;
+// 两源都只返回空结果时上游给的是 none,不能当成来源名显示,此时返回 null 由面板回退到通用标签。
+export function sourceLabel(header, bodySource) {
+  const raw = String(header || bodySource || '').trim()
+  return raw && raw !== 'none' ? raw : null
+}
+
 // adsb.lol / adsb.fi 均为 readsb 格式
 export function normalize(d, fetchedAt) {
   return (d.ac || [])
@@ -84,7 +91,7 @@ export function useFlights(center, enabled) {
 
       const fetchedAt = Date.now()
       const flights = normalize(data, fetchedAt)
-      const source = r.headers.get('X-Source') || 'adsb.lol'
+      const source = sourceLabel(r.headers.get('X-Source'), data?.source)
 
       // 轨迹累积:每次轮询追加新位置,选中的飞机即可画出历史航路
       const trails = trailsRef.current

@@ -9,6 +9,7 @@ import ToggleChip from './ui/ToggleChip.jsx'
 import {
   resultCountCopy, tleStatusCopy,
 } from '../utils/interaction.js'
+import { COPY, badge, errorReason } from '../copy.js'
 
 const SPEED_OPTIONS = [0, 1, 10, 60, 300, 1000]
 const LIST_LIMIT = 300
@@ -57,10 +58,14 @@ export default function SatellitePanel({
     ? ORBIT_FALLBACK.find((o) => selected.alt <= o.maxAlt) || ORBIT_FALLBACK[0]
     : null
   const total = satellites.length
+  const ageText = tleAge == null ? null
+    : tleAge < 3600e3 ? `${Math.round(tleAge / 60000)} 分钟`
+    : tleAge < 86400e3 ? `${(tleAge / 3600e3).toFixed(1)} 小时`
+    : `${(tleAge / 86400e3).toFixed(1)} 天`
   // TLE 是构建快照：过期/stale 副本必须说"历史快照"，不能显示"实时"。
   // App 传入的 status 已包含原因码与来源；这里只做缺省兜底（旧字段也兼容）。
   const st = status ?? tleStatusCopy({
-    count: total, now: Date.now(), updatedAt, tleAge, loading, error, tleWarn, tleExpired,
+    count: total, now: Date.now(), updatedAt, tleAge, loading, error: error ? errorReason(error) : null, tleWarn, tleExpired,
   })
   const reasons = Array.isArray(st.reasons) ? st.reasons : []
 
@@ -77,23 +82,37 @@ export default function SatellitePanel({
     if (row) requestAnimationFrame(() => row.focus?.())
   }
 
+  // 还没有任何数据:加载中(从未成功拉取过也视为加载中) / 加载失败 / 按星历时效
+  const pending = loading || (!updatedAt && !error && !total)
+  const state = pending && !total ? 'loading' : error && !total ? 'failed' : tleExpired ? 'expired' : tleWarn ? 'stale' : 'live'
+  const badgeText = badge(COPY.satellite.source, COPY.satellite.badge[state])
+  const panelStatus = { ...st, badge: badgeText, badgeClass: state === 'live' ? 'badge live' : state === 'failed' ? 'badge error' : 'badge demo' }
+
   return (
     <PanelFrame
       mode="satellite"
       title="🛰 卫星追踪"
       source={st.sourceLabel || 'CelesTrak'}
-      status={st}
+      status={panelStatus}
       open={open}
       onToggle={onToggle}
       onRetry={onRetry}
       onEscape={clearSelection}
     >
+      {error && (
+        <div className="error-tip">
+          {(total ? COPY.satellite.error.stale : COPY.satellite.error.load)(errorReason(error))}
+        </div>
+      )}
       {reasons.length > 0 && (
         <ul className="gp-reason-list" aria-label="数据状态说明">
           {reasons.map((r) => (
             <li key={r.code} className="gp-reason-item">{r.text}</li>
           ))}
         </ul>
+      )}
+      {!error && tleWarn && (
+        <div className="notice-tip">{COPY.satellite.degraded.stale(ageText, tleExpired)}</div>
       )}
 
       {loading && progress > 0 && progress < 1 && (
@@ -109,7 +128,7 @@ export default function SatellitePanel({
 
       <div className="stat-grid">
         <div className="stat-card">
-          <div className="stat-value">{loading && !total ? '…' : total.toLocaleString()}</div>
+          <div className="stat-value">{pending && !total ? COPY.common.placeholder : total.toLocaleString()}</div>
           <div className="stat-label">在轨目标</div>
         </div>
         <div className="stat-card">
@@ -172,7 +191,7 @@ export default function SatellitePanel({
       <SearchField
         id="gp-search-satellite"
         label="搜索卫星名称或 NORAD ID"
-        placeholder="🔍 搜索卫星名称 / NORAD ID(如 ISS、STARLINK-1008)…"
+        placeholder="🔍 搜索卫星名称 / NORAD ID（如 ISS、STARLINK-1008）…"
         value={query}
         onChange={setQuery}
         countText={countText}
@@ -219,7 +238,7 @@ export default function SatellitePanel({
 
           {cat && (
             <div className="satcat-box">
-              <h3 className="section-title" style={{ margin: '10px 0 6px' }}>📋 档案(SATCAT)</h3>
+              <h3 className="section-title" style={{ margin: '10px 0 6px' }}>📋 档案（SATCAT）</h3>
               <div className="flight-detail-grid">
                 {cat.owner && <div><i>所属</i>{cat.owner}</div>}
                 {cat.launch && <div><i>发射日期</i>{cat.launch}</div>}
@@ -263,11 +282,14 @@ export default function SatellitePanel({
             </div>
           </RowButton>
         ))}
-        {!loading && !filtered.length && <div className="empty">{query ? '没有匹配的卫星' : '正在加载 TLE 数据…'}</div>}
+        {pending && !total && <div className="empty">{COPY.satellite.loading}</div>}
+        {!pending && !filtered.length && (
+          <div className="empty">{query.trim() ? COPY.satellite.empty.noMatch : COPY.satellite.empty.list}</div>
+        )}
       </div>
 
       <footer className="foot-note">
-        数据:CelesTrak NORAD GP(TLE,每 2h 刷新/构建快照,顶部显示纪元时效)+ SATCAT 档案 · SGP4 本地推算,卫星逐帧连续运动 · 时间可加速至 1000× · 3D 地球可拖拽/缩放/旋转,点任意卫星查看照片与档案
+        {COPY.satellite.footnote}
       </footer>
     </PanelFrame>
   )

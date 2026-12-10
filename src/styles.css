@@ -434,6 +434,20 @@ summary:focus-visible,
   line-height: 1.5;
 }
 
+/* 内容入口:数据来源 / 使用指南,浮在地图右上角(不占顶栏宽度,窄屏顶栏不溢出) */
+.help-entries {
+  position: absolute; top: 14px; right: 14px; z-index: 12;
+  display: flex; gap: 8px;
+}
+.help-entry {
+  display: inline-flex; align-items: center; gap: 4px;
+  padding: 5px 10px; border-radius: 8px; font-size: 12px;
+  border: 1px solid var(--panel-border); background: rgba(255, 255, 255, 0.04);
+  color: var(--text-dim); text-decoration: none; cursor: pointer; white-space: nowrap;
+}
+.help-entry:hover { color: var(--text); }
+.entry-icon { display: none; }
+
 .map .maplibregl-ctrl-attrib a {
   color: var(--text-2);
   text-decoration: underline;
@@ -527,6 +541,8 @@ summary:focus-visible,
 .badge.live { color: var(--live); background: rgba(61, 220, 132, 0.12); border-color: rgba(61, 220, 132, 0.42); }
 .badge.demo { color: var(--warn); background: rgba(255, 194, 71, 0.12); border-color: rgba(255, 194, 71, 0.45); }
 
+.badge.error { color: var(--danger, #ff8c8c); background: rgba(255, 90, 90, 0.14); border-color: rgba(255, 90, 90, 0.4); }
+
 .error-tip {
   display: flex;
   align-items: flex-start;
@@ -551,6 +567,12 @@ summary:focus-visible,
   margin-bottom: var(--s-4);
 }
 
+/* 降级说明(演示数据 / 星历未更新):提示而非报错 */
+.notice-tip {
+  font-size: 12px; color: #9ec7ff; background: rgba(77, 163, 255, 0.08);
+  border: 1px solid rgba(77, 163, 255, 0.3); border-radius: 8px;
+  padding: 8px 10px; margin-bottom: 12px;
+}
 .stat-card {
   min-width: 0;
   padding: 10px 12px;
@@ -1805,4 +1827,57 @@ input[type='range']:focus-visible { outline-offset: 3px; border-radius: var(--r-
   .gp-search-clear { width: 44px; height: 44px; }
 
   .gp-map-btn { -webkit-backdrop-filter: none; backdrop-filter: none; }
+}
+
+/* ── 使用指南 ─────────────────────── */
+.help-panel {
+  position: fixed; top: 0; right: 0; bottom: 0; width: min(420px, 100%);
+  z-index: 30; overflow-y: auto;
+  background: rgba(12, 16, 30, 0.96);
+  border-left: 1px solid var(--panel-border);
+  backdrop-filter: blur(16px);
+  padding: 16px 18px 24px;
+  box-shadow: -12px 0 40px rgba(0, 0, 0, 0.45);
+  font-size: 13px; line-height: 1.7;
+}
+.help-panel:focus { outline: none; }
+.help-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; margin-bottom: 12px; }
+.help-title { font-size: 17px; font-weight: 800; }
+.help-close {
+  flex-shrink: 0; padding: 5px 10px; font-size: 12px; cursor: pointer;
+  border: 1px solid var(--panel-border); border-radius: 8px;
+  background: rgba(255, 255, 255, 0.05); color: var(--text-dim);
+}
+.help-close:hover { color: var(--text); }
+.help-nav ul { display: flex; flex-wrap: wrap; gap: 6px; list-style: none; margin-bottom: 14px; }
+.help-nav a {
+  display: inline-block; padding: 4px 10px; border-radius: 20px; font-size: 12px;
+  color: var(--text-dim); text-decoration: none;
+  border: 1px solid var(--panel-border); background: rgba(255, 255, 255, 0.04);
+}
+.help-nav a:hover { color: var(--text); }
+.help-nav a[aria-current='page'] {
+  color: var(--text); border-color: rgba(77, 163, 255, 0.5); background: rgba(77, 163, 255, 0.16);
+}
+.help-summary { color: var(--text); margin-bottom: 6px; }
+.help-section { margin-top: 14px; }
+.help-section h3 { font-size: 13px; font-weight: 700; margin-bottom: 6px; }
+.help-section ul { padding-left: 18px; }
+.help-section li { color: var(--text-dim); margin-bottom: 4px; }
+.help-section .help-links { list-style: none; padding-left: 0; display: flex; flex-direction: column; gap: 6px; }
+.help-links a { color: var(--accent); text-decoration: none; }
+.help-links a:hover { text-decoration: underline; }
+.help-section .source-list { list-style: none; padding-left: 0; display: flex; flex-direction: column; gap: 10px; }
+.source-list b { display: block; color: var(--text); }
+.source-meta { display: block; }
+
+@media (max-width: 860px) {
+  .help-panel { width: 100%; border-left: none; }
+}
+
+@media (max-width: 560px) {
+  .help-entries { top: 10px; right: 10px; gap: 6px; }
+  .help-entry { padding: 4px 6px; }
+  .entry-text { display: none; }
+  .entry-icon { display: inline; }
 }

@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { normalize, emergencyOf } from '../src/hooks/useFlights.js'
+import { normalize, emergencyOf, sourceLabel } from '../src/hooks/useFlights.js'
 
 const base = {
   hex: 'abc123',
@@ -73,5 +73,23 @@ describe('normalize', () => {
   it('tolerates an empty payload', () => {
     expect(normalize({}, fetchedAt)).toEqual([])
     expect(normalize({ ac: null }, fetchedAt)).toEqual([])
+  })
+})
+
+describe('sourceLabel', () => {
+  it('keeps the real upstream named by the X-Source header', () => {
+    expect(sourceLabel('adsb.lol', 'adsb.lol')).toBe('adsb.lol')
+    expect(sourceLabel('adsb.fi', 'adsb.fi')).toBe('adsb.fi')
+  })
+
+  it('falls back to the body source when the header is missing', () => {
+    // 旧缓存副本没有 X-Source 头,响应体里的 source 仍然准确
+    expect(sourceLabel(null, 'adsb.fi')).toBe('adsb.fi')
+  })
+
+  it('never reports none as a source name', () => {
+    expect(sourceLabel('none', 'none')).toBeNull()
+    expect(sourceLabel(null, null)).toBeNull()
+    expect(sourceLabel('', undefined)).toBeNull()
   })
 })

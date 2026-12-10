@@ -6,6 +6,7 @@ import PanelFrame from './ui/PanelFrame.jsx'
 import SegmentedControl from './ui/SegmentedControl.jsx'
 import ToggleChip from './ui/ToggleChip.jsx'
 import { STALE_MS, resolveDataStatus, statusCopy, cycleValue } from '../utils/interaction.js'
+import { COPY, badge, errorReason } from '../copy.js'
 
 const GUIDES = [
   { icon: '🏠', title: '居家防护', tips: ['关紧门窗，加固易被吹动的搭建物', '阳台花盆、杂物移入室内', '储备 3 天饮用水、食品、照明和充电宝'] },
@@ -40,6 +41,11 @@ export default function TyphoonPanel({
     { module: 'typhoon', error, updatedAt, now },
   )
 
+  // 内容组:数据状态 → 徽标文案(实时 / 已停编 / 演示数据 / 加载中),统一来自 copy.js
+  const contentState = source === 'live' ? 'live' : source === 'history' ? 'history' : source === 'sample' ? 'demo' : 'loading'
+  const badgeText = badge(COPY.typhoon.source, COPY.typhoon.badge[contentState])
+  const panelStatus = { ...st, badge: badgeText, badgeClass: contentState === 'live' ? 'badge live' : 'badge demo' }
+
   const impacts = useMemo(() => {
     if (!typhoon) return []
     const fc = typhoon.forecasts.CMA || Object.values(typhoon.forecasts)[0] || []
@@ -54,13 +60,14 @@ export default function TyphoonPanel({
       <PanelFrame
         mode="typhoon"
         title="🌀 台风追踪"
-        status={st}
+        status={panelStatus}
         open={open}
         onToggle={onToggle}
         onRetry={onRetry}
       >
+        {contentState === 'loading' && <div className="empty">{COPY.typhoon.loading}</div>}
         {st.code !== 'loading' && st.code !== 'error' && (
-          <p className="gp-hint">暂无可展示的台风路径，可稍后刷新。</p>
+          <p className="gp-hint">当前没有可展示的台风路径，可稍后刷新。</p>
         )}
       </PanelFrame>
     )
@@ -72,11 +79,19 @@ export default function TyphoonPanel({
     <PanelFrame
       mode="typhoon"
       title="🌀 台风追踪"
-      status={st}
+      status={panelStatus}
       open={open}
       onToggle={onToggle}
       onRetry={onRetry}
     >
+      {error && (
+        <div className={source === 'sample' ? 'notice-tip' : 'error-tip'}>
+          {source === 'sample'
+            ? COPY.typhoon.degraded.demo(errorReason(error))
+            : COPY.typhoon.error.stale(errorReason(error))}
+        </div>
+      )}
+
       {typhoons.length > 1 && (
         <div className="control-row">
           <SegmentedControl
@@ -180,7 +195,7 @@ export default function TyphoonPanel({
 
       <h3 className="section-title">🏙 城市波及倒计时 <span className="section-sub">距路径 320km 内</span></h3>
       <div className="impact-list">
-        {impacts.length === 0 && <div className="empty">预报路径暂不影响重点城市</div>}
+        {impacts.length === 0 && <div className="empty">{COPY.typhoon.empty.impacts}</div>}
         {impacts.map(({ city, hit }) => (
           <div key={city.name} className="impact-row">
             <span className="impact-city">{city.name}</span>
@@ -201,7 +216,7 @@ export default function TyphoonPanel({
       ))}
 
       <footer className="foot-note">
-        数据参考：中央气象台 / 浙江水利 / USGS · 信息仅供参考，请以官方预警为准
+        {COPY.typhoon.footnote}
       </footer>
     </PanelFrame>
   )

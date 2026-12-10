@@ -263,11 +263,11 @@ export function useSatellites(enabled) {
     if (!r.ok) {
       if (hasData) {
         // 已有数据时的刷新失败:保留旧数据并标记降级,不能覆盖成“加载失败”
-        setTleRefreshError(r.error || '刷新失败')
+        setTleRefreshError(r.error || 'refresh-failed')
         setDegraded(true)
         setTleDegradedReasons((prev) => Array.from(new Set([...prev, 'refresh-failed'])))
       } else {
-        setError(r.error || 'TLE 不可用')
+        setError(r.error || 'tle-unavailable')
         setTleStatus('error')
       }
       setLoading(flags.loading)

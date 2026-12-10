@@ -15,6 +15,7 @@ import ShipPanel from '../src/components/ShipPanel.jsx'
 import SatellitePanel from '../src/components/SatellitePanel.jsx'
 import Legend from '../src/components/Legend.jsx'
 import { buildSampleTyphoon } from '../src/data/sampleTyphoon.js'
+import { SITE } from '../src/content/index.js'
 
 // SatellitePanel / Legend 只取分组配色与名称;真实模块会拉起 deck.gl,这里换成最小桩
 vi.mock('../src/layers/satelliteLayers.js', () => ({
@@ -216,7 +217,12 @@ describe('标题层级', () => {
 
   it('全站只有一个 h1,在 header 的品牌区,含站名与五个模块', () => {
     expect(allSrc.match(/<h1[\s>]/g)).toHaveLength(1)
-    expect(headerSrc).toMatch(/<h1 className="brand">[\s\S]*?GeoPulse[\s\S]*?台风[\s\S]*?<\/h1>/)
+    // 品牌文案由内容组的 SITE 提供(菜单是数据),这里锁定它确实渲染进唯一的 h1
+    expect(headerSrc).toMatch(/<h1 className="brand">[\s\S]*?<\/h1>/)
+    expect(headerSrc).toContain('{SITE.name}')
+    expect(headerSrc).toContain('{SITE.tagline}')
+    expect(SITE.name).toBe('GeoPulse')
+    expect(SITE.tagline).toContain('台风')
   })
 })
 
@@ -280,7 +286,8 @@ describe('导航可抓取性', () => {
     expect(navSrc).toContain('role="tablist"')
     expect(navSrc).toMatch(/aria-label="[^"]+"/)
     // 源码里是 map 模板(1 个),渲染后才是 5 个 tab;渲染层数量由 app-a11y.test.jsx 锁定
-    expect(navSrc).toContain('{MODES.map((m, i) => (')
+    // 菜单数据源可以是 App 内的 MODES,也可以是内容组的 MODULES(菜单是数据)
+    expect(navSrc).toMatch(/\{\s*(MODES|MODULES)\.map\(\(m, i\) => \(/)
     expect(modeIds).toHaveLength(5)
     const tabs = [...navSrc.matchAll(/<button[\s\S]*?<\/button>/g)].map((m) => m[0])
     expect(tabs).toHaveLength(1)

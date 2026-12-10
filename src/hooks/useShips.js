@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { generateShips, advanceShips } from '../utils/shipSim.js'
 import { mmsiCountry } from '../data/shipData.js'
+import { COPY } from '../copy.js'
 
 // 数据模式:'demo'(模拟航道演示) | 'live'(真实 AIS,经 Worker 代理)
 // aisstream 免费账号禁止浏览器直连/在客户端保存 Key;
@@ -89,7 +90,7 @@ export function useShips(enabled, bbox = null) {
   useEffect(() => {
     if (!enabled) return
     // 用 ref 而非闭包变量,避免 StrictMode 双渲染时第二次 effect 拿到第一次的 stopped=true
-    const ctrl = { stopped: false, retryTimer: null, ws: null }
+    const ctrl = { stopped: false, retryTimer: null, ws: null, noData: false }
     ctrlRef.current = ctrl
 
     const connect = () => {
@@ -100,7 +101,7 @@ export function useShips(enabled, bbox = null) {
       try {
         ctrl.ws = new WebSocket(AIS_WS_URL)
       } catch (e) {
-        setError('WebSocket 不可用')
+        setError(COPY.ship.degraded.demo(COPY.ship.degraded.reasons.unsupported))
         initDemo()
         return
       }
@@ -135,7 +136,7 @@ export function useShips(enabled, bbox = null) {
         clearTimeout(ctrl.msgTimer)
         ctrl.msgTimer = setTimeout(() => {
           if (ctrl.stopped) return
-          setError('AIS 实时流暂无数据,正在重连…')
+          ctrl.noData = true // 关闭原因:30s 内没有收到上游消息
           try { ws.close() } catch {}
         }, 30000)
       }
@@ -236,14 +237,17 @@ export function useShips(enabled, bbox = null) {
         clearTimeout(ctrl.msgTimer)
         if (wsRef.current === ws) wsRef.current = null
         if (ctrl.stopped) return
+        const noData = !!ctrl.noData
+        ctrl.noData = false
         retryRef.current++
         const delay = Math.min(30000, 2000 * Math.pow(1.5, retryRef.current))
-        setError(`实时流断开,${Math.round(delay / 1000)}s 后重连(第 ${retryRef.current} 次)`)
         if (retryRef.current > 6) {
-          setError('AIS 代理连接失败,已切换演示数据(请检查 Worker 的 AIS_API_KEY)')
+          // 降级文案由 copy.js 生成,面板按 mode 用提示样式展示
+          setError(COPY.ship.degraded.demo(COPY.ship.degraded.reasons.retries))
           initDemo()
           return
         }
+        setError(COPY.ship.error.reconnecting({ seconds: Math.round(delay / 1000), attempt: retryRef.current, noData }))
         ctrl.retryTimer = setTimeout(connect, delay)
       }
     }
@@ -332,6 +336,6 @@ export function useShips(enabled, bbox = null) {
     ships, mode, error, updatedAt,
     shipsRef, frameRef, simRef,
     setSimSpeed, resetSim, refresh,
-    source: mode === 'live' ? 'aisstream.io 实时（经 Worker）' : '演示数据(真实航道模拟)',
+    source: mode === 'live' ? COPY.ship.sourceNote.live : COPY.ship.sourceNote.demo,
   }
 }

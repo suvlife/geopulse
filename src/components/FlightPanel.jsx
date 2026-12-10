@@ -6,11 +6,7 @@ import SearchField from './ui/SearchField.jsx'
 import {
   STALE_MS, resolveDataStatus, statusCopy, resultCountCopy,
 } from '../utils/interaction.js'
-
-function fmtAgo(t, now) {
-  const s = Math.floor((now - t) / 1000)
-  return s < 5 ? '刚刚' : `${s}s 前`
-}
+import { COPY, badge, emergencyLabel, errorReason, timeAgo } from '../copy.js'
 
 const LIST_LIMIT = 100
 
@@ -19,14 +15,14 @@ export default function FlightPanel({
   infoLoading = false, status = null, open = true, onToggle = null, onRetry = null, onClear = null,
 }) {
   const [query, setQuery] = useState('')
+  const q = query.trim().toUpperCase()
 
   const filtered = useMemo(() => {
-    const q = query.trim().toUpperCase()
     const list = q
       ? flights.filter((f) => f.callsign.toUpperCase().includes(q) || f.reg.toUpperCase().includes(q) || f.type.toUpperCase().includes(q))
       : flights
     return [...list].sort((a, b) => (a.distKm ?? 1e9) - (b.distKm ?? 1e9))
-  }, [flights, query])
+  }, [flights, q])
 
   const stats = useMemo(() => {
     let highest = null, fastest = null, ground = 0
@@ -47,6 +43,12 @@ export default function FlightPanel({
     { module: 'flight', error, updatedAt, now },
   )
 
+  // 内容组:从未成功拉取过也视为加载中;徽标与提示文案统一来自 copy.js
+  const pending = loading || (!updatedAt && !error && !flights.length)
+  const contentState = loading && !flights.length ? 'loading' : error && !flights.length ? 'failed' : 'live'
+  const badgeText = badge(contentState === 'live' ? source || COPY.flight.source : COPY.flight.source, COPY.flight.badge[contentState])
+  const panelStatus = { ...st, badge: badgeText, badgeClass: contentState === 'live' ? 'badge live' : contentState === 'failed' ? 'badge error' : 'badge demo' }
+
   const rows = filtered.slice(0, LIST_LIMIT)
   const countText = resultCountCopy({
     shown: filtered.length, total: flights.length, query: query.trim(), unit: '架', limit: LIST_LIMIT,
@@ -65,15 +67,21 @@ export default function FlightPanel({
       mode="flight"
       title="✈️ 实时航班"
       source={source || 'ADS-B'}
-      status={st}
+      status={panelStatus}
       open={open}
       onToggle={onToggle}
       onRetry={onRetry}
       onEscape={clearSelection}
     >
+      {error && (
+        <div className="error-tip">
+          {(flights.length ? COPY.flight.error.stale : COPY.flight.error.load)(errorReason(error))}
+        </div>
+      )}
+
       <div className="stat-grid">
         <div className="stat-card">
-          <div className="stat-value">{loading && !flights.length ? '…' : flights.length}</div>
+          <div className="stat-value">{pending && !flights.length ? COPY.common.placeholder : flights.length}</div>
           <div className="stat-label">视野内航班</div>
         </div>
         <div className="stat-card">
@@ -152,13 +160,13 @@ export default function FlightPanel({
             </div>
           )}
           {flightInfo && !flightInfo.route && (
-            <div className="detail-meta">未查询到航线信息(包机/公务机/军机常无公开航线)</div>
+            <div className="detail-meta">未查询到航线信息（包机/公务机/军机常无公开航线）</div>
           )}
           {!flightInfo && infoLoading && (
             <div className="detail-meta">正在查询航线与照片…</div>
           )}
 
-          {sel.emergency && <div className="error-tip" style={{ marginTop: 8 }}>⚠️ 紧急状态:{sel.emergency}</div>}
+          {sel.emergency && <div className="error-tip" style={{ marginTop: 8 }}>⚠️ {COPY.flight.emergency.label}：{emergencyLabel(sel.emergency)}</div>}
           <div className="flight-detail-grid">
             <div><i>高度</i>{sel.onGround ? '地面' : sel.altM != null ? `${sel.altM} m` : '—'}</div>
             <div><i>地速</i>{sel.speedKmh != null ? `${sel.speedKmh} km/h` : '—'}</div>
@@ -167,15 +175,15 @@ export default function FlightPanel({
             <div><i>应答机</i>{sel.squawk || '—'}</div>
             <div><i>ICAO24</i>{sel.hex.toUpperCase()}</div>
           </div>
-          <div className="detail-meta">位置更新:{fmtAgo(sel.time, now)}</div>
+          <div className="detail-meta">位置更新：{timeAgo(sel.time, now)}</div>
         </div>
       ) : (
         <p className="gp-hint">暂未选中航班。可在下方列表或地图上点选一架，查看机型、航线与照片。</p>
       )}
 
       <h3 className="list-title">
-        附近航班(按距离排序,点击追踪)
-        <span className="section-sub">{updatedAt ? `${fmtAgo(updatedAt, now)}更新 · ` : ''}{countText}</span>
+        附近航班（按距离排序，点击追踪）
+        <span className="section-sub">{updatedAt ? `${timeAgo(updatedAt, now)}更新 · ` : ''}{countText}</span>
       </h3>
       <div className="quake-list" ref={listRef}>
         {rows.map((f) => (
@@ -198,11 +206,12 @@ export default function FlightPanel({
             </div>
           </RowButton>
         ))}
-        {!loading && !filtered.length && <div className="empty">{query ? '没有匹配的航班' : '当前区域暂无航班数据'}</div>}
+        {pending && !flights.length && <div className="empty">{COPY.flight.loading}</div>}
+        {!pending && !filtered.length && <div className="empty">{q ? COPY.flight.empty.noMatch : COPY.flight.empty.list}</div>}
       </div>
 
       <footer className="foot-note">
-        数据:adsb.lol / adsb.fi 社区 ADS-B 网络(免费)· 覆盖:视野中心 463km 半径(虚线圈),移动地图自动加载 · 60s 刷新(Worker 边缘缓存 180s,保护免费配额) · 选中飞机自动拉取服务端历史轨迹(KV 持续记录)+ 本地实时累积
+        {COPY.flight.footnote}
       </footer>
     </PanelFrame>
   )

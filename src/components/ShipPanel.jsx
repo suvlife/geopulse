@@ -8,6 +8,7 @@ import ToggleChip from './ui/ToggleChip.jsx'
 import {
   STALE_MS, resolveDataStatus, statusCopy, resultCountCopy,
 } from '../utils/interaction.js'
+import { COPY, badge } from '../copy.js'
 
 const LIST_LIMIT = 200
 
@@ -53,6 +54,13 @@ export default function ShipPanel({
     { module: 'ship', error, updatedAt },
   )
 
+  // 内容组:连接中且视野内还没有船时显示加载态;错误文案由 useShips 从 copy.js 生成
+  const pending = mode === 'connecting' && !ships.length
+  const hasFilter = Boolean(query.trim()) || visibleCountries.size > 0
+    || Object.values(visibleTypes).some((v) => v === false)
+  const badgeText = mode === 'demo' ? COPY.ship.badge.demo : badge(COPY.ship.source, COPY.ship.badge[mode])
+  const panelStatus = { ...st, badge: badgeText, badgeClass: mode === 'live' ? 'badge live' : 'badge demo' }
+
   const rows = filtered.slice(0, LIST_LIMIT)
   const countText = resultCountCopy({
     shown: filtered.length, total: stats.total, query: query.trim(), unit: '艘', limit: LIST_LIMIT,
@@ -71,15 +79,18 @@ export default function ShipPanel({
       mode="ship"
       title="🚢 船舶追踪"
       source={source}
-      status={st}
+      status={panelStatus}
       open={open}
       onToggle={onToggle}
       onRetry={onRetry}
       onEscape={clearSelection}
     >
+      {/* 演示模式下错误文案是降级说明,用提示样式 */}
+      {error && <div className={mode === 'demo' ? 'notice-tip' : 'error-tip'}>{error}</div>}
+
       <div className="stat-grid">
         <div className="stat-card">
-          <div className="stat-value">{stats.total}</div>
+          <div className="stat-value">{pending ? COPY.common.placeholder : stats.total}</div>
           <div className="stat-label">在视野船舶</div>
         </div>
         <div className="stat-card">
@@ -121,7 +132,7 @@ export default function ShipPanel({
         ))}
       </div>
 
-      <h3 className="section-title">国籍过滤(点击筛选,再点取消)</h3>
+      <h3 className="section-title">国籍过滤（点击筛选，再点取消）</h3>
       <div className="control-row wrap" role="group" aria-label="国籍过滤">
         {stats.countries.map(([country, count]) => (
           <ToggleChip
@@ -222,11 +233,14 @@ export default function ShipPanel({
             </div>
           </RowButton>
         ))}
-        {!filtered.length && <div className="empty">{query ? '没有匹配的船舶' : '暂无船舶数据'}</div>}
+        {pending && <div className="empty">{COPY.ship.loading}</div>}
+        {!pending && !filtered.length && (
+          <div className="empty">{hasFilter ? COPY.ship.empty.noMatch : COPY.ship.empty.list}</div>
+        )}
       </div>
 
       <footer className="foot-note">
-        数据源:{source} · 实时流经 Worker 单例代理 aisstream(Key 存服务端),连续重连失败时自动回退到基于真实航道的演示数据 · 国籍按 MMSI MID 识别 · 点击船查看完整档案
+        {COPY.ship.footnote(source)}
       </footer>
     </PanelFrame>
   )

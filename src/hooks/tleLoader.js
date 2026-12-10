@@ -218,7 +218,7 @@ export function createTleLoader({
       }
 
       if (!best) {
-        return errorResult('TLE 不可用(本地快照缺失且 Worker 代理失败)', notes)
+        return errorResult('tle-unavailable', notes) // 稳定原因码,中文由 copy.js 的 errorReason 翻译
       }
 
       // 2b) Worker 响应头契约:stale 副本 / 边缘缓存命中 / 上游失败原因

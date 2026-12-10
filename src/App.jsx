@@ -26,6 +26,9 @@ import Legend from './components/Legend.jsx'
 import LiveRegion from './components/ui/LiveRegion.jsx'
 import MapControls from './components/ui/MapControls.jsx'
 import { usePrefersReducedMotion } from './components/ui/hooks.js'
+import HelpPanel from './content/HelpPanel.jsx'
+import { SITE, MODULES, guideForModule, guideHref, moduleHref, parseHash } from './content/index.js'
+import { COPY, errorReason } from './copy.js'
 import { fmtTime } from './utils/geo.js'
 import { TY_CATS } from './utils/scales.js'
 import { BASEMAPS, getBasemap, loadBasemapPref, saveBasemapPref, pickFastestBasemap } from './utils/basemaps.js'
@@ -127,6 +130,45 @@ export default function App() {
   // ── 唯一播报通道：状态跃迁 + 选中变化 ──
   const [announce, setAnnounce] = useState('')
 
+  // ── 内容路由:URL hash 驱动模块与使用指南(#/module/<id>、#/guide/<id>) ──
+  // 刷新、分享、浏览器前进后退都能回到同一处;非法 hash 一律忽略(parseHash 返回 null)
+  const [helpGuide, setHelpGuide] = useState(null)
+
+  useEffect(() => {
+    const applyHash = () => {
+      const route = parseHash(window.location.hash)
+      if (route?.kind === 'module') {
+        setMode(route.to)
+        setHelpGuide(null)
+      } else {
+        setHelpGuide(route ? route.to : null)
+      }
+    }
+    applyHash()
+    window.addEventListener('hashchange', applyHash)
+    return () => window.removeEventListener('hashchange', applyHash)
+  }, [])
+
+  const selectModule = (id) => {
+    setMode(id)
+    const href = moduleHref(id)
+    if (window.location.hash !== href) window.location.hash = href
+  }
+
+  const openGuide = (id) => {
+    setHelpGuide(id)
+    const href = guideHref(id)
+    if (window.location.hash !== href) window.location.hash = href
+  }
+
+  const closeGuide = () => {
+    setHelpGuide(null)
+    // 清掉 hash,避免刷新后指南再次弹出;replaceState 不会触发 hashchange
+    if (window.location.hash) {
+      window.history.replaceState(null, '', window.location.pathname + window.location.search)
+    }
+  }
+
   // ── 底图：本地偏好 → 默认腾讯（国内快），无偏好时后台测速自动切换 ──
   const [basemapId, setBasemapId] = useState(() => loadBasemapPref() || 'tencent-dark')
   const [mapReady, setMapReady] = useState(false)
@@ -198,7 +240,7 @@ export default function App() {
     tleAge: sat.tleAge,
     loading: sat.loading,
     refreshing: sat.refreshing,
-    error: sat.error,
+    error: sat.error ? errorReason(sat.error) : null,
     tleStatus: sat.tleStatus,
     tleSource: sat.tleSource,
     stale: sat.stale,
@@ -643,7 +685,7 @@ export default function App() {
 
   // tablist 方向键：只移动焦点（手动激活），Enter/Space 由 button 原生行为切换模块
   const onTabKeyDown = (e, i) => {
-    const next = rovingIndex(i, e.key, MODES.length)
+    const next = rovingIndex(i, e.key, MODULES.length)
     if (next < 0) return
     e.preventDefault()
     tabRefs.current[next]?.focus()
@@ -733,12 +775,12 @@ export default function App() {
 
       <header className="header">
         <h1 className="brand">
-          <span className="brand-logo" aria-hidden="true">🌐</span>
-          <span className="brand-name">GeoPulse</span>
-          <span className="brand-sub">台风 · 地震 · 航班 · 卫星 · 船舶</span>
+          <span className="brand-logo" aria-hidden="true">{SITE.logo}</span>
+          <span className="brand-name">{SITE.name}</span>
+          <span className="brand-sub">{SITE.tagline}</span>
         </h1>
         <nav className="tabs" role="tablist" aria-label="数据模块" aria-orientation="horizontal">
-          {MODES.map((m, i) => (
+          {MODULES.map((m, i) => (
             <button
               key={m.id}
               ref={(el) => { tabRefs.current[i] = el }}
@@ -749,7 +791,7 @@ export default function App() {
               aria-controls="gp-tabpanel"
               tabIndex={mode === m.id ? 0 : -1}
               className={mode === m.id ? 'tab active gp-focusable' : 'tab gp-focusable'}
-              onClick={() => setMode(m.id)}
+              onClick={() => selectModule(m.id)}
               onKeyDown={(e) => onTabKeyDown(e, i)}
             >{m.icon} {m.label}</button>
           ))}
@@ -787,8 +829,25 @@ export default function App() {
         {/* 地图常驻:卫星模式只隐藏,不卸载(卸载会让 MapLibre canvas 脱离 DOM,返回后白屏) */}
         <div ref={mapEl} className="map" style={{ visibility: isSatellite ? 'hidden' : 'visible' }} />
         {!mapReady && !isSatellite && (
-          <div className="map-loading" role="status"><span className="spinner" aria-hidden="true" />底图加载中…</div>
+          <div className="map-loading" role="status"><span className="spinner" aria-hidden="true" />{COPY.common.basemapLoading}</div>
         )}
+        {/* 内容入口浮在地图右上角:不占顶栏宽度,窄屏顶栏不会溢出 */}
+        <div className="help-entries">
+          <a className="help-entry" href={guideHref('data-sources')} aria-label="数据来源与免责声明">
+            <span className="entry-icon" aria-hidden="true">📚</span>
+            <span className="entry-text">数据来源</span>
+          </a>
+          <button
+            type="button"
+            className="help-entry"
+            onClick={() => openGuide(guideForModule(mode)?.id || 'overview')}
+            aria-label="打开当前模块的使用指南"
+            title="打开当前模块的使用指南"
+          >
+            <span className="entry-icon" aria-hidden="true">❓</span>
+            <span className="entry-text">使用指南</span>
+          </button>
+        </div>
         {isSatellite && (
           <SatelliteGlobe
             positionsRef={sat.positionsRef}
@@ -814,6 +873,7 @@ export default function App() {
         <Legend mode={mode} colorBy={quakeParams.colorBy} />
         <LiveRegion text={announce} />
       </main>
+      {helpGuide && <HelpPanel guideId={helpGuide} onClose={closeGuide} />}
     </div>
   )
 }
