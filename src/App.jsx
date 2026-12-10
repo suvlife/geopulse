@@ -31,7 +31,8 @@ import { TY_CATS } from './utils/scales.js'
 import { BASEMAPS, getBasemap, loadBasemapPref, saveBasemapPref, pickFastestBasemap } from './utils/basemaps.js'
 import {
   MODES, modeIndex, STALE_MS, resolveDataStatus, statusCopy, shouldAnnounce,
-  describeSelection, rovingIndex, fmtAgeZh, flyDuration, shouldAnimatePulse,
+  describeSelection, rovingIndex, flyDuration, shouldAnimatePulse,
+  tleStatusCopy, computeViewportInsets, applyControlOffset,
 } from './utils/interaction.js'
 
 // deck.gl tooltip 支持 html 字符串,第三方字段必须先转义,防注入
@@ -83,6 +84,7 @@ function getTooltip({ object }) {
 }
 
 export default function App() {
+  const appRef = useRef(null)
   const mapEl = useRef(null)
   const mapRef = useRef(null)
   const overlayRef = useRef(null)
@@ -173,13 +175,33 @@ export default function App() {
   flightCenterRef.current = flightCenter
 
   // ── 模块状态（单一事实来源：顶栏、面板徽标、状态块、播报都用它） ──
-  const satSkew = Number.isFinite(sat.clockSkewMs) ? sat.clockSkewMs : null
-  const satSkewStale = satSkew != null && Math.abs(satSkew) > 60e3
-  const satDetail = sat.tleWarn
-    ? `TLE 快照已 ${sat.tleAge != null ? fmtAgeZh(sat.tleAge) : '较久'}未更新${sat.tleExpired ? '，低轨卫星位置误差可能很大' : ''}。当前位置由本地 SGP4 推算，不是实时观测。`
-    : satSkewStale
-      ? `本机时钟与 TLE 纪元相差约 ${fmtAgeZh(Math.abs(satSkew))}，推算位置可能存在偏差。`
-      : null
+  // 卫星单独走 TLE 契约：原因码 / 来源 / stale 副本都要落到中文说明上，绝不把旧副本说成实时
+  const satStatus = useMemo(() => tleStatusCopy({
+    count: sat.satellites.length,
+    now,
+    updatedAt: sat.updatedAt,
+    tleAge: sat.tleAge,
+    loading: sat.loading,
+    refreshing: sat.refreshing,
+    error: sat.error,
+    tleStatus: sat.tleStatus,
+    tleSource: sat.tleSource,
+    stale: sat.stale,
+    degraded: sat.degraded,
+    tleWarn: sat.tleWarn,
+    tleExpired: sat.tleExpired,
+    clockSkewMs: sat.clockSkewMs,
+    degradedReasons: sat.tleDegradedReasons,
+    sourceNotes: sat.tleSourceNotes,
+    meta: sat.tleMeta,
+    dropped: sat.tleDropped,
+    refreshError: sat.tleRefreshError,
+  }), [
+    now, sat.satellites.length, sat.updatedAt, sat.tleAge, sat.loading, sat.refreshing, sat.error,
+    sat.tleStatus, sat.tleSource, sat.stale, sat.degraded, sat.tleWarn, sat.tleExpired,
+    sat.clockSkewMs, sat.tleDegradedReasons, sat.tleSourceNotes, sat.tleMeta, sat.tleDropped,
+    sat.tleRefreshError,
+  ])
 
   const statuses = useMemo(() => ({
     typhoon: statusCopy(resolveDataStatus({
@@ -197,13 +219,7 @@ export default function App() {
       count: fl.flights.length, updatedAt: fl.updatedAt, now, staleMs: STALE_MS.flight,
       stale: fl.stale, degraded: fl.degraded,
     }), { module: 'flight', error: fl.error, updatedAt: fl.updatedAt, now }),
-    satellite: statusCopy(resolveDataStatus({
-      loading: sat.loading, refreshing: sat.refreshing, error: sat.error,
-      count: sat.satellites.length, updatedAt: sat.updatedAt, now,
-      staleMs: null, // 卫星走 TLE 纪元判定，不用轮询时间戳
-      stale: sat.stale || satSkewStale, degraded: sat.degraded,
-      snapshot: !!sat.tleWarn || !!sat.tleExpired,
-    }), { module: 'satellite', error: sat.error, updatedAt: sat.updatedAt, now, detail: satDetail }),
+    satellite: satStatus,
     ship: statusCopy(resolveDataStatus({
       connecting: ship.mode === 'connecting', refreshing: ship.refreshing, error: ship.error,
       count: ship.ships.length, updatedAt: ship.updatedAt, now, staleMs: STALE_MS.ship,
@@ -214,8 +230,7 @@ export default function App() {
     ty.source, ty.error, ty.typhoons.length, ty.updatedAt, ty.refreshing, ty.stale, ty.degraded,
     eq.loading, eq.error, eq.updatedAt, eq.refreshing, eq.stale, eq.degraded, quakes.length,
     fl.loading, fl.error, fl.updatedAt, fl.refreshing, fl.stale, fl.degraded, fl.flights.length,
-    sat.loading, sat.error, sat.updatedAt, sat.refreshing, sat.stale, sat.degraded,
-    sat.satellites.length, sat.tleWarn, sat.tleExpired, sat.tleAge, satSkew, satSkewStale, satDetail,
+    satStatus,
     ship.mode, ship.error, ship.updatedAt, ship.refreshing, ship.stale, ship.degraded, ship.ships.length,
   ])
 
@@ -310,6 +325,59 @@ export default function App() {
     return () => clearInterval(iv)
   }, [playing, speed, typhoon])
 
+  // ── 视口内边距：实测顶栏与面板，避免目标被遮住 ──
+  // 面板收起/展开、顶栏变两行、窗口缩放都会改变可用区域，必须重新测量并同步给地图。
+  const insetsRef = useRef(null)
+  const measureInsets = useCallback(() => {
+    const root = appRef.current
+    if (!root || typeof window === 'undefined') return null
+    const headerEl = root.querySelector('.header')
+    const panelEl = root.querySelector('.panel')
+    const next = computeViewportInsets({
+      panelRect: panelEl?.getBoundingClientRect?.() || null,
+      headerHeight: headerEl?.getBoundingClientRect?.().height ?? null,
+      viewportWidth: window.innerWidth,
+      viewportHeight: window.innerHeight,
+    })
+    insetsRef.current = next
+    return next
+  }, [])
+
+  // 面板开合后：重新测量 → 抬升右下控件（内联样式，不依赖样式表的 --sheet-h）→ resize 地图
+  const syncMapViewport = useCallback(() => {
+    const map = mapRef.current
+    const next = measureInsets()
+    const ctrl = map?.getContainer?.()?.querySelector?.('.maplibregl-ctrl-bottom-right')
+    applyControlOffset(ctrl, next)
+    map?.resize?.()
+    return next
+  }, [measureInsets])
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return
+    const raf = requestAnimationFrame(() => { syncMapViewport() })
+    return () => cancelAnimationFrame(raf)
+  }, [panelOpen, mode, mapReady, syncMapViewport])
+
+  useEffect(() => {
+    const root = appRef.current
+    if (!root || typeof window === 'undefined') return
+    const onResize = () => { syncMapViewport() }
+    window.addEventListener('resize', onResize)
+    let ro = null
+    if (typeof ResizeObserver !== 'undefined') {
+      ro = new ResizeObserver(() => { syncMapViewport() })
+      const headerEl = root.querySelector('.header')
+      const panelEl = root.querySelector('.panel')
+      if (headerEl) ro.observe(headerEl)
+      if (panelEl) ro.observe(panelEl)
+    }
+    return () => {
+      window.removeEventListener('resize', onResize)
+      ro?.disconnect()
+    }
+  }, [mode, panelOpen, mapReady, syncMapViewport])
+
   // 模块默认镜头（模式切换与"复位视野"共用；force=true 时强制回到默认视角）
   const flyToMode = useCallback((targetMode, { force = false } = {}) => {
     const map = mapRef.current
@@ -342,20 +410,18 @@ export default function App() {
       const pts = [...t.track.map((p) => p.coord), ...Object.values(t.forecasts).flat().map((p) => p.coord)]
       if (!pts.length) return
       const lons = pts.map((p) => p[0]), lats = pts.map((p) => p[1])
-      // 手机:面板贴底占 46vh → 用下方 padding;桌面:面板悬浮在左 → 用左侧 padding
-      const mobile = window.innerWidth <= 860
+      // padding 一律来自实测（顶栏真实高度 + 面板真实占位），不再写死 70 / 50% 视口
+      const insets = insetsRef.current || measureInsets() || computeViewportInsets({})
       map.fitBounds(
         [[Math.min(...lons), Math.min(...lats)], [Math.max(...lons), Math.max(...lats)]],
         {
-          padding: mobile
-            ? { left: 30, right: 30, top: 70, bottom: Math.round(window.innerHeight * 0.5) }
-            : { left: 400, right: 60, top: 80, bottom: 60 },
+          padding: { top: insets.top, bottom: insets.bottom, left: insets.left, right: insets.right },
           duration: dur(1200),
           maxZoom: 6,
         }
       )
     }
-  }, [])
+  }, [measureInsets])
 
   // 模式切换 → 镜头
   useEffect(() => {
@@ -637,7 +703,7 @@ export default function App() {
   )
 
   return (
-    <div className="app" data-mode={mode} data-panel-open={panelOpen ? 'true' : 'false'}>
+    <div ref={appRef} className="app" data-mode={mode} data-panel-open={panelOpen ? 'true' : 'false'}>
       <a className="gp-skip-link" href="#gp-main">跳到主内容</a>
 
       <header className="header">

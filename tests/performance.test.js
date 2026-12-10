@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach } from 'vitest'
-import { readFileSync } from 'node:fs'
+import { readFileSync, readdirSync } from 'node:fs'
 import { reuseLayer, stableFilter, clearLayerCache } from '../src/layers/layerCache.js'
 import { createFrameGate } from '../src/layers/frameGate.js'
 import { buildSatelliteLayers, resetSatelliteLayerCache } from '../src/layers/satelliteLayers.js'
@@ -325,5 +325,36 @@ describe('首屏依赖边界(常量表不得击穿懒加载)', () => {
     const src = read('../src/App.jsx')
     expect(src).toMatch(/from\s+['"]\.\/components\/SatelliteGlobeLazy\.jsx['"]/)
     expect(src).not.toMatch(/from\s+['"]\.\/components\/SatelliteGlobe\.jsx['"]/)
+  })
+})
+
+// 第二轮:地震热力图用的 @deck.gl/aggregation-layers(HeatmapLayer)原本是
+// quakeLayers.js 的顶层静态 import,实测被完整打进首屏 chunk(dist/assets/index-*.js
+// 里能搜到 HeatmapLayer / AggregationLayer),而它只在 quakeParams.heatmap=true 时用得到。
+// 这里用源码静态断言守住边界:只允许动态 import,不允许任何文件静态引入。
+describe('首屏依赖边界(热力图按需加载)', () => {
+  const read = (p) => readFileSync(new URL(p, import.meta.url), 'utf8')
+  const stripComments = (src) => src.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/.*$/gm, '')
+
+  it('quakeLayers.js 只动态 import @deck.gl/aggregation-layers', () => {
+    const src = stripComments(read('../src/layers/quakeLayers.js'))
+    expect(src).not.toMatch(/^\s*import\s[^\n]*@deck\.gl\/aggregation-layers/m)
+    expect(src).toMatch(/import\(\s*['"]@deck\.gl\/aggregation-layers['"]\s*\)/)
+  })
+
+  it('其它源文件一律不引用 aggregation-layers', () => {
+    const files = []
+    const walk = (dir) => {
+      for (const entry of readdirSync(new URL(dir, import.meta.url), { withFileTypes: true })) {
+        if (entry.isDirectory()) walk(`${dir}${entry.name}/`)
+        else if (/\.(jsx?|mjs)$/.test(entry.name)) files.push(`${dir}${entry.name}`)
+      }
+    }
+    walk('../src/')
+    const offenders = files.filter((f) => {
+      if (f.endsWith('layers/quakeLayers.js')) return false
+      return stripComments(read(f)).includes('@deck.gl/aggregation-layers')
+    })
+    expect(offenders).toEqual([])
   })
 })

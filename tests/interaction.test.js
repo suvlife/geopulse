@@ -1,4 +1,5 @@
 import { describe, it, expect } from 'vitest'
+import { readFileSync } from 'node:fs'
 import {
   MODES,
   modeIndex,
@@ -17,6 +18,11 @@ import {
   shouldAnimatePulse,
   resultCountCopy,
   emptyHint,
+  TLE_REASON_COPY,
+  describeTleReasons,
+  tleStatusCopy,
+  computeViewportInsets,
+  applyControlOffset,
 } from '../src/utils/interaction.js'
 
 const NOW = 1_700_000_000_000
@@ -275,5 +281,222 @@ describe('emptyHint / STALE_MS', () => {
       expect(STALE_MS[m.id]).toBeGreaterThan(0)
     }
     expect(STALE_MS.flight).toBeLessThan(STALE_MS.typhoon)
+  })
+})
+
+describe('TLE 原因码 → 中文说明', () => {
+  const KNOWN = [
+    'clock-skew', 'future-reference', 'future-systemic', 'future-outliers-quarantined',
+    'snapshot-stale', 'snapshot-expired', 'snapshot-too-old',
+    'meta-invalid', 'meta-mismatch', 'no-meta',
+    'local-unavailable', 'local-snapshot-stale', 'worker-unavailable', 'worker-failed',
+    'worker-older-than-local', 'worker-not-needed', 'too-few-records', 'refresh-failed',
+    'upstream-dedup', 'upstream-timeout', 'upstream-network-error', 'upstream-http-error',
+    'upstream-corrupt', 'upstream-too-many-future', 'upstream-future-systemic', 'upstream-too-old',
+    'empty',
+  ]
+
+  it('为架构/构建脚本的稳定原因码都准备了中文文案', () => {
+    for (const code of KNOWN) {
+      expect(typeof TLE_REASON_COPY[code], code).toBe('string')
+      expect(TLE_REASON_COPY[code].length, code).toBeGreaterThan(4)
+    }
+  })
+
+  it('区分上游去重 / 上游超时 / Worker 失败 / 时钟偏差 / 隔离记录 / 元数据不符', () => {
+    expect(TLE_REASON_COPY['upstream-dedup']).toContain('去重')
+    expect(TLE_REASON_COPY['upstream-timeout']).toContain('超时')
+    expect(TLE_REASON_COPY['worker-failed']).toContain('Worker')
+    expect(TLE_REASON_COPY['clock-skew']).toContain('时钟')
+    expect(TLE_REASON_COPY['future-outliers-quarantined']).toContain('隔离')
+    expect(TLE_REASON_COPY['meta-mismatch']).toContain('元数据')
+  })
+
+  it('describeTleReasons 输出中文条目、填充隔离数量、忽略未知码', () => {
+    const r = describeTleReasons({
+      reasons: ['clock-skew', 'future-outliers-quarantined', 'brand-new-code'],
+      notes: ['worker-failed'],
+      dropped: [{ norad: '1' }, { norad: '2' }],
+    })
+    expect(r.items.map((i) => i.code)).toEqual(['clock-skew', 'future-outliers-quarantined', 'worker-failed'])
+    expect(r.unknown).toEqual(['brand-new-code'])
+    expect(r.lines).toHaveLength(3)
+    expect(r.lines.join('；')).toContain('2 条')
+  })
+
+  it('describeTleReasons 追加后台刷新失败并容忍脏输入', () => {
+    const r = describeTleReasons({ refreshError: 'HTTP 502' })
+    expect(r.items.some((i) => i.code === 'refresh-failed')).toBe(true)
+    expect(r.lines.join('')).toContain('HTTP 502')
+    expect(describeTleReasons().items).toEqual([])
+    expect(describeTleReasons({ reasons: null, notes: 'x', dropped: null }).items).toEqual([])
+  })
+})
+
+describe('tleStatusCopy', () => {
+  const base = { count: 16000, now: NOW, updatedAt: NOW - 3600e3, tleAge: 3600e3 }
+
+  it('新鲜且无降级 → 实时', () => {
+    const c = tleStatusCopy({ ...base, tleStatus: 'fresh', tleSource: 'worker' })
+    expect(c.code).toBe(STATUS.READY)
+    expect(c.badge).toBe('实时数据')
+    expect(c.live).toBe(true)
+    expect(c.headline).toContain('更新于')
+  })
+
+  it('stale 副本 / 过期 / last-known-good 一律不得显示实时', () => {
+    const cases = [
+      { ...base, tleStatus: 'stale', stale: true },
+      { ...base, tleStatus: 'expired', stale: true },
+      { ...base, tleStatus: 'fresh', meta: { source: 'last-known-good' } },
+      { ...base, tleStatus: 'fresh', stale: true, tleSource: 'local' },
+    ]
+    for (const input of cases) {
+      const c = tleStatusCopy(input)
+      expect(c.badge).not.toBe('实时数据')
+      expect(c.live).toBe(false)
+      expect(c.headline).not.toMatch(/^实时/)
+      expect(`${c.headline}${c.detail}`).toMatch(/不是实时|非实时|快照/)
+    }
+  })
+
+  it('降级时给出原因列表且不冒充实时', () => {
+    const c = tleStatusCopy({
+      ...base, tleStatus: 'fresh', degraded: true,
+      degradedReasons: ['clock-skew'], sourceNotes: ['worker-failed'],
+    })
+    expect(c.code).toBe(STATUS.DEGRADED)
+    expect(c.badge).not.toBe('实时数据')
+    expect(c.live).toBe(false)
+    expect(c.reasons.map((r) => r.code)).toContain('clock-skew')
+    expect(c.detail).toContain('时钟')
+  })
+
+  it('后台刷新失败按"旧副本"表达', () => {
+    const c = tleStatusCopy({ ...base, tleStatus: 'stale', stale: true, refreshError: 'HTTP 502' })
+    expect([STATUS.STALE_ERROR, STATUS.SNAPSHOT]).toContain(c.code)
+    expect(c.live).toBe(false)
+    expect(`${c.headline}${c.detail}`).toContain('不是实时数据')
+  })
+
+  it('加载中 / 失败 / 无数据', () => {
+    expect(tleStatusCopy({ count: 0, loading: true }).code).toBe(STATUS.LOADING)
+    expect(tleStatusCopy({ count: 0, error: 'boom' }).code).toBe(STATUS.ERROR)
+    expect(tleStatusCopy({ count: 0 }).code).toBe(STATUS.EMPTY)
+  })
+
+  it('缺少新字段时按旧字段兜底（向后兼容）', () => {
+    const legacy = tleStatusCopy({ count: 10, tleAge: 3600e3, updatedAt: NOW - 3600e3, now: NOW })
+    expect(legacy.code).toBe(STATUS.READY)
+    const warn = tleStatusCopy({ count: 10, tleWarn: true, tleAge: 30 * 3600e3, updatedAt: NOW - 30 * 3600e3, now: NOW })
+    expect(warn.live).toBe(false)
+    expect(warn.badge).not.toBe('实时数据')
+  })
+
+  it('给出可读的数据来源标签', () => {
+    expect(tleStatusCopy({ ...base, tleSource: 'worker' }).sourceLabel).toContain('Worker')
+    expect(tleStatusCopy({ ...base, tleSource: 'local' }).sourceLabel).toContain('本地快照')
+    expect(tleStatusCopy({ ...base }).sourceLabel).toBeTruthy()
+  })
+
+  it('未知原因码不进入文案', () => {
+    const c = tleStatusCopy({ ...base, tleStatus: 'fresh', degradedReasons: ['brand-new-code'] })
+    expect(c.unknown).toEqual(['brand-new-code'])
+    expect(c.reasons).toEqual([])
+  })
+})
+
+describe('computeViewportInsets', () => {
+  const vw = 390
+  const vh = 800
+  const sheetRect = (h) => ({ width: vw, height: h, left: 0, right: vw, top: vh - h, bottom: vh })
+
+  it('底部面板：面板收起后可视区域与控件内边距都变小', () => {
+    const open = computeViewportInsets({ panelRect: sheetRect(368), viewportWidth: vw, viewportHeight: vh, headerHeight: 72 })
+    const closed = computeViewportInsets({ panelRect: sheetRect(52), viewportWidth: vw, viewportHeight: vh, headerHeight: 72 })
+    expect(open.sheet).toBe(true)
+    expect(open.bottom).toBeGreaterThan(closed.bottom)
+    expect(open.controlBottom).toBeGreaterThan(closed.controlBottom)
+    expect(closed.controlBottom).toBeLessThan(120)
+    expect(open.top).toBe(72 + 16)
+  })
+
+  it('桌面左侧面板：left 基于面板右边缘，底部控件不做偏移', () => {
+    const r = computeViewportInsets({
+      panelRect: { width: 368, height: 600, left: 14, right: 382, top: 70, bottom: 670 },
+      viewportWidth: 1280, viewportHeight: 800, headerHeight: 56,
+    })
+    expect(r.sheet).toBe(false)
+    expect(r.left).toBe(382 + 24)
+    expect(r.controlBottom).toBe(0)
+  })
+
+  it('顶栏变两行时 top 跟着真实高度走（不再写死 70）', () => {
+    expect(computeViewportInsets({ panelRect: null, viewportWidth: vw, viewportHeight: vh, headerHeight: 96 }).top).toBe(112)
+  })
+
+  it('缺少测量时回退到启发式且不抛错', () => {
+    const r = computeViewportInsets({})
+    expect(r.top).toBeGreaterThan(0)
+    expect(r.bottom).toBeGreaterThanOrEqual(0)
+    expect(r.left).toBeGreaterThanOrEqual(0)
+    expect(r.controlBottom).toBeGreaterThanOrEqual(0)
+  })
+
+  it('padding 不会吃掉整张地图', () => {
+    const r = computeViewportInsets({ panelRect: sheetRect(790), viewportWidth: vw, viewportHeight: vh, headerHeight: 72 })
+    expect(r.bottom).toBeLessThanOrEqual(Math.round(vh * 0.6))
+    expect(r.top + r.bottom).toBeLessThan(vh)
+  })
+})
+
+describe('TLE 原因码契约与 src/hooks、scripts 对齐', () => {
+  it('运行期与构建期产出的每个原因码都有中文文案', () => {
+    const files = ['src/hooks/tleLoader.js', 'src/hooks/tleStats.js', 'scripts/tle-snapshot.mjs']
+    // 元数据来源枚举，不是原因码
+    const NOT_REASONS = new Set(['last-known-good'])
+    const codes = new Set()
+    for (const file of files) {
+      const src = readFileSync(new URL(`../${file}`, import.meta.url), 'utf8')
+      for (const m of src.matchAll(/'([a-z][a-z0-9]*(?:-[a-z0-9]+)+)'/g)) {
+        if (!NOT_REASONS.has(m[1])) codes.add(m[1])
+      }
+    }
+    expect(codes.size).toBeGreaterThan(15)
+    for (const code of codes) {
+      expect(typeof TLE_REASON_COPY[code], `缺少原因码文案：${code}`).toBe('string')
+    }
+  })
+
+  it('Worker stale 副本 / 上游去重 / 记录过少都有明确说法', () => {
+    expect(TLE_REASON_COPY['worker-stale-copy']).toContain('不是实时')
+    expect(TLE_REASON_COPY['worker-upstream-dedup']).toContain('去重')
+    expect(TLE_REASON_COPY['worker-upstream-timeout']).toContain('超时')
+    expect(TLE_REASON_COPY['too-few-records']).toContain('记录')
+  })
+})
+
+describe('applyControlOffset', () => {
+  const fakeEl = () => ({ style: { bottom: '', removeProperty(key) { this[key] = '' } } })
+
+  it('把右下控件抬到实测面板之上', () => {
+    const el = fakeEl()
+    expect(applyControlOffset(el, { controlBottom: 384 })).toBe(true)
+    expect(el.style.bottom).toBe('384px')
+  })
+
+  it('桌面（controlBottom 为 0）不覆盖样式表，保留安全区内边距', () => {
+    const el = fakeEl()
+    el.style.bottom = '46vh'
+    expect(applyControlOffset(el, { controlBottom: 0 })).toBe(false)
+    expect(el.style.bottom).toBe('')
+  })
+
+  it('没有测量时清除内联偏移，回退到样式表', () => {
+    const el = fakeEl()
+    el.style.bottom = '46vh'
+    expect(applyControlOffset(el, null)).toBe(false)
+    expect(el.style.bottom).toBe('')
+    expect(applyControlOffset(null, { controlBottom: 10 })).toBe(false)
   })
 })

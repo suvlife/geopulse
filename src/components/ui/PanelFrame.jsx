@@ -56,6 +56,7 @@ export default function PanelFrame({
       aria-busy={busy || undefined}
       data-mode={mode}
       data-status={status?.code || undefined}
+      data-live={status?.live === true ? 'true' : status?.live === false ? 'false' : undefined}
       onKeyDown={handleKeyDown}
     >
       <div className="panel-title gp-panel-head">

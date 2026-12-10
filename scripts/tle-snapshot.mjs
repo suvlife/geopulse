@@ -148,7 +148,9 @@ export function buildMeta({ nowMs, source, analysis, reasons, upstream }) {
       max: iso(analysis.summary.maxMs),
     },
     ageMs: cls.ageMs,
-    clockSkewMs: cls.clockSkewMs,
+    // 只记录"数据比时钟超前"(真实时钟偏差);数据落后属于陈旧,由 ageMs/status 表达,
+    // 负值会让消费方误读成时钟偏差
+    clockSkewMs: Math.max(0, cls.clockSkewMs),
     malformedLines: analysis.malformed,
     quarantined: analysis.severe.map((r) => ({
       satnum: r.satnum,
@@ -238,11 +240,15 @@ export async function runTleSnapshot({
 
   // 1) 已有快照仍新鲜 → 跳过下载(新鲜度按稳健参考纪元判断,不会被离群记录欺骗)
   if (existing && existingCheck.ok && !force && existing.classification.ageMs <= policy.FRESH_MS) {
+    // 元数据必须与 generatedAt 同一时刻自洽:重新按 meta 时刻分析一次,
+    // 否则 ageMs 会比 generatedAt - referenceEpochMs 早/晚一个抓取耗时
+    const metaNow = now()
+    const metaAnalysis = analyzeSnapshot(existingText, metaNow, policy)
     const meta = buildMeta({
-      nowMs: now(),
+      nowMs: metaNow,
       source: 'last-known-good',
-      analysis: existing,
-      reasons: existing.severe.length ? ['future-outliers-quarantined'] : [],
+      analysis: metaAnalysis,
+      reasons: metaAnalysis.severe.length ? ['future-outliers-quarantined'] : [],
       upstream: { url, outcome: 'skipped', status: null, attempts: 0, detail: 'existing snapshot fresh' },
     })
     writeJson(fs, metaPath, meta)
@@ -301,10 +307,12 @@ export async function runTleSnapshot({
 
   // 3) 回退:保留最后已知良好快照(过期但可辨认 → 允许构建,元数据诚实标注降级)
   if (existing && existingCheck.ok) {
-    const cls = existing.classification
+    // 同上:按 meta 时刻重新分析,保证 generatedAt / ageMs / status 自洽
+    const metaAnalysis = analyzeSnapshot(existingText, nowMs, policy)
+    const cls = metaAnalysis.classification
     const reasons = [upstreamCode, ...cls.reasons]
-    if (existing.severe.length) reasons.push('future-outliers-quarantined')
-    const meta = buildMeta({ nowMs, source: 'last-known-good', analysis: existing, reasons, upstream: upstreamInfo })
+    if (metaAnalysis.severe.length) reasons.push('future-outliers-quarantined')
+    const meta = buildMeta({ nowMs, source: 'last-known-good', analysis: metaAnalysis, reasons, upstream: upstreamInfo })
     writeJson(fs, metaPath, meta)
     log.warn?.(`⚠ 保留最后已知良好快照(${fmtAge(cls.ageMs)}),降级原因:${reasons.join(',')}`)
     return { exitCode: 0, outcome: 'kept-existing', meta, attempts: up.attempts, wrote: false, reason: upstreamCode }

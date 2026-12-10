@@ -13,6 +13,59 @@ export function shouldPoll({ lastFetch, now, hidden, policy = TLE_POLICY }) {
   return now - lastFetch >= policy.REFRESH_MS
 }
 
+// 加载轮次追踪:并发/排队中的轮次必须都结束,UI 才能退出 loading/refreshing。
+// 之前"每一轮结束就 setRefreshing(false)"会让 force 排队的那一轮被提前清零。
+export function createLoadTracker() {
+  let pending = 0
+  return {
+    begin() { pending += 1; return pending },
+    end() { pending = Math.max(0, pending - 1); return pending },
+    get pending() { return pending },
+    flags({ hasData }) {
+      return { loading: pending > 0 && !hasData, refreshing: pending > 0 && hasData }
+    },
+  }
+}
+
+// 只有真正带来新数据的结果才需要重新应用:
+// 缓存命中(fromCache)重新应用会重置 SGP4 推算帧,造成画面跳变与无谓状态抖动。
+export function shouldApplyResult(r) {
+  return Boolean(r && r.ok && !r.aborted && !r.fromCache)
+}
+
+// Worker 用 JSON body 的 code / 响应头 X-Upstream-Error 区分失败原因
+const UPSTREAM_ERROR_NOTES = {
+  UPSTREAM_TIMEOUT: 'worker-upstream-timeout',
+  UPSTREAM_NETWORK: 'worker-upstream-network',
+  UPSTREAM_HTTP: 'worker-upstream-http',
+  UPSTREAM_BAD_BODY: 'worker-upstream-bad-body',
+  UPSTREAM_DEDUP: 'worker-upstream-dedup',
+}
+
+const headerGet = (headers, name) => {
+  if (!headers) return null
+  if (typeof headers.get === 'function') return headers.get(name)
+  if (typeof headers === 'object') return headers[name] ?? headers[name.toLowerCase()] ?? null
+  return null
+}
+
+// 读取 Worker 响应头契约:X-Cache / X-Stale / X-Stale-Age / X-Upstream-Error
+function readWorkerSignals(res) {
+  const cacheRaw = headerGet(res?.headers, 'X-Cache')
+  const cache = cacheRaw ? String(cacheRaw).toUpperCase() : null
+  const stale = headerGet(res?.headers, 'X-Stale') === '1' || cache === 'STALE'
+  const ageRaw = headerGet(res?.headers, 'X-Stale-Age')
+  // 头缺失时必须保持 null(Number(null) 会变成 0,会被误读成"刚存下的 stale 副本")
+  const ageSec = ageRaw == null || ageRaw === '' ? NaN : Number(ageRaw)
+  const upstreamError = headerGet(res?.headers, 'X-Upstream-Error')
+  return {
+    cache,
+    stale,
+    staleAgeMs: Number.isFinite(ageSec) ? ageSec * 1000 : null,
+    upstreamError: upstreamError ? String(upstreamError) : null,
+  }
+}
+
 const abortedResult = () => ({
   ok: false,
   aborted: true,
@@ -30,6 +83,8 @@ const abortedResult = () => ({
   degraded: false,
   degradedReasons: [],
   sourceNotes: [],
+  workerCache: null,
+  workerStaleAgeMs: null,
   error: null,
 })
 
@@ -50,12 +105,15 @@ const errorResult = (error, notes) => ({
   degraded: true,
   degradedReasons: [],
   sourceNotes: notes,
+  workerCache: null,
+  workerStaleAgeMs: null,
   error,
 })
 
 // 只有"数据可信度/可刷新性"问题才算降级;单纯"数据旧"由 stale/status 表达,
 // 否则前端状态机(DEGRADED 优先于 SNAPSHOT)会永远盖掉"历史快照"态。
-const DEGRADING_REASONS = new Set([
+// 导出给交互层消费:UI 的降级判定必须与这里完全一致,不能各自维护一份名单。
+export const DEGRADING_REASONS = new Set([
   'clock-skew',
   'future-reference',
   'future-outliers-quarantined',
@@ -63,6 +121,12 @@ const DEGRADING_REASONS = new Set([
   'meta-mismatch',
   'worker-failed',
   'worker-unavailable',
+  // 上游失败但用了 stale 副本:绝不允许在 UI 语义上冒充实时
+  'worker-stale-copy',
+  'worker-upstream-timeout',
+  'worker-upstream-network',
+  'worker-upstream-http',
+  'worker-upstream-bad-body',
 ])
 
 export function createTleLoader({
@@ -90,7 +154,7 @@ export function createTleLoader({
     if (!parsed || parsed.recs.length < minRecords) {
       return { url, ok: false, reason: 'too-few-records', parsed }
     }
-    return { url, ok: true, text, parsed }
+    return { url, ok: true, text, parsed, res: typeof res === 'string' ? null : res }
   }
 
   const evaluate = (source) => {
@@ -102,6 +166,7 @@ export function createTleLoader({
     runs++
     controller = new AbortController()
     const notes = []
+    const reasons = []
     const isAborted = () => disposed || controller.signal.aborted
 
     try {
@@ -109,7 +174,11 @@ export function createTleLoader({
       let local = null
       try {
         local = evaluate(await fetchSource(urls.local, policy.LOCAL_TIMEOUT_MS))
-        if (!local.usable) notes.push('local-unavailable')
+        if (!local.usable) {
+          notes.push('local-unavailable')
+          // 记录数不足等更精确的原因一并上报(交互层的 TLE_REASON_COPY 已为其准备文案)
+          if (local.reason) notes.push(local.reason)
+        }
       } catch {
         if (isAborted()) return abortedResult()
         notes.push('local-unavailable')
@@ -125,10 +194,14 @@ export function createTleLoader({
         let worker = null
         try {
           worker = evaluate(await fetchSource(urls.worker, policy.WORKER_TIMEOUT_MS))
-          if (!worker.usable) notes.push('worker-unavailable')
-        } catch {
+          if (!worker.usable) {
+            notes.push('worker-unavailable')
+            if (worker.reason) notes.push(worker.reason)
+          }
+        } catch (e) {
           if (isAborted()) return abortedResult()
-          notes.push('worker-failed')
+          // Worker 明确返回了失败原因码就映射成稳定原因码,否则退回通用 worker-failed
+          notes.push((e && e.code && UPSTREAM_ERROR_NOTES[e.code]) || 'worker-failed')
           worker = null
         }
         if (isAborted()) return abortedResult()
@@ -148,8 +221,24 @@ export function createTleLoader({
         return errorResult('TLE 不可用(本地快照缺失且 Worker 代理失败)', notes)
       }
 
+      // 2b) Worker 响应头契约:stale 副本 / 边缘缓存命中 / 上游失败原因
+      let workerCache = null
+      let workerStaleAgeMs = null
+      if (best.url === urls.worker) {
+        const sig = readWorkerSignals(best.res)
+        workerCache = sig.cache
+        workerStaleAgeMs = sig.staleAgeMs
+        if (sig.stale) {
+          notes.push('worker-stale-copy')
+          reasons.push('worker-stale-copy')
+        }
+        if (sig.upstreamError && UPSTREAM_ERROR_NOTES[sig.upstreamError]) {
+          notes.push(UPSTREAM_ERROR_NOTES[sig.upstreamError])
+        }
+        if (sig.cache === 'HIT') notes.push('worker-cache-hit')
+      }
+
       // 3) 元数据(可选):严格校验 + 与实际记录数交叉核对
-      const reasons = []
       let meta = null
       try {
         const res = await fetchText(urls.meta, { timeoutMs: policy.META_TIMEOUT_MS, signal: controller?.signal })
@@ -195,6 +284,8 @@ export function createTleLoader({
         degraded,
         degradedReasons,
         sourceNotes: notes,
+        workerCache,
+        workerStaleAgeMs,
         error: null,
       }
     } catch (e) {

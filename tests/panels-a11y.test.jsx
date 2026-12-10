@@ -7,7 +7,7 @@ import FlightPanel from '../src/components/FlightPanel.jsx'
 import SatellitePanel from '../src/components/SatellitePanel.jsx'
 import ShipPanel from '../src/components/ShipPanel.jsx'
 import Legend from '../src/components/Legend.jsx'
-import { statusCopy, STATUS } from '../src/utils/interaction.js'
+import { statusCopy, STATUS, tleStatusCopy } from '../src/utils/interaction.js'
 
 const NOW = 1_700_000_000_000
 
@@ -280,5 +280,41 @@ describe('legacy selectors used by scripts/*.mjs', () => {
     expect(html).toMatch(/<div class="detail-card[^"]*"[\s\S]*?<span class="mag-badge/)
     expect(html).toContain('flight-detail-grid')
     expect(tagsOf(html, 'button').some((t) => attr(t, 'class')?.includes('quake-row'))).toBe(true)
+  })
+})
+
+describe('卫星状态诚实性', () => {
+  it('把原因码渲染成中文说明列表，且不冒充实时', () => {
+    const status = tleStatusCopy({
+      count: 10, now: NOW, updatedAt: NOW, tleAge: 3600e3,
+      tleStatus: 'fresh', degraded: true,
+      degradedReasons: ['clock-skew'], sourceNotes: ['worker-upstream-timeout'],
+    })
+    const html = renderSat({ status })
+    expect(html).toContain('gp-reason-list')
+    expect(html).toContain('时钟')
+    expect(html).toContain('超时')
+    expect(html).not.toMatch(/>实时数据</)
+  })
+
+  it('stale 副本不显示实时徽标，并说明数据来源', () => {
+    const status = tleStatusCopy({
+      count: 10, now: NOW, updatedAt: NOW - 30 * 3600e3, tleAge: 30 * 3600e3,
+      tleStatus: 'stale', stale: true, tleSource: 'local',
+    })
+    const html = renderSat({ status })
+    expect(html).not.toMatch(/>实时数据</)
+    expect(html).toContain('不是实时数据')
+    expect(html).toContain('本地快照')
+  })
+
+  it('未知原因码不进入文案', () => {
+    const status = tleStatusCopy({
+      count: 10, now: NOW, updatedAt: NOW, tleAge: 3600e3,
+      tleStatus: 'fresh', degradedReasons: ['brand-new-code'],
+    })
+    const html = renderSat({ status })
+    expect(html).not.toContain('brand-new-code')
+    expect(html).not.toContain('gp-reason-item')
   })
 })

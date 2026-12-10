@@ -180,6 +180,8 @@ describe('tleLoader: 竞态 / 卸载 / 降级 / 轮询', () => {
     const r = await loader.load()
     expect(r.source).toBe('worker')
     expect(r.sourceNotes).toContain('local-unavailable')
+    // 更精确的原因码一并上报(交互层已为其准备文案)
+    expect(r.sourceNotes).toContain('too-few-records')
   })
 
   it('元数据与实际记录数不符时忽略元数据并标记 meta-mismatch', async () => {

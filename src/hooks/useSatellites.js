@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, useCallback } from 'react'
 import { twoline2satrec, propagate, gstime, eciToGeodetic, degreesLat, degreesLong } from 'satellite.js'
 import { TLE_POLICY, tleEpochMs, summarizeEpochs, isSevereFuture } from './tleStats.js'
-import { createTleLoader, shouldPoll } from './tleLoader.js'
+import { createTleLoader, shouldPoll, createLoadTracker, shouldApplyResult } from './tleLoader.js'
 
 // 兼容既有导出(tests/satellites.test.js 依赖)
 export { tleEpochMs }
@@ -121,15 +121,25 @@ async function fetchText(url, { timeoutMs = 60000, signal } = {}) {
   const timeout = AbortSignal.timeout(timeoutMs)
   const sig = signal && AbortSignal.any ? AbortSignal.any([signal, timeout]) : (signal || timeout)
   const r = await fetch(url, { signal: sig })
-  if (!r.ok) throw new Error(`${r.status}`)
+  if (!r.ok) {
+    // Worker 用 JSON body 的 code 区分失败原因(UPSTREAM_TIMEOUT / UPSTREAM_DEDUP / ...),
+    // 前端据此映射稳定原因码,而不是一律当成"worker-failed"
+    let code = null
+    try { code = (await r.clone().json())?.code ?? null } catch { /* 非 JSON 错误页 */ }
+    const err = new Error(`${r.status}`)
+    err.status = r.status
+    err.code = code
+    err.retryAfter = r.headers?.get?.('Retry-After') ?? null
+    throw err
+  }
   return { text: await r.text(), status: r.status, headers: r.headers }
 }
 
-async function fetchFirstText(urls, signal) {
+async function fetchFirstText(urls, signal, timeoutMs = TLE_POLICY.SATCAT_TIMEOUT_MS) {
   let lastErr
   for (const u of urls) {
     try {
-      const r = await fetchText(u, { timeoutMs: 60000, signal })
+      const r = await fetchText(u, { timeoutMs, signal })
       return r.text
     } catch (e) { lastErr = e }
   }
@@ -156,6 +166,8 @@ export function useSatellites(enabled) {
   const [tleMeta, setTleMeta] = useState(null)
   const [tleDropped, setTleDropped] = useState([])
   const [tleRefreshError, setTleRefreshError] = useState(null)
+  const [tleWorkerCache, setTleWorkerCache] = useState(null)
+  const [tleWorkerStaleAgeMs, setTleWorkerStaleAgeMs] = useState(null)
   const [visibleGroups, setVisibleGroups] = useState({
     starlink: true, oneweb: true, stations: true, gps: true,
     beidou: true, glonass: true, galileo: true, iridium: true,
@@ -174,6 +186,8 @@ export function useSatellites(enabled) {
   const loaderRef = useRef(null)
   const runRef = useRef(null)
   const progressTimerRef = useRef(null)
+  const trackerRef = useRef(null)
+  if (!trackerRef.current) trackerRef.current = createLoadTracker()
 
   const applyResult = useCallback((r) => {
     const cache = dataRef.current
@@ -207,6 +221,8 @@ export function useSatellites(enabled) {
     setTleSourceNotes(r.sourceNotes)
     setTleMeta(r.meta)
     setTleDropped(r.dropped)
+    setTleWorkerCache(r.workerCache ?? null)
+    setTleWorkerStaleAgeMs(r.workerStaleAgeMs ?? null)
     setError(null)
     setTleRefreshError(null)
     setProgress(1)
@@ -215,7 +231,13 @@ export function useSatellites(enabled) {
   const runLoad = useCallback(async (force = false) => {
     const loader = loaderRef.current
     if (!loader) return
+    const tracker = trackerRef.current
     const hasData = dataRef.current.recs.length > 0
+    tracker.begin()
+    if (progressTimerRef.current) {
+      clearTimeout(progressTimerRef.current)
+      progressTimerRef.current = null
+    }
     if (hasData) {
       // 后台刷新:不清空现有数据,只标记 refreshing
       setRefreshing(true)
@@ -230,8 +252,14 @@ export function useSatellites(enabled) {
     } catch (e) {
       r = { ok: false, aborted: false, status: 'error', error: String(e?.message || e), recs: [], degradedReasons: [], sourceNotes: [] }
     }
-    if (!aliveRef.current || r.aborted) return
-    setRefreshing(false)
+    tracker.end()
+    // loading/refreshing 只能由"所有轮次都结束"决定,不能被较早那一轮清零
+    const flags = tracker.flags({ hasData: dataRef.current.recs.length > 0 })
+    if (!aliveRef.current || r.aborted) {
+      setLoading(flags.loading)
+      setRefreshing(flags.refreshing)
+      return
+    }
     if (!r.ok) {
       if (hasData) {
         // 已有数据时的刷新失败:保留旧数据并标记降级,不能覆盖成“加载失败”
@@ -241,16 +269,20 @@ export function useSatellites(enabled) {
       } else {
         setError(r.error || 'TLE 不可用')
         setTleStatus('error')
-        setLoading(false)
       }
+      setLoading(flags.loading)
+      setRefreshing(flags.refreshing)
       return
     }
-    applyResult(r)
-    setLoading(false)
-    if (progressTimerRef.current) clearTimeout(progressTimerRef.current)
-    progressTimerRef.current = setTimeout(() => {
-      if (aliveRef.current) setProgress(0)
-    }, 600)
+    // 缓存命中的结果不得重新应用(会重置 SGP4 推算帧,造成画面跳变)
+    if (shouldApplyResult(r)) {
+      applyResult(r)
+      progressTimerRef.current = setTimeout(() => {
+        if (aliveRef.current) setProgress(0)
+      }, 600)
+    }
+    setLoading(flags.loading)
+    setRefreshing(flags.refreshing)
   }, [applyResult])
 
   // 数据加载:创建 loader(卸载时 dispose 中止 in-flight 请求)+ 轮询 + 可见性恢复
@@ -461,6 +493,8 @@ export function useSatellites(enabled) {
     //   tleRefreshError 有数据时后台刷新失败的错误(不覆盖 error)
     refreshing, stale, degraded, clockSkewMs,
     tleStatus, tleSource, tleDegradedReasons, tleSourceNotes, tleMeta, tleDropped, tleRefreshError,
+    // Worker 响应头契约:X-Cache(HIT/MISS/STALE)与 stale 副本年龄(毫秒)
+    tleWorkerCache, tleWorkerStaleAgeMs,
     visibleGroups, setVisibleGroups,
     speed, setTimeSpeed, resetTime,
     simTimeRef: simRef, positionsRef, frameRef,

@@ -2,7 +2,9 @@
 <html lang="zh-CN">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <!-- viewport-fit=cover:全面屏安全区(env(safe-area-inset-*))必须先覆盖到视口,
+         styles.css 的 --safe-t/--safe-r/--safe-b/--safe-l 与 .gp-skip-link 才拿得到真实刘海宽度 -->
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
     <meta name="description" content="GeoPulse — 台风与地震实时追踪可视化平台" />
     <link rel="preconnect" href="https://rt0.map.gtimg.com" />
     <link rel="preconnect" href="https://rt1.map.gtimg.com" />

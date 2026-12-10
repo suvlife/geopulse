@@ -22,9 +22,26 @@ export const TLE_POLICY = {
   SEVERE_FUTURE_MS: 24 * HOUR,
   REFRESH_MS: 2 * HOUR,
   LOCAL_TIMEOUT_MS: 30000,
-  WORKER_TIMEOUT_MS: 20000,
   META_TIMEOUT_MS: 8000,
+  // Worker 上游计划的镜像常量:必须与 worker/worker.js 的 UPSTREAM['/tle'] / ['/satcat']
+  // 保持一致(由 tests/tle-budget.test.js 锁定)。
+  WORKER_UPSTREAM_TIMEOUT_MS: 30000,
+  WORKER_UPSTREAM_ATTEMPTS: 2,
+  WORKER_UPSTREAM_RETRY_DELAY_MS: 500,
+  // 边缘排队 + 传输 + 序列化余量
+  WORKER_OVERHEAD_MS: 5000,
 }
+
+// Worker 回源的最坏合法时延:每次超时 × 尝试次数 + 重试间隔
+export function workerUpstreamBudgetMs(policy = TLE_POLICY) {
+  return policy.WORKER_UPSTREAM_TIMEOUT_MS * policy.WORKER_UPSTREAM_ATTEMPTS
+    + policy.WORKER_UPSTREAM_RETRY_DELAY_MS * (policy.WORKER_UPSTREAM_ATTEMPTS - 1)
+}
+
+// 前端等待上限必须覆盖 Worker 最坏时延(否则会在 Worker 仍在合法重试时提前 abort,
+// 把"上游变慢"误判成 worker-failed),同时必须有界(不得无限等待)。
+TLE_POLICY.WORKER_TIMEOUT_MS = workerUpstreamBudgetMs(TLE_POLICY) + TLE_POLICY.WORKER_OVERHEAD_MS
+TLE_POLICY.SATCAT_TIMEOUT_MS = TLE_POLICY.WORKER_TIMEOUT_MS
 
 // TLE 校验和:前 68 列中数字累加,'-' 记 1,其余记 0,取模 10
 export function tleChecksum(line68) {

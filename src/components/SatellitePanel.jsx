@@ -7,7 +7,7 @@ import SearchField from './ui/SearchField.jsx'
 import SegmentedControl from './ui/SegmentedControl.jsx'
 import ToggleChip from './ui/ToggleChip.jsx'
 import {
-  STALE_MS, resolveDataStatus, statusCopy, resultCountCopy,
+  resultCountCopy, tleStatusCopy,
 } from '../utils/interaction.js'
 
 const SPEED_OPTIONS = [0, 1, 10, 60, 300, 1000]
@@ -57,23 +57,12 @@ export default function SatellitePanel({
     ? ORBIT_FALLBACK.find((o) => selected.alt <= o.maxAlt) || ORBIT_FALLBACK[0]
     : null
   const total = satellites.length
-  const ageText = tleAge == null ? null
-    : tleAge < 3600e3 ? `${Math.round(tleAge / 60000)} 分钟`
-    : tleAge < 86400e3 ? `${(tleAge / 3600e3).toFixed(1)} 小时`
-    : `${(tleAge / 86400e3).toFixed(1)} 天`
-
-  // TLE 是构建快照：超过 24h 必须说"历史快照"，不能显示"实时"
-  const tleDetail = tleWarn
-    ? `TLE 快照已 ${ageText || '较久'}未更新${tleExpired ? '，低轨卫星位置误差可能很大' : ''}。当前位置由本地 SGP4 推算，不是实时观测。请等待快照刷新或点击重试。`
-    : null
-
-  const st = status ?? statusCopy(
-    resolveDataStatus({
-      loading, error, count: total, updatedAt, now: Date.now(),
-      staleMs: STALE_MS.satellite, snapshot: !!tleWarn,
-    }),
-    { module: 'satellite', error, updatedAt, detail: tleDetail },
-  )
+  // TLE 是构建快照：过期/stale 副本必须说"历史快照"，不能显示"实时"。
+  // App 传入的 status 已包含原因码与来源；这里只做缺省兜底（旧字段也兼容）。
+  const st = status ?? tleStatusCopy({
+    count: total, now: Date.now(), updatedAt, tleAge, loading, error, tleWarn, tleExpired,
+  })
+  const reasons = Array.isArray(st.reasons) ? st.reasons : []
 
   const rows = filtered.slice(0, LIST_LIMIT)
   const countText = resultCountCopy({
@@ -92,13 +81,21 @@ export default function SatellitePanel({
     <PanelFrame
       mode="satellite"
       title="🛰 卫星追踪"
-      source="CelesTrak"
+      source={st.sourceLabel || 'CelesTrak'}
       status={st}
       open={open}
       onToggle={onToggle}
       onRetry={onRetry}
       onEscape={clearSelection}
     >
+      {reasons.length > 0 && (
+        <ul className="gp-reason-list" aria-label="数据状态说明">
+          {reasons.map((r) => (
+            <li key={r.code} className="gp-reason-item">{r.text}</li>
+          ))}
+        </ul>
+      )}
+
       {loading && progress > 0 && progress < 1 && (
         <div
           className="load-bar"
