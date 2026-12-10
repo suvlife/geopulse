@@ -434,7 +434,8 @@ summary:focus-visible,
   line-height: 1.5;
 }
 
-/* 内容入口:数据来源 / 使用指南,浮在地图右上角(不占顶栏宽度,窄屏顶栏不溢出) */
+/* 内容入口(导航信息):数据来源 / 使用指南,浮在地图右上角(不占顶栏宽度,窄屏顶栏不溢出)。
+   地图控件(地图操作)不在这里:桌面端贴右边缘垂直居中,移动端放地图区左上角,两者分区不互相遮挡。 */
 .help-entries {
   position: absolute; top: 14px; right: 14px; z-index: 12;
   display: flex; gap: 8px;
@@ -1323,6 +1324,9 @@ input[type='range']:focus-visible { outline-offset: 3px; border-radius: var(--r-
 
 /* 手机/小平板:面板转为底部面板。860px 这个断点与 App.jsx 的 fitBounds 判定一致,不要改 */
 @media (max-width: 860px) {
+  /* 左上角地图控件行(横排,高 44px)的占位:图例展开时必须让出这段高度,内容可滚动 */
+  :root { --map-ctrl-reserve: 72px; }
+
   .header { gap: var(--s-2); }
   .updated { display: none; }
 
@@ -1348,7 +1352,8 @@ input[type='range']:focus-visible { outline-offset: 3px; border-radius: var(--r-
     bottom: calc(var(--sheet-h) + var(--s-2));
     /* 右侧必须让出 MapLibre 右下控件(实测约 69px 宽 + 间距),否则图例会盖住缩放按钮 */
     max-width: calc(100% - var(--s-3) - var(--safe-l) - var(--safe-r) - 80px);
-    max-height: calc(100% - var(--sheet-h) - var(--s-5));   /* 展开也不吞掉整张地图 */
+    /* 展开也不吞掉整张地图:顶部还要让出左上角的地图控件行 */
+    max-height: calc(100% - var(--sheet-h) - var(--s-5) - var(--map-ctrl-reserve));
     overflow-y: auto;
     overscroll-behavior: contain;
   }
@@ -1378,13 +1383,21 @@ input[type='range']:focus-visible { outline-offset: 3px; border-radius: var(--r-
 
   .app[data-panel-open="false"] .legend {
     bottom: calc(var(--sheet-collapsed-h) + var(--safe-b) + var(--s-2));
-    max-height: calc(100% - var(--sheet-collapsed-h) - var(--safe-b) - var(--s-5));
+    max-height: calc(100% - var(--sheet-collapsed-h) - var(--safe-b) - var(--s-5) - var(--map-ctrl-reserve));
   }
 }
 
 /* 手机横屏:高度极小,压缩面板与顶栏,把地图让出来 */
 @media (max-width: 860px) and (max-height: 480px) {
-  :root { --header-h: 44px; --sheet-h: 40vh; }
+  /* 地图区只有 ~190px 高:MapLibre 右下控件栈(缩放+比例尺+署名)会顶到右上角,
+     所以内容入口让到左侧地图控件行下方,图例占位同步加大 */
+  :root { --header-h: 44px; --sheet-h: 40vh; --map-ctrl-reserve: 104px; }
+
+  .help-entries {
+    top: calc(var(--s-3) + 44px + var(--s-2));
+    right: auto;
+    left: max(var(--s-3), var(--safe-l));
+  }
 
   .panel { padding-top: var(--s-2); }
   .panel-title { margin-bottom: var(--s-2); font-size: 15px; }
@@ -1728,15 +1741,28 @@ input[type='range']:focus-visible { outline-offset: 3px; border-radius: var(--r-
   .gp-search-clear:hover { color: var(--text); background: var(--surface-3); }
 }
 
-/* 地图控件簇:右上角,避开左下面板/图例与右下 MapLibre 控件 */
+/* 地图控件簇(地图操作):桌面端贴右边缘垂直居中,避开右上角的内容入口、左下面板/图例
+   与右下 MapLibre 控件;移动端改到地图区左上角(规则紧随其后,同特异性时后写者胜)。 */
 .gp-map-controls {
   position: absolute;
-  top: var(--s-3);                  /* 与 .map-loading 同理:已在顶栏之下,不加安全区顶部 */
+  top: 50%;
+  transform: translateY(-50%);
   right: max(var(--s-3), var(--safe-r));
   z-index: calc(var(--z-panel) + 1);
   display: flex;
   flex-direction: column;
   gap: var(--s-2);
+}
+
+/* 移动端:右上角留给内容入口,底部让给图例与 MapLibre 控件,地图控件改到地图区左上角 */
+@media (max-width: 860px) {
+  .gp-map-controls {
+    top: var(--s-3);
+    right: auto;
+    left: max(var(--s-3), var(--safe-l));
+    transform: none;
+    flex-direction: row;            /* 横排:只占 44px 高度,给图例与地图留出空间 */
+  }
 }
 
 .gp-map-btn {

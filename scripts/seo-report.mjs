@@ -328,6 +328,7 @@ function checkCsp(value, origins) {
     const label = `${o.scheme}://${o.host}`
     const where = o.where.join(', ')
     if (o.directive === 'link') { add(S, 'info', `${label} 只作为跳转链接出现`, `不受 CSP 约束 · 引用处 ${where}`); continue }
+    if (o.directive === 'non-browser') { add(S, 'info', `${label} 不经过浏览器`, `由 Worker 回源 / 构建期脚本发起,浏览器不直连,不受 CSP 约束 · 引用处 ${where}`); continue }
     const sources = csp.eff(o.directive) ?? []
     if (!o.template) {
       const hit = sources.find((s) => cspAllows(s, o))
@@ -370,6 +371,14 @@ const srcFiles = () => walk(join(ROOT, 'src')).filter((f) => /\.[jt]sx?$/.test(f
 // XML 命名空间标识符(如 <svg xmlns="http://www.w3.org/2000/svg">)不是网络请求
 const NON_NETWORK_HOSTS = new Set(['www.w3.org', 'w3.org'])
 
+// src/content/sources.js 是声明式的数据源登记表:里面的 url 记录的是"谁在发这个请求",
+// 不是浏览器一定会去连的地址。按 via 区分,才不会把 Worker / 构建期端点当成浏览器外联:
+//   via: 'direct' / 'worker' → 浏览器发起,受 connect-src 约束
+//   via: 'upstream' / 'build' / 'snapshot' → Worker 回源 / 构建期脚本 / 同源快照,浏览器不直连
+//   登记表顶层的 url: 是来源站点主页,由 content/links.js 渲染成 <a href target="_blank">,属于跳转链接
+const REGISTRY_FILES = new Set(['src/content/sources.js'])
+const NON_BROWSER_VIA = new Set(['upstream', 'build', 'snapshot'])
+
 // 返回 Map("scheme://host" → { scheme, host, template, directive, where })
 // directive 按所在行的写法推断:src= / src: 视为图片,href= 视为跳转(不受 CSP 约束),其余视为数据请求
 function scanOrigins() {
@@ -391,12 +400,17 @@ function scanOrigins() {
       // JSX 常写成 src={`https://…`} / href={`https://…`},等号后先有 { 再有引号
       if (/\bsrc\s*[:=]\s*\{?\s*['"`]/.test(line)) directive = 'img-src'
       else if (/\bhref\s*[:=]\s*\{?\s*['"`]/.test(line)) directive = 'link'
+      else if (REGISTRY_FILES.has(rel)) {
+        const via = line.match(/\bvia\s*:\s*'([a-z-]+)'/)?.[1]
+        if (!via) directive = 'link'
+        else if (NON_BROWSER_VIA.has(via)) directive = 'non-browser'
+      }
       const key = `${scheme}://${host}`
       const prev = found.get(key)
       const where = prev?.where ?? []
       if (!where.includes(rel)) where.push(rel)
       // 同一 origin 多种用法时,按最严格的那个核对(图片 > 数据请求 > 跳转链接)
-      const rank = { link: 0, 'connect-src': 1, 'img-src': 2 }
+      const rank = { 'non-browser': 0, link: 0, 'connect-src': 1, 'img-src': 2 }
       const merged = rank[directive] > (prev ? rank[prev.directive] : -1) ? directive : prev.directive
       found.set(key, { scheme, host, template: host.includes('*'), directive: merged, where })
     }

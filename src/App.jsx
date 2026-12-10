@@ -831,7 +831,8 @@ export default function App() {
         {!mapReady && !isSatellite && (
           <div className="map-loading" role="status"><span className="spinner" aria-hidden="true" />{COPY.common.basemapLoading}</div>
         )}
-        {/* 内容入口浮在地图右上角:不占顶栏宽度,窄屏顶栏不会溢出 */}
+        {/* 内容入口(导航信息):浮在地图右上角,不占顶栏宽度,窄屏顶栏不会溢出。
+            地图控件(地图操作)另放在右边缘中部 / 移动端地图区左上角,两者分区不互相遮挡。 */}
         <div className="help-entries">
           <a className="help-entry" href={guideHref('data-sources')} aria-label="数据来源与免责声明">
             <span className="entry-icon" aria-hidden="true">📚</span>
