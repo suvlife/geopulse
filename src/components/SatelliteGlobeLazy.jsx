@@ -26,7 +26,7 @@ function GlobeLoading() {
   )
 }
 
-class GlobeErrorBoundary extends Component {
+export class GlobeErrorBoundary extends Component {
   constructor(props) {
     super(props)
     this.state = { error: null }
@@ -44,15 +44,16 @@ class GlobeErrorBoundary extends Component {
   render() {
     if (!this.state.error) return this.props.children
     return (
-      <div className="map-loading" style={centerStyle} role="alert">
+      <div className="map-error" style={centerStyle} role="alert">
         <span>{COPY.common.globeLoadFailed}</span>
         <button
           type="button"
           className="refresh-btn"
+          aria-label={COPY.common.globeRetry}
           title={COPY.common.globeRetry}
           onClick={() => this.props.onRetry?.()}
         >
-          ⟳
+          ⟳ 重新加载
         </button>
       </div>
     )

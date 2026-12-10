@@ -349,7 +349,10 @@ summary:focus-visible,
 
 .refresh-btn:active { background: var(--surface-3); }
 
-.map-loading {
+/* 地图区浮层:底图加载提示(.map-loading)与错误态(.map-error)共用同一套胶囊外观。
+   两者都必须"容器不拦截地图点击/拖拽,内部可交互元素照常响应"。 */
+.map-loading,
+.map-error {
   position: absolute;
   top: var(--s-4);                 /* 位于顶栏之下的 map-wrap 内,不能再加安全区顶部 */
   left: 50%;
@@ -365,8 +368,45 @@ summary:focus-visible,
   color: var(--text-2);
   font-size: 13px;
   white-space: nowrap;
-  pointer-events: none;           /* 加载提示不拦截地图点击/拖拽 */
+  pointer-events: none;           /* 容器本身不拦截地图点击/拖拽 */
   z-index: var(--z-toast);
+}
+
+/* pointer-events 会继承:容器为 none 时,里面的按钮默认点不动。
+   卫星地球 chunk 加载失败后的"重试"按钮就死在这里,这条规则统一恢复。
+   三个选择器组覆盖三种落地方式:仍是 .map-loading / 换成 .map-error / 任何 role="alert" 容器。 */
+.map-loading :is(button, a, [role='button'], input, select, textarea, summary),
+.map-error :is(button, a, [role='button'], input, select, textarea, summary),
+.map-wrap [role='alert'] :is(button, a, [role='button'], input, select, textarea, summary) {
+  pointer-events: auto;
+}
+
+/* 错误态:与加载提示区分 —— 错误色描边 + 实色底 + 允许换行;不引入装饰性渐变。
+   border-width 是不依赖颜色的线索,forced-colors 把颜色全部接管后仍能区分两种浮层。 */
+.map-error {
+  max-width: min(420px, calc(100% - 2 * var(--s-4)));
+  border-width: 2px;
+  border-color: rgba(255, 123, 114, 0.6);
+  background: var(--surface-solid);
+  color: var(--text);
+  text-align: left;
+  white-space: normal;
+}
+
+/* 错误态里的重试按钮:留出文字宽度,而不是只放一个 ⟳ 字形 */
+.map-error .refresh-btn {
+  width: auto;
+  min-width: 34px;
+  padding: 0 12px;
+  gap: 6px;
+  border-color: rgba(255, 123, 114, 0.6);
+  color: var(--text);
+  font-size: 13px;
+  white-space: nowrap;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .map-error .refresh-btn:hover { transform: none; }   /* 带文字的按钮不能整体旋转 90° */
 }
 
 .spinner {
@@ -1457,6 +1497,11 @@ input[type='range']:focus-visible { outline-offset: 3px; border-radius: var(--r-
   .search-input { min-height: 44px; font-size: 16px; }
   .basemap-select { font-size: 16px; }
 
+  /* 地图区浮层里的按钮:错误态重试按钮是 width:auto,必须用 min-* 兜住 44px 命中区 */
+  .map-loading .refresh-btn,
+  .map-error .refresh-btn,
+  .map-wrap [role='alert'] .refresh-btn { min-width: 44px; min-height: 44px; }
+
   input[type='range'] { height: 44px; }   /* 轨道仍是 4px,多出来的是透明命中区 */
   input[type='range']::-webkit-slider-thumb { width: 22px; height: 22px; margin-top: -10px; }
   input[type='range']::-moz-range-thumb { width: 22px; height: 22px; }
@@ -1503,7 +1548,8 @@ input[type='range']:focus-visible { outline-offset: 3px; border-radius: var(--r-
   .header,
   .panel,
   .legend,
-  .map-loading {
+  .map-loading,
+  .map-error {
     background: Canvas;
     border-color: CanvasText;
     -webkit-backdrop-filter: none;
@@ -1836,7 +1882,9 @@ input[type='range']:focus-visible { outline-offset: 3px; border-radius: var(--r-
   font-size: 14px;
   font-weight: 600;
   text-decoration: none;
-  transform: translateY(-130%);
+  /* 必须按自身高度 + 安全区顶部一起推出视口:只写 -130% 时,top 已是 --safe-t,
+     刘海机型上未聚焦也会露出 5~46px 的一条(第二轮改 top 时引入的回归) */
+  transform: translateY(calc(-100% - var(--safe-t) - 10px));
   transition: transform var(--dur-1) var(--ease);
 }
 

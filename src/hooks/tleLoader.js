@@ -33,6 +33,19 @@ export function shouldApplyResult(r) {
   return Boolean(r && r.ok && !r.aborted && !r.fromCache)
 }
 
+// 是否同一份数据:来源 / 参考纪元 / 记录数都一致才算。
+// 用途:渐进呈现下本地部分结果已经渲染,最终结果若仍是同一份数据,
+// 只允许更新状态元信息(降级原因、来源备注…),不得重新应用数据 ——
+// 重新应用会重置 SGP4 推算帧,造成画面跳变。
+export function isSameDataset(a, b) {
+  if (!a || !b) return false
+  if (a.source !== b.source) return false
+  if (a.referenceEpochMs !== b.referenceEpochMs) return false
+  const na = Array.isArray(a.recs) ? a.recs.length : 0
+  const nb = Array.isArray(b.recs) ? b.recs.length : 0
+  return na === nb
+}
+
 // Worker 用 JSON body 的 code / 响应头 X-Upstream-Error 区分失败原因
 const UPSTREAM_ERROR_NOTES = {
   UPSTREAM_TIMEOUT: 'worker-upstream-timeout',
@@ -70,6 +83,7 @@ const abortedResult = () => ({
   ok: false,
   aborted: true,
   fromCache: false,
+  partial: false,
   source: null,
   status: 'aborted',
   stale: false,
@@ -92,6 +106,7 @@ const errorResult = (error, notes) => ({
   ok: false,
   aborted: false,
   fromCache: false,
+  partial: false,
   source: null,
   status: 'error',
   stale: false,
@@ -138,7 +153,9 @@ export function createTleLoader({
   minRecords = 1000,
 }) {
   let inflight = null
+  let inflightCbs = null
   let followUp = null
+  let followUpCbs = null
   let disposed = false
   let controller = null
   let last = null
@@ -162,7 +179,41 @@ export function createTleLoader({
     return { ...source, cls, usable: source.ok && cls.usable }
   }
 
-  async function run() {
+  // 结果对象统一由这里构造:部分结果(本地快照先交付)与最终结果字段集合完全一致,
+  // UI 无需猜测"这是不是半成品"。
+  const buildResult = ({ best, notes, reasons, meta = null, workerCache = null, workerStaleAgeMs = null, partial = false }) => {
+    const cls = best.cls
+    const degradedReasons = [...cls.reasons, ...reasons]
+    if (best.parsed.dropped?.length) degradedReasons.push('future-outliers-quarantined')
+    const degraded = degradedReasons.some((r) => DEGRADING_REASONS.has(r))
+      || notes.some((n) => DEGRADING_REASONS.has(n))
+    return {
+      ok: true,
+      aborted: false,
+      fromCache: false,
+      // partial=true:本地可用快照已先行交付,Worker 回源仍在后台进行
+      partial,
+      source: best.url === urls.local ? 'local' : 'worker',
+      status: best.parsed.recs.length ? cls.status : 'empty',
+      stale: cls.status === 'stale' || cls.status === 'expired',
+      recs: best.parsed.recs,
+      text: best.text,
+      referenceEpochMs: cls.referenceEpochMs,
+      ageMs: cls.ageMs,
+      // 只有"数据比本机时钟超前"才是时钟偏差;数据落后属于陈旧,由 stale 表达
+      clockSkewMs: Math.max(0, cls.clockSkewMs),
+      dropped: best.parsed.dropped || [],
+      meta,
+      degraded,
+      degradedReasons,
+      sourceNotes: notes,
+      workerCache,
+      workerStaleAgeMs,
+      error: null,
+    }
+  }
+
+  async function run({ emitLocal } = {}) {
     runs++
     controller = new AbortController()
     const notes = []
@@ -188,6 +239,14 @@ export function createTleLoader({
 
       let best = local && local.usable ? local : null
       const localFresh = Boolean(best && best.cls.status === 'fresh')
+
+      // 渐进呈现:本地可用但不新鲜时,先把本地这份交给 UI(首屏不再被 Worker 回源阻塞),
+      // 状态如实标注 stale/expired,绝不标成实时;Worker 仍在后台回源。
+      // 本地 fresh(不需要回源)与本地不可用(必须等 Worker)都不交付部分结果。
+      if (best && !localFresh && emitLocal) {
+        if (isAborted()) return abortedResult()
+        emitLocal(buildResult({ best, notes: [...notes], reasons: [], partial: true }))
+      }
 
       // 2) 本地不新鲜才回源 Worker;取参考纪元更新的一份(更旧的数据不得冒充实时)
       if (!localFresh) {
@@ -260,42 +319,21 @@ export function createTleLoader({
       }
       if (isAborted()) return abortedResult()
 
-      const cls = best.cls
-      const degradedReasons = [...cls.reasons, ...reasons]
-      if (best.parsed.dropped?.length) degradedReasons.push('future-outliers-quarantined')
-      const degraded = degradedReasons.some((r) => DEGRADING_REASONS.has(r))
-        || notes.some((n) => DEGRADING_REASONS.has(n))
-
-      return {
-        ok: true,
-        aborted: false,
-        fromCache: false,
-        source: best.url === urls.local ? 'local' : 'worker',
-        status: best.parsed.recs.length ? cls.status : 'empty',
-        stale: cls.status === 'stale' || cls.status === 'expired',
-        recs: best.parsed.recs,
-        text: best.text,
-        referenceEpochMs: cls.referenceEpochMs,
-        ageMs: cls.ageMs,
-        // 只有"数据比本机时钟超前"才是时钟偏差;数据落后属于陈旧,由 stale 表达
-        clockSkewMs: Math.max(0, cls.clockSkewMs),
-        dropped: best.parsed.dropped || [],
-        meta,
-        degraded,
-        degradedReasons,
-        sourceNotes: notes,
-        workerCache,
-        workerStaleAgeMs,
-        error: null,
-      }
+      return buildResult({ best, notes, reasons, meta, workerCache, workerStaleAgeMs, partial: false })
     } catch (e) {
       if (disposed) return abortedResult()
       return errorResult(String(e?.message || e), notes)
     }
   }
 
-  function start() {
-    const p = run().then((r) => {
+  function start(cbs = new Set()) {
+    const emitLocal = (partial) => {
+      for (const cb of cbs) {
+        // 回调异常不得影响加载本身
+        try { cb(partial) } catch { /* ignore */ }
+      }
+    }
+    const p = run({ emitLocal }).then((r) => {
       if (r.ok && !r.aborted) {
         last = r
         lastFetch = now()
@@ -303,31 +341,50 @@ export function createTleLoader({
       return r
     })
     inflight = p
-    const clear = () => { if (inflight === p) inflight = null }
+    inflightCbs = cbs
+    const clear = () => {
+      if (inflight === p) {
+        inflight = null
+        inflightCbs = null
+      }
+    }
     p.then(clear, clear)
     return p
   }
 
-  async function load({ force = false } = {}) {
+  // onLocal(partial):本地快照可用且仍需回源时,先交付一份与最终结果同形状的部分结果。
+  // 并发合并进来的调用方同样要拿到这份部分结果,否则它会一直停在 loading。
+  async function load({ force = false, onLocal } = {}) {
     if (disposed) return abortedResult()
     if (inflight) {
-      if (!force) return inflight
+      if (!force) {
+        if (onLocal) inflightCbs?.add(onLocal)
+        return inflight
+      }
       // in-flight 期间的强制刷新:等当前轮结束后再跑一轮,且只追加一轮
       if (!followUp) {
+        const cbs = new Set()
+        if (onLocal) cbs.add(onLocal)
+        followUpCbs = cbs
         followUp = inflight
           .then(() => {
             followUp = null
-            return disposed ? abortedResult() : start()
+            return disposed ? abortedResult() : start(cbs)
           })
           .catch((e) => {
             followUp = null
             throw e
           })
+      } else if (onLocal) {
+        followUpCbs?.add(onLocal)
       }
       return followUp
     }
+    // 缓存命中:没有新的本地请求发生,不交付部分结果
     if (!force && last && now() - lastFetch < policy.REFRESH_MS) return { ...last, fromCache: true }
-    return start()
+    const cbs = new Set()
+    if (onLocal) cbs.add(onLocal)
+    return start(cbs)
   }
 
   function dispose() {

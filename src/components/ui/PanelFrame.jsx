@@ -31,7 +31,8 @@ export default function PanelFrame({
   // 只有"首次加载"才标 busy：轮询刷新若也标 busy 会让读屏反复播报
   const busy = status?.code === 'loading'
   // 视觉专家已在 styles.css 提供 .panel.is-stale / .panel.is-degraded 语义类
-  const isStale = status?.code === 'stale-error' || status?.code === 'stale-delay' || status?.code === 'snapshot'
+  const isStale = status?.code === 'stale-error' || status?.code === 'stale-delay'
+    || status?.code === 'snapshot' || status?.code === 'snapshot-updating'
   const isDegraded = status?.code === 'degraded'
 
   const handleToggle = () => {

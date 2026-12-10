@@ -23,6 +23,8 @@ import {
   tleStatusCopy,
   computeViewportInsets,
   applyControlOffset,
+  announceFor,
+  reconcileSelection,
 } from '../src/utils/interaction.js'
 
 const NOW = 1_700_000_000_000
@@ -369,7 +371,10 @@ describe('tleStatusCopy', () => {
     expect(c.badge).not.toBe('实时数据')
     expect(c.live).toBe(false)
     expect(c.reasons.map((r) => r.code)).toContain('clock-skew')
-    expect(c.detail).toContain('时钟')
+    // 完整原因只在 reasons / lines（列表渲染），状态块 detail 收敛为一句摘要，避免读屏读两遍
+    expect(c.lines.join('；')).toContain('时钟')
+    expect(c.detail).not.toContain('时钟')
+    expect(c.detail).not.toContain('Worker')
   })
 
   it('后台刷新失败按"旧副本"表达', () => {
@@ -498,5 +503,130 @@ describe('applyControlOffset', () => {
     expect(applyControlOffset(el, null)).toBe(false)
     expect(el.style.bottom).toBe('')
     expect(applyControlOffset(null, { controlBottom: 10 })).toBe(false)
+  })
+})
+
+describe('tleStatusCopy：已有旧快照 + 正在尝试获取更新', () => {
+  const stale = {
+    count: 16000, now: NOW, updatedAt: NOW - 30 * 3600e3, tleAge: 30 * 3600e3,
+    tleStatus: 'stale', stale: true, tleSource: 'local',
+  }
+
+  it('旧快照 + refreshing → 历史快照（正在尝试更新），绝不实时', () => {
+    const c = tleStatusCopy({ ...stale, refreshing: true })
+    expect(c.code).toBe(STATUS.SNAPSHOT_UPDATING)
+    expect(c.live).toBe(false)
+    expect(c.badge).not.toBe('实时数据')
+    expect(c.headline).toContain('历史快照')
+    expect(c.headline).toContain('正在尝试')
+    expect(c.headline).not.toContain('实时数据')
+    expect(c.detail).toContain('不是实时数据')
+  })
+
+  it('旧快照 + refreshing + Worker 失败 → 历史快照（更新失败）', () => {
+    const c = tleStatusCopy({ ...stale, refreshing: true, refreshError: 'HTTP 502' })
+    expect(c.code).toBe(STATUS.STALE_ERROR)
+    expect(c.live).toBe(false)
+    expect(c.badge).not.toBe('实时数据')
+    expect(c.headline).toContain('更新失败')
+    expect(`${c.headline}${c.detail}`).toContain('不是实时数据')
+  })
+
+  it('旧快照 + refreshing + Worker 更旧（保留本地）→ 仍非实时', () => {
+    const c = tleStatusCopy({ ...stale, refreshing: true, sourceNotes: ['worker-older-than-local'] })
+    expect(c.code).not.toBe(STATUS.REFRESHING)
+    expect(c.live).toBe(false)
+    expect(c.badge).not.toBe('实时数据')
+  })
+
+  it('旧快照 + refreshing + Worker 明确失败（降级码）→ 降级数据，不实时', () => {
+    const c = tleStatusCopy({ ...stale, refreshing: true, sourceNotes: ['worker-upstream-timeout'] })
+    expect(c.code).toBe(STATUS.DEGRADED)
+    expect(c.live).toBe(false)
+    expect(c.badge).not.toBe('实时数据')
+  })
+
+  it('只有真正 fresh 且无降级时才允许 live', () => {
+    const fresh = { count: 16000, now: NOW, updatedAt: NOW - 3600e3, tleAge: 3600e3, tleStatus: 'fresh' }
+    expect(tleStatusCopy({ ...fresh, refreshing: true }).code).toBe(STATUS.REFRESHING)
+    expect(tleStatusCopy({ ...fresh, refreshing: true }).live).toBe(true)
+    expect(tleStatusCopy({ ...fresh, loading: true }).live).toBe(true)
+    expect(tleStatusCopy({ ...fresh }).code).toBe(STATUS.READY)
+    // 一旦带上任何快照/降级信号，refreshing 也不能把它变回实时
+    for (const extra of [{ stale: true }, { tleWarn: true }, { meta: { source: 'last-known-good' } }, { degraded: true }]) {
+      const c = tleStatusCopy({ ...fresh, refreshing: true, ...extra })
+      expect(c.live, JSON.stringify(extra)).toBe(false)
+      expect(c.badge, JSON.stringify(extra)).not.toBe('实时数据')
+    }
+  })
+
+  it('纯信息性 note（缓存命中 / 无需回源）不会把实时数据说成降级', () => {
+    const fresh = { count: 16000, now: NOW, updatedAt: NOW - 3600e3, tleAge: 3600e3, tleStatus: 'fresh' }
+    const c = tleStatusCopy({ ...fresh, sourceNotes: ['worker-not-needed', 'worker-cache-hit'] })
+    expect(c.code).toBe(STATUS.READY)
+    expect(c.live).toBe(true)
+  })
+
+  it('statusCopy / shouldAnnounce 覆盖新状态', () => {
+    const c = statusCopy(STATUS.SNAPSHOT_UPDATING, { module: 'satellite' })
+    expect(c.tone).toBe('warn')
+    expect(c.badge).not.toBe('实时数据')
+    expect(c.headline).toContain('历史快照')
+    expect(c.headline).toContain('正在尝试')
+    expect(c.detail).toContain('不是实时数据')
+    expect(shouldAnnounce(STATUS.SNAPSHOT, STATUS.SNAPSHOT_UPDATING)).toBe(true)
+    expect(shouldAnnounce(STATUS.SNAPSHOT_UPDATING, STATUS.SNAPSHOT_UPDATING)).toBe(false)
+  })
+})
+
+describe('announceFor（唯一播报口径）', () => {
+  it('状态块已用 role=alert 播报时不再重复写入 LiveRegion', () => {
+    const st = { alert: true, headline: '刷新失败：HTTP 502' }
+    expect(announceFor(st, { modeLabel: '卫星', panelOpen: true })).toBe('')
+    expect(announceFor(st, { modeLabel: '卫星', panelOpen: false })).toBe('卫星：刷新失败：HTTP 502')
+  })
+
+  it('非 alert 状态照常播报一次，脏输入安全', () => {
+    expect(announceFor({ alert: false, headline: '历史快照（非实时）' }, { modeLabel: '卫星', panelOpen: true }))
+      .toBe('卫星：历史快照（非实时）')
+    expect(announceFor(null, { modeLabel: '卫星' })).toBe('')
+    expect(announceFor({}, {})).toBe('')
+  })
+})
+
+describe('reconcileSelection（数据换新后保持/取消选中）', () => {
+  const cur = { norad: '25544', name: 'ISS', lon: 1 }
+
+  it('新一份里仍存在 → 升级为新对象，保持选中', () => {
+    const next = { norad: '25544', name: 'ISS', lon: 2 }
+    const r = reconcileSelection(cur, [next], { exists: true })
+    expect(r.next).toBe(next)
+    expect(r.changed).toBe(true)
+    expect(r.cleared).toBe(false)
+  })
+
+  it('对象没变 → 不动', () => {
+    const r = reconcileSelection(cur, [cur], { exists: true })
+    expect(r.next).toBe(cur)
+    expect(r.changed).toBe(false)
+    expect(r.cleared).toBe(false)
+  })
+
+  it('新一份里真的不存在 → 明确取消', () => {
+    const r = reconcileSelection(cur, [{ norad: '1' }], { exists: false })
+    expect(r.next).toBe(null)
+    expect(r.cleared).toBe(true)
+  })
+
+  it('只是落到地平线以下（列表没有但仍存在）→ 保持选中', () => {
+    const r = reconcileSelection(cur, [{ norad: '1' }], { exists: true })
+    expect(r.next).toBe(cur)
+    expect(r.cleared).toBe(false)
+  })
+
+  it('没有选中 / 脏输入安全', () => {
+    expect(reconcileSelection(null, [], {}).next).toBe(null)
+    expect(reconcileSelection(cur, null, {}).next).toBe(cur)
+    expect(reconcileSelection(cur, undefined, undefined).cleared).toBe(false)
   })
 })

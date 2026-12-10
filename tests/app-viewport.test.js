@@ -53,3 +53,32 @@ describe('卫星状态契约', () => {
     expect(src).toMatch(/tleStatusCopy/)
   })
 })
+
+describe('卫星数据换新与后台刷新', () => {
+  it('选中项在数据换新后对账，消失时明确取消并播报', () => {
+    expect(src).toMatch(/reconcileSelection\(/)
+    expect(src).toContain('不再包含')
+  })
+
+  it('播报口径统一走 announceFor', () => {
+    expect(src).toMatch(/announceFor\(status/)
+  })
+
+  it('后台刷新/升级不触发镜头动画或强制滚动', () => {
+    expect(src).not.toMatch(/scrollIntoView/)
+    const start = src.indexOf('// 数据换新')
+    const end = src.indexOf('}, [sat.satellites', start)
+    expect(start).toBeGreaterThan(-1)
+    expect(end).toBeGreaterThan(start)
+    const block = src.slice(start, end)
+    expect(block).toMatch(/reconcileSelection\(/)
+    // 对账 effect 只改状态与播报，不得带动镜头、滚动或焦点
+    expect(block).not.toMatch(/flyTo|fitBounds|scrollIntoView|\.focus\(/)
+  })
+
+  it('模式镜头 effect 不依赖卫星数据，后台升级不会带动镜头', () => {
+    const m = src.match(/useEffect\(\(\) => \{\s*flyToMode\(mode\)\s*\}, \[([^\]]*)\]\)/)
+    expect(m).toBeTruthy()
+    expect(m[1]).not.toMatch(/sat\./)
+  })
+})

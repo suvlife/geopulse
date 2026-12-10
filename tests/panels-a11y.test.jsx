@@ -318,3 +318,44 @@ describe('卫星状态诚实性', () => {
     expect(html).not.toContain('gp-reason-item')
   })
 })
+
+describe('卫星：旧快照 + 后台更新', () => {
+  const stale = {
+    count: 10, now: NOW, updatedAt: NOW - 30 * 3600e3, tleAge: 30 * 3600e3,
+    tleStatus: 'stale', stale: true, tleSource: 'local',
+  }
+
+  it('历史快照（正在尝试更新）：无实时徽标、无重试按钮、data-status 正确', () => {
+    const status = tleStatusCopy({ ...stale, refreshing: true })
+    const html = renderSat({ status })
+    expect(html).not.toMatch(/>实时数据</)
+    expect(html).toContain('正在尝试')
+    expect(html).toContain('data-status="snapshot-updating"')
+    expect(html).not.toMatch(/<button[^>]*>重试<\/button>/)
+    expect(html).toContain('不是实时数据')
+  })
+
+  it('历史快照（更新失败）：不实时，且提供重试', () => {
+    const status = tleStatusCopy({ ...stale, refreshing: true, refreshError: 'HTTP 502' })
+    const html = renderSat({ status })
+    expect(html).not.toMatch(/>实时数据</)
+    expect(html).toContain('更新失败')
+    expect(html).toMatch(/<button[^>]*>重试<\/button>/)
+  })
+
+  it('降级时状态块只给摘要，完整原因只在 ul.gp-reason-list', () => {
+    const status = tleStatusCopy({
+      count: 10, now: NOW, updatedAt: NOW, tleAge: 3600e3, tleStatus: 'fresh',
+      degraded: true, degradedReasons: ['clock-skew'], sourceNotes: ['worker-failed'],
+    })
+    const html = renderSat({ status })
+    const detail = html.match(/<p class="gp-state-detail">([\s\S]*?)<\/p>/)?.[1] || ''
+    const list = html.match(/<ul class="gp-reason-list"[\s\S]*?<\/ul>/)?.[0] || ''
+    expect(detail).toContain('不是实时')
+    expect(detail).not.toContain('时钟')
+    expect(detail).not.toContain('Worker')
+    expect(list).toContain('时钟')
+    expect(list).toContain('Worker')
+    expect(html).toContain('aria-label="数据状态说明"')
+  })
+})

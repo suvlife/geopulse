@@ -37,6 +37,8 @@ export const COPY = {
     globeLoading: '卫星地球加载中…',
     globeLoadFailed: '🛰 卫星地球加载失败',
     globeRetry: '重新加载卫星地球',
+    // 使用指南面板同样是按需懒加载的独立 chunk
+    helpLoading: '使用指南加载中…',
   },
 
   typhoon: {

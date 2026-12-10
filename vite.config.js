@@ -2,23 +2,22 @@ import { defineConfig } from 'vite'
 import react from '@vitejs/plugin-react'
 import path from 'node:path'
 
-// 只把"首屏必需、且不会牵连懒加载边界"的重依赖拆成稳定 vendor chunk。
-// 收益:哈希稳定(业务代码改动不会让 vendor 缓存失效)+ 并行下载;
-// 代价:多几个请求,所以不对全量 node_modules 分组。
+// 只钉住"与懒加载边界完全无关"的三组重依赖,让它们的哈希长期稳定:
+//   react / react-dom / scheduler、maplibre-gl、satellite.js
 //
-// 关键约束:@deck.gl/geo-layers(只有卫星地球用)与 @deck.gl/aggregation-layers
-// (只有地震热力图用)故意不写进这张表 —— 一旦强行并进 vendor chunk,
-// SatelliteGlobeLazy 的动态 import 会被整包拉回首屏,懒加载等于白做。
+// 为什么不再钉 @deck.gl/*(第三轮实测修正):
+// 组长用受控 A/B(git archive,真实 vite build,首屏 = entry + 全部 modulepreload,
+// gzip level 9)测得:钉住 @deck.gl/* 的变体 b 首屏 2099.24/604.08 kB,
+// 而不钉 @deck.gl/* 的变体 d 只有 2057.51/594.33 kB —— 少 41.73 raw / 9.75 gzip。
+// 原因是 Rollup 会把"仅懒加载块需要的 deck 代码"并进已存在的 vendor-deck chunk,
+// 于是热力图/卫星地球的懒加载代码被提升回首屏(vendor-deck 比不钉时多 11.03 kB)。
+// deck 代码留在 entry chunk 里,懒加载块才能真正只含自己那部分。
 const VENDOR_CHUNKS = new Map([
   ['react', 'vendor-react'],
   ['react-dom', 'vendor-react'],
   ['scheduler', 'vendor-react'],
   ['maplibre-gl', 'vendor-maplibre'],
   ['satellite.js', 'vendor-satellite'],
-  ['@deck.gl/core', 'vendor-deck'],
-  ['@deck.gl/layers', 'vendor-deck'],
-  ['@deck.gl/mapbox', 'vendor-deck'],
-  ['@deck.gl/extensions', 'vendor-deck'],
 ])
 
 function manualChunks(id) {
