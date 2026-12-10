@@ -357,4 +357,13 @@ describe('首屏依赖边界(热力图按需加载)', () => {
     })
     expect(offenders).toEqual([])
   })
+
+  it('vite.config.js 不钉住 @deck.gl/*(钉住会把懒加载专用 deck 代码提升回首屏)', () => {
+    // 第三轮实测:钉住 @deck.gl/* 的变体 b 首屏 2099.24/604.08 kB,
+    // 不钉的变体 d 只有 2057.51/594.33 kB(真实 vite build,口径见 tests/first-screen-budget.mjs)
+    const src = stripComments(read('../vite.config.js'))
+    expect(src).not.toMatch(/@deck\.gl/)
+    expect(src).toMatch(/['"]maplibre-gl['"]/)
+    expect(src).toMatch(/['"]satellite\.js['"]/)
+  })
 })

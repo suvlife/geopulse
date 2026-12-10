@@ -28,6 +28,8 @@ export const STATUS = Object.freeze({
   STALE_DELAY: 'stale-delay',
   DEGRADED: 'degraded',
   SNAPSHOT: 'snapshot',
+  // 已有旧快照、后台正在尝试获取更新：与 REFRESHING（实时）严格区分
+  SNAPSHOT_UPDATING: 'snapshot-updating',
 })
 
 // 多久没更新就算"数据延迟"（各模块轮询周期不同）
@@ -98,6 +100,7 @@ const TONES = {
   [STATUS.STALE_DELAY]: 'warn',
   [STATUS.DEGRADED]: 'warn',
   [STATUS.SNAPSHOT]: 'warn',
+  [STATUS.SNAPSHOT_UPDATING]: 'warn',
 }
 
 // 复用现有 .badge / .badge.live / .badge.demo，附加 gp- 语义 class 供视觉专家细化
@@ -175,6 +178,11 @@ export function statusCopy(status, ctx = {}) {
       headline = '历史快照（非实时）'
       detail = detailOverride || '当前展示的是历史记录，不是实时数据。'
       break
+    case STATUS.SNAPSHOT_UPDATING:
+      badge = '历史快照'
+      headline = '历史快照（非实时）· 正在尝试获取更新数据…'
+      detail = '当前显示的是已有快照，不是实时数据；正在后台尝试获取更新。'
+      break
     default:
       break
   }
@@ -187,7 +195,7 @@ export function statusCopy(status, ctx = {}) {
 // 只有"值得打断用户"的状态变化才播报，避免每次轮询都刷屏
 const ANNOUNCE = new Set([
   STATUS.ERROR, STATUS.STALE_ERROR, STATUS.STALE_DELAY,
-  STATUS.DEGRADED, STATUS.SNAPSHOT, STATUS.EMPTY,
+  STATUS.DEGRADED, STATUS.SNAPSHOT, STATUS.SNAPSHOT_UPDATING, STATUS.EMPTY,
 ])
 
 export function shouldAnnounce(prev, next) {
@@ -460,7 +468,8 @@ export function tleStatusCopy(input = {}) {
   } else if (degradedLike) {
     code = STATUS.DEGRADED
   } else if (snapshotLike) {
-    code = STATUS.SNAPSHOT
+    // 旧快照 + 后台在途：必须说"历史快照（正在尝试更新）"，绝不能落回 REFRESHING（实时）
+    code = (loading || refreshing) ? STATUS.SNAPSHOT_UPDATING : STATUS.SNAPSHOT
   } else if (skewStale) {
     code = STATUS.STALE_DELAY
   } else if (loading || refreshing) {
@@ -472,7 +481,6 @@ export function tleStatusCopy(input = {}) {
   const when = timeText(updatedAt)
   const ageText = tleAge != null ? fmtAgeZh(tleAge) : null
   const errText = error ? `：${error}` : refreshError ? `：${refreshError}` : ''
-  const reasonText = info.lines.join('；')
   const live = code === STATUS.READY || code === STATUS.REFRESHING
   let badge = '状态未知'
   let headline = '数据状态未知'
@@ -507,24 +515,28 @@ export function tleStatusCopy(input = {}) {
       alert = true
       break
     case STATUS.STALE_ERROR:
-      badge = '数据未更新'
-      headline = `刷新失败${errText}`
-      detail = `当前仍使用${ageText ? ` ${ageText}前的` : ''}旧星历副本，不是实时数据；位置由本地 SGP4 推算。`
+      badge = '历史快照 · 更新失败'
+      headline = `历史快照（非实时）· 更新失败${errText}`
+      detail = `当前仍使用${ageText ? ` ${ageText}前的` : ''}旧星历副本，不是实时数据；可点击"重试"重新获取。`
       alert = true
       break
     case STATUS.DEGRADED:
       badge = '降级数据'
       headline = '数据可信度降级（非实时）'
-      detail = [
-        reasonText,
-        info.unknown.length ? '数据源报告了未识别的原因码，已按降级处理' : '',
-        '当前位置由本地 SGP4 推算，不是实时观测。',
-      ].filter(Boolean).join('；')
+      // detail 只给一句摘要：完整原因由面板的 ul.gp-reason-list 承担，避免读屏读两遍
+      detail = info.unknown.length
+        ? '当前数据可信度降级（含未识别的状态码），不是实时数据；具体原因见下方说明。'
+        : '当前数据可信度降级，不是实时数据；具体原因见下方说明。'
       break
     case STATUS.SNAPSHOT:
       badge = '历史快照'
       headline = '历史快照（非实时）'
       detail = `当前使用${ageText ? ` ${ageText}前的` : ''}星历快照副本，不是实时数据；位置由本地 SGP4 推算。`
+      break
+    case STATUS.SNAPSHOT_UPDATING:
+      badge = '历史快照'
+      headline = '历史快照（非实时）· 正在尝试获取更新数据…'
+      detail = `当前使用${ageText ? ` ${ageText}前的` : ''}星历快照副本，不是实时数据；正在后台尝试获取更新。`
       break
     case STATUS.STALE_DELAY:
       badge = '数据延迟'
@@ -616,4 +628,33 @@ export function applyControlOffset(el, insets) {
   }
   el.style.bottom = `${px}px`
   return true
+}
+
+// ── 播报口径：状态块自带 role="alert" 时不再重复写入 LiveRegion ─────────
+/**
+ * 唯一播报通道的入口。面板展开且状态块会以 role="alert" 播报时返回空串，
+ * 避免同一句状态被读屏读两遍；面板收起（状态块 hidden）时仍由 LiveRegion 播报。
+ */
+export function announceFor(status, { modeLabel = '', panelOpen = true } = {}) {
+  const headline = status?.headline
+  if (!headline) return ''
+  if (status?.alert && panelOpen) return ''
+  return `${modeLabel ? `${modeLabel}：` : ''}${headline}`
+}
+
+// ── 数据换新后的选中项对账（纯逻辑） ───────────────────────────────────
+/**
+ * 数据从旧快照升级为新一份时，保持选中项指向新对象；确实消失时明确取消。
+ * - candidates：面板列表（只含地平线以上的目标）
+ * - exists    ：以完整星历为准的存在性探针（列表里没有 ≠ 数据里没有）
+ * 返回 { next, changed, cleared }
+ */
+export function reconcileSelection(current, candidates, { exists = true } = {}) {
+  if (!current) return { next: null, changed: false, cleared: false }
+  const list = Array.isArray(candidates) ? candidates : []
+  const key = current.norad ?? current.id
+  const hit = list.find((c) => c && (c.norad ?? c.id) === key)
+  if (hit && hit !== current) return { next: hit, changed: true, cleared: false }
+  if (!hit && exists === false) return { next: null, changed: true, cleared: true }
+  return { next: current, changed: false, cleared: false }
 }

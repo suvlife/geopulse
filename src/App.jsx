@@ -33,6 +33,7 @@ import {
   MODES, modeIndex, STALE_MS, resolveDataStatus, statusCopy, shouldAnnounce,
   describeSelection, rovingIndex, flyDuration, shouldAnimatePulse,
   tleStatusCopy, computeViewportInsets, applyControlOffset,
+  announceFor, reconcileSelection,
 } from './utils/interaction.js'
 
 // deck.gl tooltip 支持 html 字符串,第三方字段必须先转义,防注入
@@ -242,8 +243,11 @@ export default function App() {
     const code = status.code
     const prev = lastCodeRef.current[mode]
     lastCodeRef.current[mode] = code
-    if (shouldAnnounce(prev, code)) setAnnounce(`${modeLabel}：${status.headline}`)
-  }, [mode, modeLabel, status.code, status.headline])
+    if (!shouldAnnounce(prev, code)) return
+    // 面板展开时状态块自带 role="alert"，这里不再重复播报同一句
+    const msg = announceFor(status, { modeLabel, panelOpen })
+    if (msg) setAnnounce(msg)
+  }, [mode, modeLabel, status, panelOpen])
 
   // 初始化地图
   useEffect(() => {
@@ -472,17 +476,33 @@ export default function App() {
 
   const onSelectSat = useCallback((s) => {
     setSelectedSat(s)
-    if (s) setOrbitPath(sat.getOrbitPath(s))
-    else setOrbitPath([])
     ensurePanelOpen()
     setAnnounce(describeSelection('satellite', s))
-  }, [sat.getOrbitPath, ensurePanelOpen])
+  }, [ensurePanelOpen])
 
   const onClearSat = useCallback(() => {
     setSelectedSat(null)
-    setOrbitPath([])
     setAnnounce('已取消选中卫星')
   }, [])
+
+  // 轨道随选中对象重算：数据从旧快照升级为新一份时，轨道也必须跟着换
+  useEffect(() => {
+    setOrbitPath(selectedSat ? sat.getOrbitPath(selectedSat) : [])
+  }, [selectedSat, sat.getOrbitPath])
+
+  // 数据换新（本地旧快照 → Worker 更新一份）后的选中项对账：
+  // 仍存在 → 指向新对象，保持选中；确实消失 → 明确取消并播报，绝不静默丢失。
+  // 只做状态对账，不触发任何镜头动画或滚动。
+  useEffect(() => {
+    if (!selectedSat) return
+    const inList = sat.satellites.some((s) => s.norad === selectedSat.norad)
+    // 列表只含地平线以上的目标：以完整星历为准判断是否真的消失
+    const exists = inList || sat.getOrbitPath(selectedSat, 24).length > 0
+    const r = reconcileSelection(selectedSat, sat.satellites, { exists })
+    if (!r.changed) return
+    setSelectedSat(r.next)
+    if (r.cleared) setAnnounce('已取消选中卫星：更新后的星历数据中不再包含该目标')
+  }, [sat.satellites, sat.getOrbitPath, selectedSat])
 
   const onSelectShip = useCallback((s) => {
     setSelectedShip(s)

@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState, useCallback } from 'react'
 import { twoline2satrec, propagate, gstime, eciToGeodetic, degreesLat, degreesLong } from 'satellite.js'
 import { TLE_POLICY, tleEpochMs, summarizeEpochs, isSevereFuture } from './tleStats.js'
-import { createTleLoader, shouldPoll, createLoadTracker, shouldApplyResult } from './tleLoader.js'
+import { createTleLoader, shouldPoll, createLoadTracker } from './tleLoader.js'
+import { createTleRunFlow } from './tleRunFlow.js'
 
 // 兼容既有导出(tests/satellites.test.js 依赖)
 export { tleEpochMs }
@@ -189,26 +190,30 @@ export function useSatellites(enabled) {
   const trackerRef = useRef(null)
   if (!trackerRef.current) trackerRef.current = createLoadTracker()
 
-  const applyResult = useCallback((r) => {
+  // keepFrame=true:数据与已渲染的那份是同一份(渐进呈现下最终结果仍是本地快照),
+  // 只更新状态元信息,不得重置 SGP4 推算帧(会造成画面跳变)。
+  const applyResult = useCallback((r, { keepFrame = false } = {}) => {
     const cache = dataRef.current
     const now = Date.now()
-    const recs = r.recs.map((rec) => {
-      // TLE 的 satnum 固定 5 位带前导零,SATCAT/DOM 查询需去掉
-      const norad = String(Number(rec.satrec.satnum))
-      return {
-        id: norad,
-        name: rec.name,
-        norad,
-        group: classify(rec.name),
-        satrec: rec.satrec,
-        lon: 0, lat: 0, alt: 0,
-      }
-    })
-    cache.recs = recs
+    if (!keepFrame) {
+      const recs = (r.recs || []).map((rec) => {
+        // TLE 的 satnum 固定 5 位带前导零,SATCAT/DOM 查询需去掉
+        const norad = String(Number(rec.satrec.satnum))
+        return {
+          id: norad,
+          name: rec.name,
+          norad,
+          group: classify(rec.name),
+          satrec: rec.satrec,
+          lon: 0, lat: 0, alt: 0,
+        }
+      })
+      cache.recs = recs
+      cache.currFrame = null
+      cache.propSimTime = 0
+      positionsRef.current = recs
+    }
     cache.lastFetch = now
-    cache.currFrame = null
-    cache.propSimTime = 0
-    positionsRef.current = recs
     // 参考纪元用稳健 p99;本机时钟落后时按 0 处理,避免出现“-3 分钟前”
     setTleAge(Math.max(0, now - r.referenceEpochMs))
     setUpdatedAt(r.referenceEpochMs)
@@ -228,61 +233,56 @@ export function useSatellites(enabled) {
     setProgress(1)
   }, [])
 
+  const flowRef = useRef(null)
   const runLoad = useCallback(async (force = false) => {
     const loader = loaderRef.current
-    if (!loader) return
-    const tracker = trackerRef.current
-    const hasData = dataRef.current.recs.length > 0
-    tracker.begin()
-    if (progressTimerRef.current) {
-      clearTimeout(progressTimerRef.current)
-      progressTimerRef.current = null
-    }
-    if (hasData) {
-      // 后台刷新:不清空现有数据,只标记 refreshing
-      setRefreshing(true)
-    } else {
-      setLoading(true)
-      setProgress(0.2)
-      setTleStatus('loading')
-    }
-    let r
-    try {
-      r = await loader.load({ force })
-    } catch (e) {
-      r = { ok: false, aborted: false, status: 'error', error: String(e?.message || e), recs: [], degradedReasons: [], sourceNotes: [] }
-    }
-    tracker.end()
-    // loading/refreshing 只能由"所有轮次都结束"决定,不能被较早那一轮清零
-    const flags = tracker.flags({ hasData: dataRef.current.recs.length > 0 })
-    if (!aliveRef.current || r.aborted) {
-      setLoading(flags.loading)
-      setRefreshing(flags.refreshing)
-      return
-    }
-    if (!r.ok) {
-      if (hasData) {
-        // 已有数据时的刷新失败:保留旧数据并标记降级,不能覆盖成“加载失败”
-        setTleRefreshError(r.error || '刷新失败')
-        setDegraded(true)
-        setTleDegradedReasons((prev) => Array.from(new Set([...prev, 'refresh-failed'])))
-      } else {
-        setError(r.error || 'TLE 不可用')
-        setTleStatus('error')
+    if (!loader) return undefined
+    if (!flowRef.current || flowRef.current.loader !== loader) {
+      flowRef.current = {
+        loader,
+        flow: createTleRunFlow({
+          loader,
+          tracker: trackerRef.current,
+          apply: applyResult,
+          hasData: () => dataRef.current.recs.length > 0,
+          setFlags: ({ loading, refreshing }) => {
+            setLoading(loading)
+            setRefreshing(refreshing)
+          },
+          isAlive: () => aliveRef.current,
+          beginRound: ({ hasData }) => {
+            if (progressTimerRef.current) {
+              clearTimeout(progressTimerRef.current)
+              progressTimerRef.current = null
+            }
+            if (hasData) {
+              // 后台刷新:不清空现有数据,只标记 refreshing
+              setRefreshing(true)
+            } else {
+              setLoading(true)
+              setProgress(0.2)
+              setTleStatus('loading')
+            }
+          },
+          // 已有数据时的刷新失败:保留旧数据并标记降级,不能覆盖成“加载失败”
+          onRefreshFailed: (r) => {
+            setTleRefreshError(r.error || '刷新失败')
+            setDegraded(true)
+            setTleDegradedReasons((prev) => Array.from(new Set([...prev, 'refresh-failed'])))
+          },
+          onFatalError: (r) => {
+            setError(r.error || 'TLE 不可用')
+            setTleStatus('error')
+          },
+          settleProgress: () => {
+            progressTimerRef.current = setTimeout(() => {
+              if (aliveRef.current) setProgress(0)
+            }, 600)
+          },
+        }),
       }
-      setLoading(flags.loading)
-      setRefreshing(flags.refreshing)
-      return
     }
-    // 缓存命中的结果不得重新应用(会重置 SGP4 推算帧,造成画面跳变)
-    if (shouldApplyResult(r)) {
-      applyResult(r)
-      progressTimerRef.current = setTimeout(() => {
-        if (aliveRef.current) setProgress(0)
-      }, 600)
-    }
-    setLoading(flags.loading)
-    setRefreshing(flags.refreshing)
+    return flowRef.current.flow.run(force)
   }, [applyResult])
 
   // 数据加载:创建 loader(卸载时 dispose 中止 in-flight 请求)+ 轮询 + 可见性恢复
@@ -313,6 +313,7 @@ export function useSatellites(enabled) {
       if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', maybeRefresh)
       loader.dispose()
       if (loaderRef.current === loader) loaderRef.current = null
+      if (flowRef.current?.loader === loader) flowRef.current = null
       runRef.current = null
       if (progressTimerRef.current) clearTimeout(progressTimerRef.current)
     }

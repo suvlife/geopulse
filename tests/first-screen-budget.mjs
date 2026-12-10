@@ -1,0 +1,95 @@
+#!/usr/bin/env node
+// 首屏体积度量(可重复、只读 dist,不触发任何构建)
+//
+// 口径与组长第三轮 A/B 完全一致:
+//   首屏 = dist/index.html 里 <script type="module" src> + 全部 <link rel="modulepreload">
+//   累加这些 chunk 的 raw 与 gzip(level 9) 字节数,kB = 1024 字节。
+//   (不含 CSS 与 maplibre worker —— 它们不在 modulepreload 列表里)
+//
+// 用法:
+//   node tests/first-screen-budget.mjs [dist 目录,默认 ./dist]
+//   GEOPULSE_DIST=/path/to/dist node tests/first-screen-budget.mjs
+// 退出码:0 = 在预算内;1 = 超出基线;2 = 找不到 dist(未构建)。
+
+import { existsSync, readFileSync } from 'node:fs'
+import { gzipSync } from 'node:zlib'
+import { join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+/** db3a416(热力图静态引入)的首屏 gzip 基线,单位 kB(=1024B) */
+export const BASELINE_GZIP_KB = 602.62
+/** 同基线的 raw,仅用于报告对照 */
+export const BASELINE_RAW_KB = 2091.87
+
+const attr = (tag, name) => {
+  const m = new RegExp(`${name}=["']([^"']+)["']`, 'i').exec(tag)
+  return m ? m[1] : null
+}
+
+/** 从 index.html 解析首屏需要同步下载的 chunk 列表 */
+export function parseFirstScreen(html) {
+  const entry = []
+  const preloads = []
+  for (const tag of html.match(/<script\b[^>]*>/gi) || []) {
+    const src = attr(tag, 'src')
+    if (attr(tag, 'type') === 'module' && src) entry.push(src)
+  }
+  for (const tag of html.match(/<link\b[^>]*>/gi) || []) {
+    const href = attr(tag, 'href')
+    if (attr(tag, 'rel') === 'modulepreload' && href) preloads.push(href)
+  }
+  return { entry, preloads }
+}
+
+export function measureFirstScreen(distDir) {
+  const indexPath = join(distDir, 'index.html')
+  if (!existsSync(indexPath)) return null
+  const html = readFileSync(indexPath, 'utf8')
+  const { entry, preloads } = parseFirstScreen(html)
+  const hrefs = [...new Set([...entry, ...preloads])]
+  const files = hrefs.map((href) => {
+    const path = resolve(distDir, href.replace(/^\//, ''))
+    const buf = readFileSync(path)
+    return {
+      href,
+      path,
+      raw: buf.length,
+      gzip: gzipSync(buf, { level: 9 }).length,
+      text: buf,
+    }
+  })
+  const sum = files.reduce((a, f) => ({ raw: a.raw + f.raw, gzip: a.gzip + f.gzip }), { raw: 0, gzip: 0 })
+  return {
+    distDir,
+    entry,
+    preloads,
+    files: files.map(({ text, ...rest }) => rest),
+    contents: files.map((f) => ({ href: f.href, text: f.text })),
+    rawBytes: sum.raw,
+    gzipBytes: sum.gzip,
+    rawKB: sum.raw / 1024,
+    gzipKB: sum.gzip / 1024,
+  }
+}
+
+const isMain = process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)
+if (isMain) {
+  const distDir = resolve(process.argv[2] || process.env.GEOPULSE_DIST || 'dist')
+  const m = measureFirstScreen(distDir)
+  if (!m) {
+    console.error(`[first-screen] 找不到 ${join(distDir, 'index.html')},请先构建(本脚本不触发构建)`)
+    process.exit(2)
+  }
+  const pad = (s, n) => String(s).padStart(n)
+  console.log(`dist: ${m.distDir}`)
+  for (const f of m.files) {
+    console.log(`  ${pad((f.raw / 1024).toFixed(2), 9)} kB raw  ${pad((f.gzip / 1024).toFixed(2), 8)} kB gzip  ${f.href}`)
+  }
+  console.log(`  ${pad((m.rawBytes / 1024).toFixed(2), 9)} kB raw  ${pad((m.gzipBytes / 1024).toFixed(2), 8)} kB gzip  首屏合计`)
+  console.log(`  基线(db3a416): ${BASELINE_RAW_KB} kB raw / ${BASELINE_GZIP_KB} kB gzip`)
+  const over = m.gzipKB > BASELINE_GZIP_KB
+  console.log(over
+    ? `  ✗ 超出基线 ${(m.gzipKB - BASELINE_GZIP_KB).toFixed(2)} kB gzip`
+    : `  ✓ 在基线内(余量 ${(BASELINE_GZIP_KB - m.gzipKB).toFixed(2)} kB gzip)`)
+  process.exit(over ? 1 : 0)
+}
