@@ -2,6 +2,10 @@ import { useMemo } from 'react'
 import { TY_CATS, catColor, AGENCY_COLORS, AGENCY_NAMES } from '../utils/scales.js'
 import { cityImpact, fmtCountdown, fmtTime } from '../utils/geo.js'
 import { CITIES } from '../data/sampleTyphoon.js'
+import PanelFrame from './ui/PanelFrame.jsx'
+import SegmentedControl from './ui/SegmentedControl.jsx'
+import ToggleChip from './ui/ToggleChip.jsx'
+import { STALE_MS, resolveDataStatus, statusCopy, cycleValue } from '../utils/interaction.js'
 
 const GUIDES = [
   { icon: '🏠', title: '居家防护', tips: ['关紧门窗，加固易被吹动的搭建物', '阳台花盆、杂物移入室内', '储备 3 天饮用水、食品、照明和充电宝'] },
@@ -9,15 +13,32 @@ const GUIDES = [
   { icon: '⚡', title: '断电断网', tips: ['提前给设备充满电', '记下当地应急电话', '收藏离线地图与本页面（支持缓存）'] },
 ]
 
+const SPEEDS = [1, 2, 4]
+
 export default function TyphoonPanel({
   typhoons, activeId, setActiveId, typhoon,
   timeIdx, setTimeIdx, playing, setPlaying, speed, setSpeed,
   agencies, setAgencies, source, error, now,
+  updatedAt = null, status = null, open = true, onToggle = null, onRetry = null,
 }) {
   // 双保险:即便上层传入的下标越界(切换台风瞬间),也不让整页崩溃
   const idx = typhoon ? Math.min(Math.max(timeIdx, 0), typhoon.track.length - 1) : 0
   const current = typhoon?.track[idx]
   const isLatest = typhoon && idx === typhoon.track.length - 1
+
+  const st = status ?? statusCopy(
+    resolveDataStatus({
+      loading: source === 'loading',
+      error,
+      count: typhoons?.length || 0,
+      updatedAt,
+      now,
+      staleMs: STALE_MS.typhoon,
+      demo: source === 'sample',
+      snapshot: source === 'history',
+    }),
+    { module: 'typhoon', error, updatedAt, now },
+  )
 
   const impacts = useMemo(() => {
     if (!typhoon) return []
@@ -28,38 +49,42 @@ export default function TyphoonPanel({
       .sort((a, b) => a.hit.time - b.hit.time)
   }, [typhoon])
 
-  if (!typhoon || !current) return (
-    <div className="panel"><div className="panel-title">🌀 台风追踪</div><div className="empty">正在获取台风数据…</div></div>
-  )
+  if (!typhoon || !current) {
+    return (
+      <PanelFrame
+        mode="typhoon"
+        title="🌀 台风追踪"
+        status={st}
+        open={open}
+        onToggle={onToggle}
+        onRetry={onRetry}
+      >
+        {st.code !== 'loading' && st.code !== 'error' && (
+          <p className="gp-hint">暂无可展示的台风路径，可稍后刷新。</p>
+        )}
+      </PanelFrame>
+    )
+  }
 
   const cat = TY_CATS[current.cat] || TY_CATS.TD
 
   return (
-    <div className="panel">
-      <div className="panel-title">
-        🌀 台风追踪
-        <span className={source === 'live' ? 'badge live' : 'badge demo'}>
-          {source === 'live' ? '实时数据' : source === 'history' ? '近期台风(已停编)' : '演示数据'}
-        </span>
-      </div>
-
-      {error && (
-        <div className="error-tip">
-          {source === 'sample'
-            ? `数据源不可用:${error},当前为演示数据`
-            : `数据源刷新失败:${error},继续显示上一份数据`}
-        </div>
-      )}
-
+    <PanelFrame
+      mode="typhoon"
+      title="🌀 台风追踪"
+      status={st}
+      open={open}
+      onToggle={onToggle}
+      onRetry={onRetry}
+    >
       {typhoons.length > 1 && (
         <div className="control-row">
-          <div className="seg">
-            {typhoons.map((t) => (
-              <button key={t.id} className={t.id === activeId ? 'seg-btn active' : 'seg-btn'} onClick={() => setActiveId(t.id)}>
-                {t.name}
-              </button>
-            ))}
-          </div>
+          <SegmentedControl
+            label="选择台风"
+            options={typhoons.map((t) => ({ key: t.id, label: t.name }))}
+            value={activeId}
+            onChange={(id) => setActiveId(id)}
+          />
         </div>
       )}
 
@@ -93,22 +118,44 @@ export default function TyphoonPanel({
 
       <div className="section-title">⏱ 路径回放 <span className="section-sub">{fmtTime(current.time)}</span></div>
       <div className="playback">
-        <button className="play-btn" onClick={() => {
-          if (isLatest && !playing) setTimeIdx(0)
-          setPlaying(!playing)
-        }}>
+        <button
+          type="button"
+          className="play-btn gp-focusable"
+          aria-pressed={playing}
+          aria-label={playing ? '暂停路径回放' : '播放路径回放'}
+          onClick={() => {
+            if (isLatest && !playing) setTimeIdx(0)
+            setPlaying(!playing)
+          }}
+        >
           {playing ? '⏸' : '▶'}
         </button>
         <input
           type="range" min="0" max={typhoon.track.length - 1} value={idx}
+          aria-label="路径回放时间轴"
+          aria-valuetext={`${fmtTime(current.time)}（第 ${idx + 1} / ${typhoon.track.length} 个观测点）`}
           onChange={(e) => { setPlaying(false); setTimeIdx(+e.target.value) }}
         />
-        <button className="speed-btn" onClick={() => setSpeed(speed >= 4 ? 1 : speed * 2)}>{speed}x</button>
+        <button
+          type="button"
+          className="speed-btn gp-focusable"
+          aria-label={`回放速度 ${speed} 倍，点击切换到 ${cycleValue(SPEEDS, speed)} 倍`}
+          onClick={() => setSpeed(cycleValue(SPEEDS, speed))}
+        >{speed}x</button>
       </div>
       {!isLatest && (
-        <button className="toggle-btn" style={{ width: '100%' }} onClick={() => { setPlaying(false); setTimeIdx(typhoon.track.length - 1) }}>
+        <button
+          type="button"
+          className="toggle-btn gp-focusable"
+          style={{ width: '100%' }}
+          aria-label="回到最新位置并显示预报"
+          onClick={() => { setPlaying(false); setTimeIdx(typhoon.track.length - 1) }}
+        >
           ⏭ 回到最新位置（显示预报）
         </button>
+      )}
+      {!isLatest && (
+        <p className="gp-hint">当前显示的是历史时刻的观测位置，不是最新位置。</p>
       )}
 
       {isLatest && (
@@ -116,14 +163,16 @@ export default function TyphoonPanel({
           <div className="section-title">🛰 预报机构对比</div>
           <div className="agency-row">
             {Object.keys(typhoon.forecasts).map((a) => (
-              <button
+              <ToggleChip
                 key={a}
-                className={agencies[a] !== false ? 'agency-chip active' : 'agency-chip'}
+                className="agency-chip"
+                active={agencies[a] !== false}
+                label={`${AGENCY_NAMES[a] || a} 预报线`}
                 style={{ '--c': `rgb(${(AGENCY_COLORS[a] || [200, 200, 200]).join(',')})` }}
                 onClick={() => setAgencies((s) => ({ ...s, [a]: s[a] === false }))}
               >
                 <span className="agency-dot" />{AGENCY_NAMES[a] || a}
-              </button>
+              </ToggleChip>
             ))}
           </div>
         </>
@@ -154,6 +203,6 @@ export default function TyphoonPanel({
       <div className="foot-note">
         数据参考：中央气象台 / 浙江水利 / USGS · 信息仅供参考，请以官方预警为准
       </div>
-    </div>
+    </PanelFrame>
   )
 }

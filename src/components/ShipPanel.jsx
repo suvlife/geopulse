@@ -1,5 +1,15 @@
-import { useMemo, useState } from 'react'
+import { useMemo, useRef, useState } from 'react'
 import { SHIP_TYPE_COLORS, SHIP_TYPE_LABELS } from '../data/shipData.js'
+import PanelFrame from './ui/PanelFrame.jsx'
+import RowButton from './ui/RowButton.jsx'
+import SearchField from './ui/SearchField.jsx'
+import SegmentedControl from './ui/SegmentedControl.jsx'
+import ToggleChip from './ui/ToggleChip.jsx'
+import {
+  STALE_MS, resolveDataStatus, statusCopy, resultCountCopy,
+} from '../utils/interaction.js'
+
+const LIST_LIMIT = 200
 
 function topCountries(ships, n = 8) {
   const c = {}
@@ -12,6 +22,7 @@ export default function ShipPanel({
   colorBy, setColorBy, visibleTypes, setVisibleTypes,
   visibleCountries, setVisibleCountries,
   simSpeed, setSimSpeed, resetSim, simTimeRef,
+  updatedAt = null, status = null, open = true, onToggle = null, onRetry = null, onClear = null,
 }) {
   const [query, setQuery] = useState('')
 
@@ -29,16 +40,43 @@ export default function ShipPanel({
     return list.filter((s) => visibleTypes[s.type] !== false)
   }, [ships, query, visibleTypes, visibleCountries])
 
-  return (
-    <div className="panel">
-      <div className="panel-title">
-        🚢 船舶追踪
-        <span className={mode === 'live' ? 'badge live' : mode === 'connecting' ? 'badge demo' : 'badge demo'}>
-          {mode === 'live' ? 'aisstream 实时' : mode === 'connecting' ? '连接中…' : '演示数据'}
-        </span>
-      </div>
-      {error && <div className="error-tip">{error}</div>}
+  const st = status ?? statusCopy(
+    resolveDataStatus({
+      connecting: mode === 'connecting',
+      error,
+      count: ships.length,
+      updatedAt,
+      now: Date.now(),
+      staleMs: STALE_MS.ship,
+      demo: mode === 'demo',
+    }),
+    { module: 'ship', error, updatedAt },
+  )
 
+  const rows = filtered.slice(0, LIST_LIMIT)
+  const countText = resultCountCopy({
+    shown: filtered.length, total: stats.total, query: query.trim(), unit: '艘', limit: LIST_LIMIT,
+  })
+  const listRef = useRef(null)
+
+  // 取消选中后焦点必须回到列表行（详情卡卸载会让焦点丢失）
+  const clearSelection = () => {
+    const row = listRef.current?.querySelector('.quake-row[aria-current="true"]')
+    onClear?.()
+    if (row) requestAnimationFrame(() => row.focus?.())
+  }
+
+  return (
+    <PanelFrame
+      mode="ship"
+      title="🚢 船舶追踪"
+      source={source}
+      status={st}
+      open={open}
+      onToggle={onToggle}
+      onRetry={onRetry}
+      onEscape={clearSelection}
+    >
       <div className="stat-grid">
         <div className="stat-card">
           <div className="stat-value">{stats.total}</div>
@@ -58,41 +96,39 @@ export default function ShipPanel({
         </div>
       </div>
 
-      {mode === 'demo' && (
-        <div className="error-tip" style={{ background: 'rgba(77,163,255,0.08)', borderColor: 'rgba(77,163,255,0.3)', color: '#9ec7ff' }}>
-          ℹ️ aisstream 实时流连接失败,当前为<b>基于真实航道的演示数据</b>。将自动重连。
-        </div>
-      )}
-
       <div className="section-title">着色方式</div>
       <div className="control-row">
-        <div className="seg">
-          {[['type', '按船型'], ['country', '按国籍'], ['speed', '按航速']].map(([k, l]) => (
-            <button key={k} className={colorBy === k ? 'seg-btn active' : 'seg-btn'} onClick={() => setColorBy(k)}>{l}</button>
-          ))}
-        </div>
+        <SegmentedControl
+          label="着色方式"
+          options={[{ key: 'type', label: '按船型' }, { key: 'country', label: '按国籍' }, { key: 'speed', label: '按航速' }]}
+          value={colorBy}
+          onChange={(k) => setColorBy(k)}
+        />
       </div>
 
       <div className="section-title">船型过滤</div>
-      <div className="control-row wrap">
+      <div className="control-row wrap" role="group" aria-label="船型过滤">
         {Object.entries(SHIP_TYPE_LABELS).map(([k, l]) => (
-          <button
+          <ToggleChip
             key={k}
-            className={visibleTypes[k] !== false ? 'toggle-btn active' : 'toggle-btn'}
+            active={visibleTypes[k] !== false}
+            label={`${l}（${stats.byType[k] || 0} 艘）`}
             onClick={() => setVisibleTypes((v) => ({ ...v, [k]: v[k] === false }))}
           >
             <span className="flight-dot" style={{ background: `rgb(${SHIP_TYPE_COLORS[k].join(',')})`, display: 'inline-block', marginRight: 4 }} />
             {l} <span className="section-sub">{stats.byType[k] || 0}</span>
-          </button>
+          </ToggleChip>
         ))}
       </div>
 
       <div className="section-title">国籍过滤(点击筛选,再点取消)</div>
-      <div className="control-row wrap">
+      <div className="control-row wrap" role="group" aria-label="国籍过滤">
         {stats.countries.map(([country, count]) => (
-          <button
+          <ToggleChip
             key={country}
-            className={visibleCountries.has(country) ? 'agency-chip active' : 'agency-chip'}
+            className="agency-chip"
+            active={visibleCountries.has(country)}
+            label={`${country}（${count} 艘）`}
             onClick={() => setVisibleCountries((s) => {
               const n = new Set(s)
               if (n.has(country)) n.delete(country); else n.add(country)
@@ -100,72 +136,91 @@ export default function ShipPanel({
             })}
           >
             {country} <span className="group-count">{count}</span>
-          </button>
+          </ToggleChip>
         ))}
       </div>
 
       {mode === 'demo' && (
         <>
-          <div className="section-title">⏱ 模拟速度 <span className="section-sub">{simTimeRef.current ? new Date(simTimeRef.current.time).toISOString().slice(0, 19).replace('T', ' ') + 'Z' : ''}</span></div>
+          <div className="section-title">
+            ⏱ 模拟速度
+            <span className="section-sub clock">
+              {simTimeRef?.current ? new Date(simTimeRef.current.time).toISOString().slice(0, 19).replace('T', ' ') + 'Z' : ''}
+            </span>
+          </div>
           <div className="control-row">
-            <div className="seg">
-              {[1, 10, 60, 300].map((s) => (
-                <button key={s} className={simSpeed === s ? 'seg-btn active' : 'seg-btn'} onClick={() => setSimSpeed(s)}>{s}×</button>
-              ))}
-            </div>
-            <button className="speed-btn" onClick={resetSim}>⏮ 现在</button>
+            <SegmentedControl
+              label="模拟速度"
+              options={[1, 10, 60, 300].map((s) => ({ key: s, label: `${s}×` }))}
+              value={simSpeed}
+              onChange={(s) => setSimSpeed(s)}
+            />
+            <button type="button" className="speed-btn gp-focusable" aria-label="把模拟时间回到当前真实时间" onClick={resetSim}>⏮ 现在</button>
           </div>
         </>
       )}
 
-      <input
-        className="search-input"
+      <SearchField
+        id="gp-search-ship"
+        label="搜索船名或 MMSI"
         placeholder="🔍 搜索船名 / MMSI…"
         value={query}
-        onChange={(e) => setQuery(e.target.value)}
+        onChange={setQuery}
+        countText={countText}
       />
 
-      {selected && (
-        <div className="detail-card">
+      {selected ? (
+        <div className="detail-card" role="group" aria-label="选中的船舶详情">
           <div className="detail-head">
             <span className="mag-badge" style={{ background: `rgb(${(SHIP_TYPE_COLORS[selected.type] || SHIP_TYPE_COLORS.other).join(',')})`, minWidth: 'auto', padding: '4px 10px' }}>
               {selected.name}
             </span>
             <span className="detail-place">{SHIP_TYPE_LABELS[selected.type] || '未知'}</span>
+            {onClear && (
+              <button
+                type="button"
+                className="gp-detail-close gp-btn-reset gp-focusable"
+                aria-label="取消选中这艘船"
+                onClick={clearSelection}
+              >×</button>
+            )}
           </div>
           <div className="flight-detail-grid">
             <div><i>MMSI</i>{selected.mmsi}</div>
-            <div><i>IMO</i>{selected.imo}</div>
+            <div><i>IMO</i>{selected.imo || '—'}</div>
             <div><i>国籍</i>{selected.country}</div>
-            <div><i>航速</i>{selected.speedKnots?.toFixed(1)} 节</div>
-            <div><i>航向</i>{Math.round(selected.bearing || 0)}°</div>
-            <div><i>目的港</i>{selected.dest}</div>
+            <div><i>航速</i>{selected.speedKnots != null ? `${selected.speedKnots.toFixed(1)} 节` : '—'}</div>
+            <div><i>航向</i>{selected.bearing != null ? `${Math.round(selected.bearing)}°` : '—'}</div>
+            <div><i>目的港</i>{selected.dest || '—'}</div>
             <div><i>载重吨</i>{selected.dwt ? Math.round(selected.dwt).toLocaleString() : '—'}</div>
             <div><i>船长</i>{selected.length ? Math.round(selected.length) : '—'} m</div>
-            <div><i>位置</i>{selected.coord?.[1].toFixed(2)}°, {selected.coord?.[0].toFixed(2)}°</div>
+            <div><i>位置</i>{selected.coord?.[1]?.toFixed(2)}°, {selected.coord?.[0]?.toFixed(2)}°</div>
           </div>
         </div>
+      ) : (
+        <p className="gp-hint">暂未选中船舶。可在下方列表或地图上点选一艘，查看 MMSI、目的港与船型档案。</p>
       )}
 
       <div className="list-title">
         船舶列表
-        <span className="section-sub">{filtered.length} / {stats.total}</span>
+        <span className="section-sub">{countText}</span>
       </div>
-      <div className="quake-list">
-        {filtered.slice(0, 200).map((s) => (
-          <div
+      <div className="quake-list" ref={listRef}>
+        {rows.map((s) => (
+          <RowButton
             key={s.id}
             className={selected?.id === s.id ? 'quake-row active' : 'quake-row'}
+            active={selected?.id === s.id}
             onClick={() => onSelect(s)}
           >
             <span className="flight-dot" style={{ background: `rgb(${(SHIP_TYPE_COLORS[s.type] || SHIP_TYPE_COLORS.other).join(',')})` }} />
             <div className="quake-info">
               <div className="quake-place"><b>{s.name}</b></div>
               <div className="quake-meta">
-                {SHIP_TYPE_LABELS[s.type]} · {s.country} · {s.speedKnots?.toFixed(0)}节 · → {s.dest}
+                {SHIP_TYPE_LABELS[s.type]} · {s.country} · {s.speedKnots != null ? `${s.speedKnots.toFixed(0)}节` : '航速未知'} · → {s.dest || '目的港未知'}
               </div>
             </div>
-          </div>
+          </RowButton>
         ))}
         {!filtered.length && <div className="empty">{query ? '没有匹配的船舶' : '暂无船舶数据'}</div>}
       </div>
@@ -173,6 +228,6 @@ export default function ShipPanel({
       <div className="foot-note">
         数据源:{source} · 实时流经 Worker 单例代理 aisstream(Key 存服务端),连续重连失败时自动回退到基于真实航道的演示数据 · 国籍按 MMSI MID 识别 · 点击船查看完整档案
       </div>
-    </div>
+    </PanelFrame>
   )
 }

@@ -1,12 +1,23 @@
-import { useMemo, useState } from 'react'
+import { useMemo, useRef, useState } from 'react'
 import { altColor } from '../utils/scales.js'
+import PanelFrame from './ui/PanelFrame.jsx'
+import RowButton from './ui/RowButton.jsx'
+import SearchField from './ui/SearchField.jsx'
+import {
+  STALE_MS, resolveDataStatus, statusCopy, resultCountCopy,
+} from '../utils/interaction.js'
 
 function fmtAgo(t, now) {
   const s = Math.floor((now - t) / 1000)
   return s < 5 ? '刚刚' : `${s}s 前`
 }
 
-export default function FlightPanel({ flights, selected, onSelect, flightInfo, loading, error, updatedAt, source, now }) {
+const LIST_LIMIT = 100
+
+export default function FlightPanel({
+  flights, selected, onSelect, flightInfo, loading, error, updatedAt, source, now,
+  infoLoading = false, status = null, open = true, onToggle = null, onRetry = null, onClear = null,
+}) {
   const [query, setQuery] = useState('')
 
   const filtered = useMemo(() => {
@@ -29,15 +40,37 @@ export default function FlightPanel({ flights, selected, onSelect, flightInfo, l
 
   const sel = flights.find((f) => f.hex === selected)
 
+  const st = status ?? statusCopy(
+    resolveDataStatus({
+      loading, error, count: flights.length, updatedAt, now, staleMs: STALE_MS.flight,
+    }),
+    { module: 'flight', error, updatedAt, now },
+  )
+
+  const rows = filtered.slice(0, LIST_LIMIT)
+  const countText = resultCountCopy({
+    shown: filtered.length, total: flights.length, query: query.trim(), unit: '架', limit: LIST_LIMIT,
+  })
+  const listRef = useRef(null)
+
+  // 取消选中后焦点必须回到列表行（详情卡卸载会让焦点丢失）
+  const clearSelection = () => {
+    const row = listRef.current?.querySelector('.quake-row[aria-current="true"]')
+    onClear?.()
+    if (row) requestAnimationFrame(() => row.focus?.())
+  }
+
   return (
-    <div className="panel">
-      <div className="panel-title">
-        ✈️ 实时航班
-        <span className="badge live">{source || 'ADS-B'}</span>
-      </div>
-
-      {error && <div className="error-tip">数据加载失败:{error},自动重试中</div>}
-
+    <PanelFrame
+      mode="flight"
+      title="✈️ 实时航班"
+      source={source || 'ADS-B'}
+      status={st}
+      open={open}
+      onToggle={onToggle}
+      onRetry={onRetry}
+      onEscape={clearSelection}
+    >
       <div className="stat-grid">
         <div className="stat-card">
           <div className="stat-value">{loading && !flights.length ? '…' : flights.length}</div>
@@ -57,25 +90,35 @@ export default function FlightPanel({ flights, selected, onSelect, flightInfo, l
         </div>
       </div>
 
-      <input
-        className="search-input"
+      <SearchField
+        id="gp-search-flight"
+        label="搜索航班号、注册号或机型"
         placeholder="🔍 搜索航班号 / 注册号 / 机型…"
         value={query}
-        onChange={(e) => setQuery(e.target.value)}
+        onChange={setQuery}
+        countText={countText}
       />
 
-      {sel && (
-        <div className="detail-card">
+      {sel ? (
+        <div className="detail-card" role="group" aria-label="选中的航班详情">
           <div className="detail-head">
             <span className="mag-badge" style={{ background: `rgb(${altColor(sel.altM).join(',')})`, minWidth: 'auto', padding: '4px 10px' }}>
               {sel.callsign}
             </span>
             <span className="detail-place">{sel.type || '未知机型'}{sel.reg ? ` · ${sel.reg}` : ''}</span>
+            {onClear && (
+              <button
+                type="button"
+                className="gp-detail-close gp-btn-reset gp-focusable"
+                aria-label="取消选中这架航班"
+                onClick={clearSelection}
+              >×</button>
+            )}
           </div>
 
           {flightInfo?.photo?.src && (
             <a href={flightInfo.photo.link || '#'} target="_blank" rel="noreferrer" className="plane-photo">
-              <img src={flightInfo.photo.src} alt={sel.callsign} loading="lazy" />
+              <img src={flightInfo.photo.src} alt={`${sel.callsign} 飞机照片`} loading="lazy" />
               {flightInfo.photo.photographer && <span className="photo-credit">📷 {flightInfo.photo.photographer} · planespotters.net</span>}
             </a>
           )}
@@ -104,6 +147,9 @@ export default function FlightPanel({ flights, selected, onSelect, flightInfo, l
           {flightInfo && !flightInfo.route && (
             <div className="detail-meta">未查询到航线信息(包机/公务机/军机常无公开航线)</div>
           )}
+          {!flightInfo && infoLoading && (
+            <div className="detail-meta">正在查询航线与照片…</div>
+          )}
 
           {sel.emergency && <div className="error-tip" style={{ marginTop: 8 }}>⚠️ 紧急状态:{sel.emergency}</div>}
           <div className="flight-detail-grid">
@@ -116,17 +162,20 @@ export default function FlightPanel({ flights, selected, onSelect, flightInfo, l
           </div>
           <div className="detail-meta">位置更新:{fmtAgo(sel.time, now)}</div>
         </div>
+      ) : (
+        <p className="gp-hint">暂未选中航班。可在下方列表或地图上点选一架，查看机型、航线与照片。</p>
       )}
 
       <div className="list-title">
         附近航班(按距离排序,点击追踪)
-        <span className="section-sub">{updatedAt ? `${fmtAgo(updatedAt, now)}更新` : ''}</span>
+        <span className="section-sub">{updatedAt ? `${fmtAgo(updatedAt, now)}更新 · ` : ''}{countText}</span>
       </div>
-      <div className="quake-list">
-        {filtered.slice(0, 100).map((f) => (
-          <div
+      <div className="quake-list" ref={listRef}>
+        {rows.map((f) => (
+          <RowButton
             key={f.hex}
             className={selected === f.hex ? 'quake-row active' : 'quake-row'}
+            active={selected === f.hex}
             onClick={() => onSelect(f)}
           >
             <span className="flight-dot" style={{ background: `rgb(${altColor(f.onGround ? null : f.altM).join(',')})` }} />
@@ -140,7 +189,7 @@ export default function FlightPanel({ flights, selected, onSelect, flightInfo, l
                 {f.distKm != null ? ` · 距中心 ${f.distKm} km` : ''}
               </div>
             </div>
-          </div>
+          </RowButton>
         ))}
         {!loading && !filtered.length && <div className="empty">{query ? '没有匹配的航班' : '当前区域暂无航班数据'}</div>}
       </div>
@@ -148,6 +197,6 @@ export default function FlightPanel({ flights, selected, onSelect, flightInfo, l
       <div className="foot-note">
         数据:adsb.lol / adsb.fi 社区 ADS-B 网络(免费)· 覆盖:视野中心 463km 半径(虚线圈),移动地图自动加载 · 60s 刷新(Worker 边缘缓存 180s,保护免费配额) · 选中飞机自动拉取服务端历史轨迹(KV 持续记录)+ 本地实时累积
       </div>
-    </div>
+    </PanelFrame>
   )
 }

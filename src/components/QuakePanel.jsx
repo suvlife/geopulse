@@ -1,7 +1,14 @@
-import { useMemo } from 'react'
+import { useMemo, useRef } from 'react'
 import { magColor } from '../utils/scales.js'
 import { fmtTime } from '../utils/geo.js'
 import { FEED_MIN_MAG } from '../hooks/useEarthquakes.js'
+import PanelFrame from './ui/PanelFrame.jsx'
+import RowButton from './ui/RowButton.jsx'
+import SegmentedControl from './ui/SegmentedControl.jsx'
+import ToggleChip from './ui/ToggleChip.jsx'
+import {
+  STALE_MS, resolveDataStatus, statusCopy, resultCountCopy,
+} from '../utils/interaction.js'
 
 function timeAgo(t, now) {
   const m = Math.floor((now - t) / 60000)
@@ -18,7 +25,12 @@ const RANGES = [
   { key: 'month', label: '30 天' },
 ]
 
-export default function QuakePanel({ quakes, params, setParams, selected, onSelect, loading, error, now }) {
+const LIST_LIMIT = 100
+
+export default function QuakePanel({
+  quakes, params, setParams, selected, onSelect, loading, error, now,
+  updatedAt = null, status = null, open = true, onToggle = null, onRetry = null, onClear = null,
+}) {
   const stats = useMemo(() => {
     if (!quakes.length) return { max: null, m5: 0, latest: null }
     let max = quakes[0]
@@ -30,15 +42,36 @@ export default function QuakePanel({ quakes, params, setParams, selected, onSele
     return { max, m5, latest: quakes[0] }
   }, [quakes])
 
+  // 架构专家新增状态字段前，先用现有字段防御性兜底
+  const st = status ?? statusCopy(
+    resolveDataStatus({
+      loading, error, count: quakes.length, updatedAt, now, staleMs: STALE_MS.quake,
+    }),
+    { module: 'quake', error, updatedAt, now },
+  )
+
+  const rows = quakes.slice(0, LIST_LIMIT)
+  const countText = resultCountCopy({ shown: quakes.length, total: quakes.length, unit: '条', limit: LIST_LIMIT })
+  const listRef = useRef(null)
+
+  // 取消选中后焦点必须回到列表行（详情卡卸载会让焦点丢失）
+  const clearSelection = () => {
+    const row = listRef.current?.querySelector('.quake-row[aria-current="true"]')
+    onClear?.()
+    if (row) requestAnimationFrame(() => row.focus?.())
+  }
+
   return (
-    <div className="panel">
-      <div className="panel-title">
-        🌍 全球地震监测
-        <span className="badge live">USGS 实时</span>
-      </div>
-
-      {error && <div className="error-tip">数据加载失败：{error}，将自动重试</div>}
-
+    <PanelFrame
+      mode="quake"
+      title="🌍 全球地震监测"
+      source="USGS"
+      status={st}
+      open={open}
+      onToggle={onToggle}
+      onRetry={onRetry}
+      onEscape={clearSelection}
+    >
       <div className="stat-grid">
         <div className="stat-card">
           <div className="stat-value">{loading ? '…' : quakes.length}</div>
@@ -61,17 +94,12 @@ export default function QuakePanel({ quakes, params, setParams, selected, onSele
       </div>
 
       <div className="control-row">
-        <div className="seg">
-          {RANGES.map((r) => (
-            <button
-              key={r.key}
-              className={params.range === r.key ? 'seg-btn active' : 'seg-btn'}
-              onClick={() => setParams((p) => ({ ...p, range: r.key }))}
-            >
-              {r.label}
-            </button>
-          ))}
-        </div>
+        <SegmentedControl
+          label="时间范围"
+          options={RANGES}
+          value={params.range}
+          onChange={(range) => setParams((p) => ({ ...p, range }))}
+        />
       </div>
       {FEED_MIN_MAG[params.range] > 0 && (
         <div className="detail-meta">30 天档只包含 M{FEED_MIN_MAG[params.range]}+ 地震(节省流量的免费源限制)</div>
@@ -82,35 +110,41 @@ export default function QuakePanel({ quakes, params, setParams, selected, onSele
           最小震级 <b>M{params.minMag.toFixed(1)}</b>
           <input
             type="range" min="0" max="6" step="0.5" value={params.minMag}
+            aria-label="最小震级筛选"
+            aria-valuetext={`M${params.minMag.toFixed(1)}`}
             onChange={(e) => setParams((p) => ({ ...p, minMag: +e.target.value }))}
           />
         </label>
       </div>
 
       <div className="control-row wrap">
-        <div className="seg">
-          <button
-            className={params.colorBy === 'mag' ? 'seg-btn active' : 'seg-btn'}
-            onClick={() => setParams((p) => ({ ...p, colorBy: 'mag' }))}
-          >按震级着色</button>
-          <button
-            className={params.colorBy === 'depth' ? 'seg-btn active' : 'seg-btn'}
-            onClick={() => setParams((p) => ({ ...p, colorBy: 'depth' }))}
-          >按深度着色</button>
-        </div>
-        <button
-          className={params.heatmap ? 'toggle-btn active' : 'toggle-btn'}
+        <SegmentedControl
+          label="着色方式"
+          options={[{ key: 'mag', label: '按震级着色' }, { key: 'depth', label: '按深度着色' }]}
+          value={params.colorBy}
+          onChange={(colorBy) => setParams((p) => ({ ...p, colorBy }))}
+        />
+        <ToggleChip
+          active={params.heatmap}
           onClick={() => setParams((p) => ({ ...p, heatmap: !p.heatmap }))}
-        >🔥 热力图</button>
+        >🔥 热力图</ToggleChip>
       </div>
 
-      {selected && (
-        <div className="detail-card">
+      {selected ? (
+        <div className="detail-card" role="group" aria-label="选中的地震详情">
           <div className="detail-head">
             <span className="mag-badge" style={{ background: `rgb(${magColor(selected.mag).join(',')})` }}>
               M{selected.mag.toFixed(1)}
             </span>
             <span className="detail-place">{selected.place}</span>
+            {onClear && (
+              <button
+                type="button"
+                className="gp-detail-close gp-btn-reset gp-focusable"
+                aria-label="取消选中这条地震"
+                onClick={clearSelection}
+              >×</button>
+            )}
           </div>
           <div className="detail-meta">
             {fmtTime(selected.time)} · 深度 {selected.depth.toFixed(0)} km
@@ -118,14 +152,20 @@ export default function QuakePanel({ quakes, params, setParams, selected, onSele
           </div>
           <a href={selected.url} target="_blank" rel="noreferrer" className="detail-link">USGS 详情 ↗</a>
         </div>
+      ) : (
+        <p className="gp-hint">暂未选中地震。可在下方列表或地图上点选一条，查看深度与详情链接。</p>
       )}
 
-      <div className="list-title">最新地震（点击定位）</div>
-      <div className="quake-list">
-        {quakes.slice(0, 100).map((q) => (
-          <div
+      <div className="list-title">
+        最新地震（点击定位）
+        <span className="section-sub">{countText}</span>
+      </div>
+      <div className="quake-list" ref={listRef}>
+        {rows.map((q) => (
+          <RowButton
             key={q.id}
             className={selected?.id === q.id ? 'quake-row active' : 'quake-row'}
+            active={selected?.id === q.id}
             onClick={() => onSelect(q)}
           >
             <span className="mag-badge" style={{ background: `rgb(${magColor(q.mag).join(',')})` }}>
@@ -135,10 +175,10 @@ export default function QuakePanel({ quakes, params, setParams, selected, onSele
               <div className="quake-place">{q.place}</div>
               <div className="quake-meta">{timeAgo(q.time, now)} · 深 {q.depth.toFixed(0)} km</div>
             </div>
-          </div>
+          </RowButton>
         ))}
         {!loading && !quakes.length && <div className="empty">当前筛选条件下暂无地震记录</div>}
       </div>
-    </div>
+    </PanelFrame>
   )
 }

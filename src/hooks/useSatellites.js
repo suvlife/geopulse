@@ -1,17 +1,27 @@
 import { useEffect, useRef, useState, useCallback } from 'react'
 import { twoline2satrec, propagate, gstime, eciToGeodetic, degreesLat, degreesLong } from 'satellite.js'
+import { TLE_POLICY, tleEpochMs, summarizeEpochs, isSevereFuture } from './tleStats.js'
+import { createTleLoader, shouldPoll } from './tleLoader.js'
+
+// 兼容既有导出(tests/satellites.test.js 依赖)
+export { tleEpochMs }
 
 // 快照方案:构建时 scripts/fetch-tle.mjs 拉取到 /data/,随静态站分发(零 CORS 零限流)
 // CelesTrak gp.php 对浏览器高频 Origin 请求 403、对 CF 出口 IP 超时,不可直连
-const FULL_URLS = ['/data/active.tle', 'https://geopulse-api.guofeng.me/tle?group=active']
+const FULL_URLS = {
+  local: '/data/active.tle',
+  worker: 'https://geopulse-api.guofeng.me/tle?group=active',
+  meta: '/data/tle-meta.json',
+}
 const SATCAT_URLS = ['/data/satcat.csv', 'https://geopulse-api.guofeng.me/satcat']
 
-const TLE_REFRESH = 2 * 3600e3
-const PROP_INTERVAL = 1000 // 全量 SGP4 每秒一次,帧间线性插值;400ms 时 1.6 万颗 ≈ 50ms/次
+const PROP_INTERVAL = 1000 // 全量 SGP4 每秒一次,帧间线性插值
 const PANEL_INTERVAL = 2000
-const TLE_FRESH_MS = 6 * 3600e3 // 6h 内视为新鲜,不再请求 Worker
-const TLE_WARN_MS = 24 * 3600e3 // 超过 24h 标记“非实时”
-const TLE_EXPIRE_MS = 7 * 24 * 3600e3 // 超过 7 天视为过期
+const POLL_CHECK_MS = 5 * 60e3 // 每 5 分钟检查一次是否该刷新(是否到点由 shouldPoll 判定)
+const TLE_REFRESH = TLE_POLICY.REFRESH_MS
+const TLE_WARN_MS = TLE_POLICY.WARN_MS // 超过 24h 标记“非实时”
+const TLE_EXPIRE_MS = TLE_POLICY.EXPIRE_MS // 超过 7 天视为过期
+const MIN_RECORDS = 1000
 
 // 按名称归类(CelesTrak 命名规则)
 const NAME_RULES = [
@@ -33,35 +43,56 @@ function classify(name) {
   return 'others'
 }
 
-// TLE 第 1 行第 19-32 列 = 纪元(YYDDD.DDDDDDDD)
-export function tleEpochMs(l1) {
-  const yy = parseInt(l1.slice(18, 20), 10)
-  const doy = parseFloat(l1.slice(20, 32))
-  if (!Number.isFinite(yy) || !Number.isFinite(doy)) return NaN
-  const year = yy < 57 ? 2000 + yy : 1900 + yy
-  return Date.UTC(year, 0, 1) + (doy - 1) * 864e5
-}
-
-export function parseTLE(text) {
+// 解析 3LE。返回 recs/epochMax(向后兼容)+ 稳健统计量 + 被隔离的严重未来记录。
+// 严重未来纪元(>now+24h)记录不得进入 recs:它们既会污染"最新纪元"判断,
+// 也会让过期数周的快照在 UI 上显示成"刚刚更新"。
+export function parseTLE(text, { now = Date.now(), policy = TLE_POLICY } = {}) {
   const lines = text.split('\n')
   const recs = []
+  const dropped = []
+  const epochs = []
   let epochMax = 0
-  for (let i = 0; i + 2 < lines.length; i += 3) {
-    const name = lines[i].trim()
-    const l1 = lines[i + 1].trim()
-    const l2 = lines[i + 2].trim()
-    if (!name || !l1.startsWith('1 ') || !l2.startsWith('2 ')) continue
+  for (let i = 0; i < lines.length; i++) {
+    const l1 = lines[i].trim()
+    if (!l1.startsWith('1 ')) continue
+    const l2 = (lines[i + 1] || '').trim()
+    if (!l2.startsWith('2 ')) continue
+    const prev = (lines[i - 1] || '').trim()
+    // 名称行:非空且本身不是 TLE 行(2LE 格式没有名称行,直接跳过)
+    if (!prev || prev.startsWith('1 ') || prev.startsWith('2 ')) continue
     if (l1.length < 69 || l2.length < 69) continue // 截断的 TLE 直接跳过
+    const ep = tleEpochMs(l1)
+    if (!Number.isFinite(ep)) continue
+    if (isSevereFuture(ep, now, policy)) {
+      dropped.push({
+        name: prev,
+        norad: String(Number(l1.slice(2, 7))),
+        epochMs: ep,
+        aheadMs: ep - now,
+      })
+      continue
+    }
     try {
       const satrec = twoline2satrec(l1, l2)
       // satellite.js 对坏数据不抛异常,而是把错误码放在 satrec.error
       if (!satrec || satrec.error) continue
-      const ep = tleEpochMs(l1)
-      if (Number.isFinite(ep) && ep > epochMax) epochMax = ep
-      recs.push({ name, satrec })
+      epochs.push(ep)
+      if (ep > epochMax) epochMax = ep
+      recs.push({ name: prev, satrec })
     } catch { /* 坏行跳过 */ }
   }
-  return { recs, epochMax }
+  const summary = summarizeEpochs(epochs)
+  return {
+    recs,
+    epochMax, // 兼容:保留记录中的最新纪元(已剔除严重未来记录)
+    epochMedian: summary.medianMs,
+    epochP99: summary.p99Ms,
+    epochRef: summary.p99Ms, // 稳健参考纪元:新鲜度/UI 时效一律用它
+    summary,
+    dropped,
+    droppedCount: dropped.length,
+    clockSkewMs: summary.count ? summary.medianMs - now : 0,
+  }
 }
 
 export function parseSatcat(text) {
@@ -85,17 +116,21 @@ export function parseSatcat(text) {
   return map
 }
 
-async function fetchText(url, timeout = 60000) {
-  const r = await fetch(url, { signal: AbortSignal.timeout(timeout) })
+// 带超时 + 外部取消信号的文本抓取
+async function fetchText(url, { timeoutMs = 60000, signal } = {}) {
+  const timeout = AbortSignal.timeout(timeoutMs)
+  const sig = signal && AbortSignal.any ? AbortSignal.any([signal, timeout]) : (signal || timeout)
+  const r = await fetch(url, { signal: sig })
   if (!r.ok) throw new Error(`${r.status}`)
-  return r.text()
+  return { text: await r.text(), status: r.status, headers: r.headers }
 }
 
-async function fetchFirstText(urls) {
+async function fetchFirstText(urls, signal) {
   let lastErr
   for (const u of urls) {
     try {
-      return await fetchText(u)
+      const r = await fetchText(u, { timeoutMs: 60000, signal })
+      return r.text
     } catch (e) { lastErr = e }
   }
   throw lastErr || new Error('all sources failed')
@@ -109,6 +144,18 @@ export function useSatellites(enabled) {
   const [error, setError] = useState(null)
   const [updatedAt, setUpdatedAt] = useState(null)
   const [tleAge, setTleAge] = useState(null)
+  // 新增:数据可靠性契约(交互层按 refreshing/stale/degraded/clockSkewMs 消费)
+  const [refreshing, setRefreshing] = useState(false)
+  const [stale, setStale] = useState(false)
+  const [degraded, setDegraded] = useState(false)
+  const [clockSkewMs, setClockSkewMs] = useState(0)
+  const [tleStatus, setTleStatus] = useState('idle')
+  const [tleSource, setTleSource] = useState(null)
+  const [tleDegradedReasons, setTleDegradedReasons] = useState([])
+  const [tleSourceNotes, setTleSourceNotes] = useState([])
+  const [tleMeta, setTleMeta] = useState(null)
+  const [tleDropped, setTleDropped] = useState([])
+  const [tleRefreshError, setTleRefreshError] = useState(null)
   const [visibleGroups, setVisibleGroups] = useState({
     starlink: true, oneweb: true, stations: true, gps: true,
     beidou: true, glonass: true, galileo: true, iridium: true,
@@ -123,92 +170,155 @@ export function useSatellites(enabled) {
   const positionsRef = useRef([])
   const frameRef = useRef(0)
   const simRef = useRef({ time: Date.now(), speed: 1, lastReal: 0 })
+  const aliveRef = useRef(false)
+  const loaderRef = useRef(null)
+  const runRef = useRef(null)
+  const progressTimerRef = useRef(null)
 
-  const loadAll = useCallback(async (force = false) => {
+  const applyResult = useCallback((r) => {
     const cache = dataRef.current
     const now = Date.now()
-    if (!force && cache.recs.length && now - cache.lastFetch < TLE_REFRESH) return
-    if (cache._loading) return
-    cache._loading = true
-
-    setLoading(true)
+    const recs = r.recs.map((rec) => {
+      // TLE 的 satnum 固定 5 位带前导零,SATCAT/DOM 查询需去掉
+      const norad = String(Number(rec.satrec.satnum))
+      return {
+        id: norad,
+        name: rec.name,
+        norad,
+        group: classify(rec.name),
+        satrec: rec.satrec,
+        lon: 0, lat: 0, alt: 0,
+      }
+    })
+    cache.recs = recs
+    cache.lastFetch = now
+    cache.currFrame = null
+    cache.propSimTime = 0
+    positionsRef.current = recs
+    // 参考纪元用稳健 p99;本机时钟落后时按 0 处理,避免出现“-3 分钟前”
+    setTleAge(Math.max(0, now - r.referenceEpochMs))
+    setUpdatedAt(r.referenceEpochMs)
+    setTleStatus(r.status)
+    setTleSource(r.source)
+    setStale(r.stale)
+    setDegraded(r.degraded)
+    setClockSkewMs(r.clockSkewMs)
+    setTleDegradedReasons(r.degradedReasons)
+    setTleSourceNotes(r.sourceNotes)
+    setTleMeta(r.meta)
+    setTleDropped(r.dropped)
     setError(null)
-    setProgress(0)
-    try {
-      // 1) 全量 TLE:本地快照优先,但必须按 TLE 纪元判断新鲜度
-      //    (CI checkout 会把文件 mtime 设为当前时间,只看 mtime 会永远用旧快照)
-      let best = null
-      const tryText = async (url, timeout) => {
-        try {
-          const text = await fetchText(url, timeout)
-          const parsed = parseTLE(text)
-          return parsed.recs.length >= 1000 ? { text, ...parsed } : null
-        } catch { return null }
-      }
-      const local = await tryText(FULL_URLS[0], 30000)
-      best = local
-      if (!local || now - local.epochMax > TLE_FRESH_MS) {
-        // 本地过期 → 尝试 Worker 实时代理,取纪元更新的那份
-        const proxied = await tryText(FULL_URLS[1], 20000)
-        if (proxied && (!best || proxied.epochMax > best.epochMax)) best = proxied
-      }
-      if (!best) throw new Error('TLE 不可用(本地快照缺失且 Worker 代理失败)')
-      setProgress(0.5)
-
-      // 2) SATCAT 档案:延迟到空闲时加载,不阻塞首屏
-      if (!cache.satcat && !cache._satcatLoading) {
-        cache._satcatLoading = true
-        const runSatcat = async () => {
-          try {
-            const m = parseSatcat(await fetchFirstText(SATCAT_URLS))
-            cache.satcat = m
-            setSatinfo(m)
-          } catch { cache._satcatLoading = false }
-        }
-        if (typeof window !== 'undefined' && window.requestIdleCallback) {
-          window.requestIdleCallback(runSatcat, { timeout: 8000 })
-        } else {
-          setTimeout(runSatcat, 4000)
-        }
-      }
-      setProgress(0.85)
-
-      const recs = best.recs.map((r) => {
-        // TLE 的 satnum 固定 5 位带前导零,SATCAT/DOM 查询需去掉
-        const norad = String(Number(r.satrec.satnum))
-        return {
-          id: norad,
-          name: r.name,
-          norad,
-          group: classify(r.name),
-          satrec: r.satrec,
-          lon: 0, lat: 0, alt: 0,
-        }
-      })
-      cache.recs = recs
-      cache.lastFetch = now
-      cache.currFrame = null
-      cache.propSimTime = 0
-      positionsRef.current = recs
-      // 本机时钟可能落后于 TLE 纪元(时区/校时异常),负数按 0 处理,避免出现“-3 分钟前”
-      setTleAge(Math.max(0, now - best.epochMax))
-      setUpdatedAt(best.epochMax)
-      setProgress(1)
-    } catch (e) {
-      setError(e.message)
-    } finally {
-      cache._loading = false
-      setLoading(false)
-      setTimeout(() => setProgress(0), 600)
-    }
+    setTleRefreshError(null)
+    setProgress(1)
   }, [])
 
+  const runLoad = useCallback(async (force = false) => {
+    const loader = loaderRef.current
+    if (!loader) return
+    const hasData = dataRef.current.recs.length > 0
+    if (hasData) {
+      // 后台刷新:不清空现有数据,只标记 refreshing
+      setRefreshing(true)
+    } else {
+      setLoading(true)
+      setProgress(0.2)
+      setTleStatus('loading')
+    }
+    let r
+    try {
+      r = await loader.load({ force })
+    } catch (e) {
+      r = { ok: false, aborted: false, status: 'error', error: String(e?.message || e), recs: [], degradedReasons: [], sourceNotes: [] }
+    }
+    if (!aliveRef.current || r.aborted) return
+    setRefreshing(false)
+    if (!r.ok) {
+      if (hasData) {
+        // 已有数据时的刷新失败:保留旧数据并标记降级,不能覆盖成“加载失败”
+        setTleRefreshError(r.error || '刷新失败')
+        setDegraded(true)
+        setTleDegradedReasons((prev) => Array.from(new Set([...prev, 'refresh-failed'])))
+      } else {
+        setError(r.error || 'TLE 不可用')
+        setTleStatus('error')
+        setLoading(false)
+      }
+      return
+    }
+    applyResult(r)
+    setLoading(false)
+    if (progressTimerRef.current) clearTimeout(progressTimerRef.current)
+    progressTimerRef.current = setTimeout(() => {
+      if (aliveRef.current) setProgress(0)
+    }, 600)
+  }, [applyResult])
+
+  // 数据加载:创建 loader(卸载时 dispose 中止 in-flight 请求)+ 轮询 + 可见性恢复
   useEffect(() => {
     if (!enabled) return
-    loadAll()
-    const t = setInterval(() => loadAll(), TLE_REFRESH)
-    return () => clearInterval(t)
-  }, [enabled, loadAll])
+    aliveRef.current = true
+    const loader = createTleLoader({
+      fetchText,
+      parse: parseTLE,
+      urls: FULL_URLS,
+      policy: TLE_POLICY,
+      minRecords: MIN_RECORDS,
+    })
+    loaderRef.current = loader
+    runRef.current = (force) => runLoad(force)
+    runLoad(false)
+
+    const maybeRefresh = () => {
+      const hidden = typeof document !== 'undefined' && document.hidden
+      if (shouldPoll({ lastFetch: dataRef.current.lastFetch, now: Date.now(), hidden })) runLoad(false)
+    }
+    const timer = setInterval(maybeRefresh, POLL_CHECK_MS)
+    if (typeof document !== 'undefined') document.addEventListener('visibilitychange', maybeRefresh)
+
+    return () => {
+      aliveRef.current = false
+      clearInterval(timer)
+      if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', maybeRefresh)
+      loader.dispose()
+      if (loaderRef.current === loader) loaderRef.current = null
+      runRef.current = null
+      if (progressTimerRef.current) clearTimeout(progressTimerRef.current)
+    }
+  }, [enabled, runLoad])
+
+  // SATCAT 档案:延迟到空闲时加载,不阻塞首屏;卸载时取消空闲回调与请求
+  useEffect(() => {
+    if (!enabled) return
+    const cache = dataRef.current
+    if (cache.satcat || cache._satcatLoading) return
+    cache._satcatLoading = true
+    const ctrl = new AbortController()
+    let idleHandle = null
+    let timer = null
+    const run = async () => {
+      try {
+        const m = parseSatcat(await fetchFirstText(SATCAT_URLS, ctrl.signal))
+        if (!aliveRef.current) return
+        cache.satcat = m
+        setSatinfo(m)
+      } catch {
+        if (aliveRef.current) cache._satcatLoading = false
+      }
+    }
+    if (typeof window !== 'undefined' && window.requestIdleCallback) {
+      idleHandle = window.requestIdleCallback(run, { timeout: 8000 })
+    } else {
+      timer = setTimeout(run, 4000)
+    }
+    return () => {
+      ctrl.abort()
+      if (idleHandle != null && typeof window !== 'undefined' && window.cancelIdleCallback) {
+        window.cancelIdleCallback(idleHandle)
+      }
+      if (timer) clearTimeout(timer)
+      cache._satcatLoading = false
+    }
+  }, [enabled])
 
   // 主推算循环
   useEffect(() => {
@@ -332,11 +442,25 @@ export function useSatellites(enabled) {
     return path
   }, [])
 
-  const refresh = () => loadAll(true)
+  // 手动刷新:强制回源(并发时由 loader 合并,不会重复发请求)
+  const refresh = useCallback(() => runRef.current?.(true) ?? Promise.resolve(), [])
 
   return {
     satellites, satinfo, loading, progress, error, updatedAt,
     tleAge, tleWarn: tleAge != null && tleAge > TLE_WARN_MS, tleExpired: tleAge != null && tleAge > TLE_EXPIRE_MS,
+    // 数据可靠性契约(新增):
+    //   refreshing      后台刷新中(不阻塞、不清空现有数据)
+    //   stale           数据不新鲜(参考纪元 > 6h / > 7d)
+    //   degraded        存在可信度/可刷新性问题(时钟偏差、隔离记录、元数据不符、Worker 失败、刷新失败)
+    //   clockSkewMs     数据比本机时钟超前的毫秒数(0 表示无偏差;数据落后属于 stale,不算偏差)
+    //   tleStatus       idle | loading | fresh | stale | expired | empty | error
+    //   tleSource       local | worker | null
+    //   tleDegradedReasons / tleSourceNotes  稳定原因码数组
+    //   tleMeta         构建期元数据(已严格校验;缺失/不符时为 null)
+    //   tleDropped      被隔离的严重未来纪元记录
+    //   tleRefreshError 有数据时后台刷新失败的错误(不覆盖 error)
+    refreshing, stale, degraded, clockSkewMs,
+    tleStatus, tleSource, tleDegradedReasons, tleSourceNotes, tleMeta, tleDropped, tleRefreshError,
     visibleGroups, setVisibleGroups,
     speed, setTimeSpeed, resetTime,
     simTimeRef: simRef, positionsRef, frameRef,

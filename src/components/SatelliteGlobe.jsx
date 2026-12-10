@@ -1,6 +1,7 @@
-import { useEffect, useMemo, useRef } from 'react'
+import { useEffect, useRef } from 'react'
 import { Deck } from '@deck.gl/core'
-import { getGlobeView, buildSatelliteLayers } from '../layers/satelliteLayers.js'
+import { getGlobeView, buildSatelliteLayers, resetSatelliteLayerCache } from '../layers/satelliteLayers.js'
+import { createFrameGate } from '../layers/frameGate.js'
 
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => (
   { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]
@@ -29,17 +30,22 @@ export default function SatelliteGlobe({
 }) {
   const canvasRef = useRef(null)
   const deckRef = useRef(null)
-  const lastFrameRef = useRef(-1)
-  const lastCamRef = useRef('')
+  const gateRef = useRef(null)
+  const onClickRef = useRef(onClick)
   const selectedRef = useRef(selected)
   const orbitPathRef = useRef(orbitPath)
   const footprintRef = useRef(showFootprint)
+  onClickRef.current = onClick
   selectedRef.current = selected
   orbitPathRef.current = orbitPath
   footprintRef.current = showFootprint
 
-  // 初始化 DeckGL
+  // 初始化 DeckGL。
+  // onClick 走 ref:它若进入依赖数组,每次回调身份变化都会 finalize 整个 WebGL 上下文
+  // 并重建 Deck(地图相机/瓦片缓存全丢),这里只在挂载时建一次。
   useEffect(() => {
+    const gate = createFrameGate({ minInterval: 66 })
+    gateRef.current = gate
     const deck = new Deck({
       canvas: canvasRef.current,
       views: getGlobeView(),
@@ -57,7 +63,7 @@ export default function SatelliteGlobe({
       parameters: { clearColor: [4, 7, 16, 1] },
       useDevicePixels: Math.min(2, typeof window === 'undefined' ? 1 : window.devicePixelRatio || 1),
       onClick: (info) => {
-        if (info.object?.lon != null) onClick(info.object)
+        if (info.object?.lon != null) onClickRef.current?.(info.object)
       },
     })
     deckRef.current = deck
@@ -65,18 +71,13 @@ export default function SatelliteGlobe({
 
     // 渲染循环:直接读 positionsRef + frameRef,每帧直推 deck.gl,不经 React
     // 限到 ~15fps:1.6 万个点位每帧重建图层是移动端卡顿的主因
-    let raf, lastRender = 0
+    let raf
     const render = (t) => {
-      const frame = frameRef.current
       const vs = deck.viewState || {}
       const cam = vs.globe || vs // GlobeView 的 viewState 按 viewId 嵌套
-      // 相机位置变化时也要重绘(近/远侧轨道分割依赖相机)
-      const camKey = `${(cam.longitude || 0).toFixed(2)},${(cam.latitude || 0).toFixed(2)}`
-      const changed = frame !== lastFrameRef.current || camKey !== lastCamRef.current
-      if (changed && t - lastRender >= 66) {
-        lastRender = t
-        lastFrameRef.current = frame
-        lastCamRef.current = camKey
+      const frame = frameRef.current
+      // 闸门内部同时判断帧号/相机(0.01° 精度)与 66ms 节流,零字符串分配
+      if (gate.shouldRender(frame, cam.longitude, cam.latitude, t)) {
         const sats = positionsRef.current || []
         const layers = buildSatelliteLayers({
           satellites: sats,
@@ -95,14 +96,35 @@ export default function SatelliteGlobe({
 
     return () => {
       cancelAnimationFrame(raf)
-      deck.finalize()
+      gateRef.current = null
+      // deck.finalize() 会 finalize 所有图层实例,缓存必须清空,
+      // 否则下次进入卫星模式会拿到已 finalize 的实例(deck assert(!internalState))
+      try {
+        deck.finalize()
+      } finally {
+        resetSatelliteLayerCache()
+      }
     }
-  }, [onClick, positionsRef, frameRef, visibleGroupsRef])
+  }, [positionsRef, frameRef, visibleGroupsRef])
 
-  // 分组开关/选中变化 → 强制重绘
+  // 分组开关/选中/轨道/覆盖圈变化 → 强制重绘。
+  // 不用依赖数组读 visibleGroupsRef.current(可变值放进 deps 不可靠),
+  // 改成每次渲染后比对签名,行为与原来一致且更稳。
+  const redrawSigRef = useRef(null)
   useEffect(() => {
-    lastFrameRef.current = -1
-  }, [selected, orbitPath, showFootprint, visibleGroupsRef.current])
+    const sig = [selected?.id ?? null, orbitPath, showFootprint, visibleGroupsRef.current]
+    const prev = redrawSigRef.current
+    if (
+      !prev ||
+      prev[0] !== sig[0] ||
+      prev[1] !== sig[1] ||
+      prev[2] !== sig[2] ||
+      prev[3] !== sig[3]
+    ) {
+      redrawSigRef.current = sig
+      gateRef.current?.invalidate()
+    }
+  })
 
   // 选中卫星 → 视角跟随:按轨道高度选缩放,让整个轨道椭圆可见
   // (近视角下轨道大圆看起来像切线,必须拉远到全地球视角)
