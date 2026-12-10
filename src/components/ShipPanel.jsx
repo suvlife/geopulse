@@ -1,5 +1,9 @@
 import { useMemo, useState } from 'react'
 import { SHIP_TYPE_COLORS, SHIP_TYPE_LABELS } from '../data/shipData.js'
+import { MODULES } from '../content/index.js'
+import { COPY, badge } from '../copy.js'
+
+const { icon } = MODULES.find((m) => m.id === 'ship')
 
 function topCountries(ships, n = 8) {
   const c = {}
@@ -29,19 +33,25 @@ export default function ShipPanel({
     return list.filter((s) => visibleTypes[s.type] !== false)
   }, [ships, query, visibleTypes, visibleCountries])
 
+  // 连接中且视野内还没有船:指标与列表显示加载态
+  const pending = mode === 'connecting' && !ships.length
+  const hasFilter = Boolean(query.trim()) || visibleCountries.size > 0
+    || Object.values(visibleTypes).some((v) => v === false)
+
   return (
     <div className="panel">
       <div className="panel-title">
-        🚢 船舶追踪
-        <span className={mode === 'live' ? 'badge live' : mode === 'connecting' ? 'badge demo' : 'badge demo'}>
-          {mode === 'live' ? 'aisstream 实时' : mode === 'connecting' ? '连接中…' : '演示数据'}
+        {icon} {COPY.ship.title}
+        <span className={mode === 'live' ? 'badge live' : 'badge demo'}>
+          {mode === 'demo' ? COPY.ship.badge.demo : badge(COPY.ship.source, COPY.ship.badge[mode])}
         </span>
       </div>
-      {error && <div className="error-tip">{error}</div>}
+      {/* 错误文案由 useShips 从 copy.js 生成;演示模式下它是降级说明,用提示样式 */}
+      {error && <div className={mode === 'demo' ? 'notice-tip' : 'error-tip'}>{error}</div>}
 
       <div className="stat-grid">
         <div className="stat-card">
-          <div className="stat-value">{stats.total}</div>
+          <div className="stat-value">{pending ? COPY.common.placeholder : stats.total}</div>
           <div className="stat-label">在视野船舶</div>
         </div>
         <div className="stat-card">
@@ -57,12 +67,6 @@ export default function ShipPanel({
           <div className="stat-label">油轮</div>
         </div>
       </div>
-
-      {mode === 'demo' && (
-        <div className="error-tip" style={{ background: 'rgba(77,163,255,0.08)', borderColor: 'rgba(77,163,255,0.3)', color: '#9ec7ff' }}>
-          ℹ️ aisstream 实时流连接失败,当前为<b>基于真实航道的演示数据</b>。将自动重连。
-        </div>
-      )}
 
       <div className="section-title">着色方式</div>
       <div className="control-row">
@@ -87,7 +91,7 @@ export default function ShipPanel({
         ))}
       </div>
 
-      <div className="section-title">国籍过滤(点击筛选,再点取消)</div>
+      <div className="section-title">国籍过滤（点击筛选，再点取消）</div>
       <div className="control-row wrap">
         {stats.countries.map(([country, count]) => (
           <button
@@ -162,16 +166,19 @@ export default function ShipPanel({
             <div className="quake-info">
               <div className="quake-place"><b>{s.name}</b></div>
               <div className="quake-meta">
-                {SHIP_TYPE_LABELS[s.type]} · {s.country} · {s.speedKnots?.toFixed(0)}节 · → {s.dest}
+                {SHIP_TYPE_LABELS[s.type]} · {s.country} · {s.speedKnots?.toFixed(0)} 节 · → {s.dest}
               </div>
             </div>
           </div>
         ))}
-        {!filtered.length && <div className="empty">{query ? '没有匹配的船舶' : '暂无船舶数据'}</div>}
+        {pending && <div className="empty">{COPY.ship.loading}</div>}
+        {!pending && !filtered.length && (
+          <div className="empty">{hasFilter ? COPY.ship.empty.noMatch : COPY.ship.empty.list}</div>
+        )}
       </div>
 
       <div className="foot-note">
-        数据源:{source} · 实时流经 Worker 单例代理 aisstream(Key 存服务端),连续重连失败时自动回退到基于真实航道的演示数据 · 国籍按 MMSI MID 识别 · 点击船查看完整档案
+        {COPY.ship.footnote(source)}
       </div>
     </div>
   )

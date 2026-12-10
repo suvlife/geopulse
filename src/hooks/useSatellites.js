@@ -152,7 +152,7 @@ export function useSatellites(enabled) {
         const proxied = await tryText(FULL_URLS[1], 20000)
         if (proxied && (!best || proxied.epochMax > best.epochMax)) best = proxied
       }
-      if (!best) throw new Error('TLE 不可用(本地快照缺失且 Worker 代理失败)')
+      if (!best) throw new Error('tle-unavailable') // copy.js 的 errorReason 负责转成中文原因
       setProgress(0.5)
 
       // 2) SATCAT 档案:延迟到空闲时加载,不阻塞首屏

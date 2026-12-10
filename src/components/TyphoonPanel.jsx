@@ -2,6 +2,10 @@ import { useMemo } from 'react'
 import { TY_CATS, catColor, AGENCY_COLORS, AGENCY_NAMES } from '../utils/scales.js'
 import { cityImpact, fmtCountdown, fmtTime } from '../utils/geo.js'
 import { CITIES } from '../data/sampleTyphoon.js'
+import { MODULES } from '../content/index.js'
+import { COPY, badge, errorReason } from '../copy.js'
+
+const { icon } = MODULES.find((m) => m.id === 'typhoon')
 
 const GUIDES = [
   { icon: '🏠', title: '居家防护', tips: ['关紧门窗，加固易被吹动的搭建物', '阳台花盆、杂物移入室内', '储备 3 天饮用水、食品、照明和充电宝'] },
@@ -28,8 +32,18 @@ export default function TyphoonPanel({
       .sort((a, b) => a.hit.time - b.hit.time)
   }, [typhoon])
 
+  // 数据状态:实时 / 已停编 / 演示数据 / 加载中
+  const state = source === 'live' ? 'live' : source === 'history' ? 'history' : source === 'sample' ? 'demo' : 'loading'
+  const badgeText = badge(COPY.typhoon.source, COPY.typhoon.badge[state])
+
   if (!typhoon || !current) return (
-    <div className="panel"><div className="panel-title">🌀 台风追踪</div><div className="empty">正在获取台风数据…</div></div>
+    <div className="panel">
+      <div className="panel-title">
+        {icon} {COPY.typhoon.title}
+        <span className="badge demo">{badgeText}</span>
+      </div>
+      <div className="empty">{COPY.typhoon.loading}</div>
+    </div>
   )
 
   const cat = TY_CATS[current.cat] || TY_CATS.TD
@@ -37,17 +51,15 @@ export default function TyphoonPanel({
   return (
     <div className="panel">
       <div className="panel-title">
-        🌀 台风追踪
-        <span className={source === 'live' ? 'badge live' : 'badge demo'}>
-          {source === 'live' ? '实时数据' : source === 'history' ? '近期台风(已停编)' : '演示数据'}
-        </span>
+        {icon} {COPY.typhoon.title}
+        <span className={state === 'live' ? 'badge live' : 'badge demo'}>{badgeText}</span>
       </div>
 
       {error && (
-        <div className="error-tip">
+        <div className={source === 'sample' ? 'notice-tip' : 'error-tip'}>
           {source === 'sample'
-            ? `数据源不可用:${error},当前为演示数据`
-            : `数据源刷新失败:${error},继续显示上一份数据`}
+            ? COPY.typhoon.degraded.demo(errorReason(error))
+            : COPY.typhoon.error.stale(errorReason(error))}
         </div>
       )}
 
@@ -131,7 +143,7 @@ export default function TyphoonPanel({
 
       <div className="section-title">🏙 城市波及倒计时 <span className="section-sub">距路径 320km 内</span></div>
       <div className="impact-list">
-        {impacts.length === 0 && <div className="empty">预报路径暂不影响重点城市</div>}
+        {impacts.length === 0 && <div className="empty">{COPY.typhoon.empty.impacts}</div>}
         {impacts.map(({ city, hit }) => (
           <div key={city.name} className="impact-row">
             <span className="impact-city">{city.name}</span>
@@ -152,7 +164,7 @@ export default function TyphoonPanel({
       ))}
 
       <div className="foot-note">
-        数据参考：中央气象台 / 浙江水利 / USGS · 信息仅供参考，请以官方预警为准
+        {COPY.typhoon.footnote}
       </div>
     </div>
   )

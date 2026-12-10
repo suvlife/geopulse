@@ -185,9 +185,14 @@ async function handleFlights(url, env, ctx) {
   // Cache API 的 TTL 由存储副本的 Cache-Control 决定,单独放宽到 180s
   // (adsb.lol 免费配额 500 次/天/出口 IP;180s 单网格 ≈ 480 次/天,留出余量)
   const edgeTtl = result.ac.length ? 180 : 30
+  // 缓存副本必须带上 X-Source:命中缓存时前端靠它显示真实来源,否则会把 adsb.fi 的数据标成 adsb.lol
   const cached = new Response(body, {
     status: 200,
-    headers: { 'Content-Type': 'application/json', 'Cache-Control': `public, max-age=${edgeTtl}` },
+    headers: {
+      'Content-Type': 'application/json',
+      'Cache-Control': `public, max-age=${edgeTtl}`,
+      'X-Source': result.source || 'none',
+    },
   })
   ctx.waitUntil(cache.put(cacheKey, cached))
   return res

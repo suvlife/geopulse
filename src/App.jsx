@@ -21,6 +21,9 @@ import ShipPanel from './components/ShipPanel.jsx'
 import SatelliteGlobe from './components/SatelliteGlobe.jsx'
 import SatellitePanel from './components/SatellitePanel.jsx'
 import Legend from './components/Legend.jsx'
+import HelpPanel from './content/HelpPanel.jsx'
+import { SITE, MODULES, guideForModule, guideHref, moduleHref, parseHash } from './content/index.js'
+import { COPY } from './copy.js'
 import { fmtTime } from './utils/geo.js'
 import { TY_CATS } from './utils/scales.js'
 import { BASEMAPS, getBasemap, loadBasemapPref, saveBasemapPref, pickFastestBasemap } from './utils/basemaps.js'
@@ -78,9 +81,48 @@ export default function App() {
   const mapRef = useRef(null)
   const overlayRef = useRef(null)
 
-  const [mode, setMode] = useState('typhoon')
+  const [mode, setMode] = useState(SITE.defaultModule)
   const [now, setNow] = useState(Date.now())
   const isSatellite = mode === 'satellite'
+
+  // ── 内容路由:URL hash 驱动模块与使用指南(#/module/<id>、#/guide/<id>) ──
+  // 刷新、分享、浏览器前进后退都能回到同一处;非法 hash 一律忽略(parseHash 返回 null)
+  const [helpGuide, setHelpGuide] = useState(null)
+
+  useEffect(() => {
+    const applyHash = () => {
+      const route = parseHash(window.location.hash)
+      if (route?.kind === 'module') {
+        setMode(route.to)
+        setHelpGuide(null)
+      } else {
+        setHelpGuide(route ? route.to : null)
+      }
+    }
+    applyHash()
+    window.addEventListener('hashchange', applyHash)
+    return () => window.removeEventListener('hashchange', applyHash)
+  }, [])
+
+  const selectModule = (id) => {
+    setMode(id)
+    const href = moduleHref(id)
+    if (window.location.hash !== href) window.location.hash = href
+  }
+
+  const openGuide = (id) => {
+    setHelpGuide(id)
+    const href = guideHref(id)
+    if (window.location.hash !== href) window.location.hash = href
+  }
+
+  const closeGuide = () => {
+    setHelpGuide(null)
+    // 清掉 hash,避免刷新后指南再次弹出;replaceState 不会触发 hashchange
+    if (window.location.hash) {
+      window.history.replaceState(null, '', window.location.pathname + window.location.search)
+    }
+  }
 
   // ── 底图：本地偏好 → 默认腾讯（国内快），无偏好时后台测速自动切换 ──
   const [basemapId, setBasemapId] = useState(() => loadBasemapPref() || 'tencent-dark')
@@ -360,21 +402,26 @@ export default function App() {
   const refresh = mode === 'quake' ? eq.refresh : mode === 'flight' ? fl.refresh : mode === 'satellite' ? sat.refresh : mode === 'ship' ? ship.refresh : ty.refresh
 
   const isShip = mode === 'ship'
+  // 顶栏状态:有数据时间就显示时间(卫星是星历时间),否则显示当前状态
+  const timeLabel = mode === 'satellite' ? COPY.satellite.timeLabel : COPY.common.updatedAt
+  const statusText = updatedAt
+    ? `${timeLabel} ${fmtTime(updatedAt)}`
+    : isShip
+      ? (ship.mode === 'demo' ? COPY.ship.badge.demo : COPY.ship.badge.connecting)
+      : COPY.common.loading
 
   return (
     <div className="app">
       <header className="header">
         <div className="brand">
-          <span className="brand-logo">🌐</span>
-          <span className="brand-name">GeoPulse</span>
-          <span className="brand-sub">台风 · 地震 · 航班 · 卫星 · 船舶</span>
+          <span className="brand-logo">{SITE.logo}</span>
+          <span className="brand-name">{SITE.name}</span>
+          <span className="brand-sub">{SITE.tagline}</span>
         </div>
         <nav className="tabs">
-          <button className={mode === 'typhoon' ? 'tab active' : 'tab'} onClick={() => setMode('typhoon')}>🌀 台风</button>
-          <button className={mode === 'quake' ? 'tab active' : 'tab'} onClick={() => setMode('quake')}>🌍 地震</button>
-          <button className={mode === 'flight' ? 'tab active' : 'tab'} onClick={() => setMode('flight')}>✈️ 航班</button>
-          <button className={mode === 'satellite' ? 'tab active' : 'tab'} onClick={() => setMode('satellite')}>🛰 卫星</button>
-          <button className={mode === 'ship' ? 'tab active' : 'tab'} onClick={() => setMode('ship')}>🚢 船舶</button>
+          {MODULES.map((m) => (
+            <button key={m.id} className={mode === m.id ? 'tab active' : 'tab'} onClick={() => selectModule(m.id)}>{m.icon} {m.label}</button>
+          ))}
         </nav>
         <div className="header-right">
           {!isSatellite && (
@@ -388,17 +435,31 @@ export default function App() {
             </select>
           )}
           <span className="pulse-dot" />
-          <span className="updated">
-            {updatedAt ? `更新于 ${fmtTime(updatedAt)}` : isShip ? (ship.mode === 'demo' ? '演示数据' : 'AIS 连接中…') : '加载中…'}
-          </span>
-          <button className="refresh-btn" onClick={refresh} title="立即刷新">⟳</button>
+          <span className="updated">{statusText}</span>
+          <button className="refresh-btn" onClick={refresh} title={COPY.common.refresh}>⟳</button>
         </div>
       </header>
 
       <div className="map-wrap">
         {/* 地图常驻:卫星模式只隐藏,不卸载(卸载会让 MapLibre canvas 脱离 DOM,返回后白屏) */}
         <div ref={mapEl} className="map" style={{ visibility: isSatellite ? 'hidden' : 'visible' }} />
-        {!mapReady && !isSatellite && <div className="map-loading"><span className="spinner" />底图加载中…</div>}
+        {/* 内容入口浮在地图右上角:不占顶栏宽度,窄屏顶栏不会溢出 */}
+        <div className="help-entries">
+          <a className="help-entry" href={guideHref('data-sources')} aria-label="数据来源与免责声明">
+            <span className="entry-icon" aria-hidden="true">📚</span>
+            <span className="entry-text">数据来源</span>
+          </a>
+          <button
+            className="help-entry"
+            onClick={() => openGuide(guideForModule(mode)?.id || 'overview')}
+            aria-label="打开当前模块的使用指南"
+            title="打开当前模块的使用指南"
+          >
+            <span className="entry-icon" aria-hidden="true">❓</span>
+            <span className="entry-text">使用指南</span>
+          </button>
+        </div>
+        {!mapReady && !isSatellite && <div className="map-loading"><span className="spinner" />{COPY.common.basemapLoading}</div>}
         {isSatellite && (
           <SatelliteGlobe
             positionsRef={sat.positionsRef}
@@ -434,7 +495,7 @@ export default function App() {
           />
         ) : mode === 'quake' ? (
           <QuakePanel
-            quakes={quakes} params={quakeParams} setParams={setQuakeParams}
+            quakes={quakes} total={eq.quakes.length} params={quakeParams} setParams={setQuakeParams}
             selected={selectedQuake} onSelect={onSelectQuake}
             loading={eq.loading} error={eq.error} now={now}
           />
@@ -464,6 +525,7 @@ export default function App() {
         )}
         <Legend mode={mode} colorBy={quakeParams.colorBy} />
       </div>
+      {helpGuide && <HelpPanel guideId={helpGuide} onClose={closeGuide} />}
     </div>
   )
 }

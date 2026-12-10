@@ -52,7 +52,7 @@ export default function Legend({ mode, colorBy }) {
               </span>
             ))}
           </div>
-          <div className="legend-note">机头朝向 = 航向 · 虚线圈 = 数据覆盖范围(463km)· 点击飞机显示航路</div>
+          <div className="legend-note">机头朝向 = 航向 · 虚线圈 = 数据覆盖范围（463km）· 点击飞机显示航路</div>
         </>
       ) : mode === 'satellite' ? (
         <>

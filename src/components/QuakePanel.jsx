@@ -2,15 +2,10 @@ import { useMemo } from 'react'
 import { magColor } from '../utils/scales.js'
 import { fmtTime } from '../utils/geo.js'
 import { FEED_MIN_MAG } from '../hooks/useEarthquakes.js'
+import { MODULES } from '../content/index.js'
+import { COPY, badge, errorReason, timeAgo } from '../copy.js'
 
-function timeAgo(t, now) {
-  const m = Math.floor((now - t) / 60000)
-  if (m < 1) return '刚刚'
-  if (m < 60) return `${m} 分钟前`
-  const h = Math.floor(m / 60)
-  if (h < 24) return `${h} 小时前`
-  return `${Math.floor(h / 24)} 天前`
-}
+const { icon } = MODULES.find((m) => m.id === 'quake')
 
 const RANGES = [
   { key: 'day', label: '24 小时' },
@@ -18,7 +13,8 @@ const RANGES = [
   { key: 'month', label: '30 天' },
 ]
 
-export default function QuakePanel({ quakes, params, setParams, selected, onSelect, loading, error, now }) {
+// total:未筛选的地震条数,用来区分"数据源没有数据"和"被筛选条件过滤掉了"
+export default function QuakePanel({ quakes, total, params, setParams, selected, onSelect, loading, error, now }) {
   const stats = useMemo(() => {
     if (!quakes.length) return { max: null, m5: 0, latest: null }
     let max = quakes[0]
@@ -30,18 +26,26 @@ export default function QuakePanel({ quakes, params, setParams, selected, onSele
     return { max, m5, latest: quakes[0] }
   }, [quakes])
 
+  // 还没有任何数据:加载中 / 加载失败 / 实时
+  const state = loading && !total ? 'loading' : error && !total ? 'failed' : 'live'
+  const badgeText = badge(COPY.quake.source, COPY.quake.badge[state])
+
   return (
     <div className="panel">
       <div className="panel-title">
-        🌍 全球地震监测
-        <span className="badge live">USGS 实时</span>
+        {icon} {COPY.quake.title}
+        <span className={state === 'live' ? 'badge live' : state === 'failed' ? 'badge error' : 'badge demo'}>{badgeText}</span>
       </div>
 
-      {error && <div className="error-tip">数据加载失败：{error}，将自动重试</div>}
+      {error && (
+        <div className="error-tip">
+          {(total ? COPY.quake.error.stale : COPY.quake.error.load)(errorReason(error))}
+        </div>
+      )}
 
       <div className="stat-grid">
         <div className="stat-card">
-          <div className="stat-value">{loading ? '…' : quakes.length}</div>
+          <div className="stat-value">{loading ? COPY.common.placeholder : quakes.length}</div>
           <div className="stat-label">地震总数</div>
         </div>
         <div className="stat-card">
@@ -74,7 +78,7 @@ export default function QuakePanel({ quakes, params, setParams, selected, onSele
         </div>
       </div>
       {FEED_MIN_MAG[params.range] > 0 && (
-        <div className="detail-meta">30 天档只包含 M{FEED_MIN_MAG[params.range]}+ 地震(节省流量的免费源限制)</div>
+        <div className="detail-meta">{COPY.quake.feedNote(FEED_MIN_MAG[params.range])}</div>
       )}
 
       <div className="control-row">
@@ -137,7 +141,10 @@ export default function QuakePanel({ quakes, params, setParams, selected, onSele
             </div>
           </div>
         ))}
-        {!loading && !quakes.length && <div className="empty">当前筛选条件下暂无地震记录</div>}
+        {loading && !total && <div className="empty">{COPY.quake.loading}</div>}
+        {!loading && !quakes.length && (
+          <div className="empty">{total ? COPY.quake.empty.noMatch : COPY.quake.empty.list}</div>
+        )}
       </div>
     </div>
   )
