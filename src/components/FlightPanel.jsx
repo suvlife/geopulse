@@ -117,10 +117,17 @@ export default function FlightPanel({
           </div>
 
           {flightInfo?.photo?.src && (
-            <a href={flightInfo.photo.link || '#'} target="_blank" rel="noreferrer" className="plane-photo">
-              <img src={flightInfo.photo.src} alt={`${sel.callsign} 飞机照片`} loading="lazy" />
+            <div className="plane-photo">
+              {/* 没有来源页时只展示图片,不渲染 href="#" 的假链接 */}
+              {flightInfo.photo.link ? (
+                <a href={flightInfo.photo.link} target="_blank" rel="noreferrer">
+                  <img src={flightInfo.photo.src} alt={`${sel.callsign} 飞机照片`} loading="lazy" />
+                </a>
+              ) : (
+                <img src={flightInfo.photo.src} alt={`${sel.callsign} 飞机照片`} loading="lazy" />
+              )}
               {flightInfo.photo.photographer && <span className="photo-credit">📷 {flightInfo.photo.photographer} · planespotters.net</span>}
-            </a>
+            </div>
           )}
 
           {flightInfo?.route?.airline && (
@@ -166,10 +173,10 @@ export default function FlightPanel({
         <p className="gp-hint">暂未选中航班。可在下方列表或地图上点选一架，查看机型、航线与照片。</p>
       )}
 
-      <div className="list-title">
+      <h3 className="list-title">
         附近航班(按距离排序,点击追踪)
         <span className="section-sub">{updatedAt ? `${fmtAgo(updatedAt, now)}更新 · ` : ''}{countText}</span>
-      </div>
+      </h3>
       <div className="quake-list" ref={listRef}>
         {rows.map((f) => (
           <RowButton
@@ -194,9 +201,9 @@ export default function FlightPanel({
         {!loading && !filtered.length && <div className="empty">{query ? '没有匹配的航班' : '当前区域暂无航班数据'}</div>}
       </div>
 
-      <div className="foot-note">
+      <footer className="foot-note">
         数据:adsb.lol / adsb.fi 社区 ADS-B 网络(免费)· 覆盖:视野中心 463km 半径(虚线圈),移动地图自动加载 · 60s 刷新(Worker 边缘缓存 180s,保护免费配额) · 选中飞机自动拉取服务端历史轨迹(KV 持续记录)+ 本地实时累积
-      </div>
+      </footer>
     </PanelFrame>
   )
 }

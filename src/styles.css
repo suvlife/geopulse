@@ -193,6 +193,10 @@ summary:focus-visible,
 }
 
 .brand {
+  /* 品牌区是 h1(全页唯一 h1):清掉 h1 默认外边距与字号,顶栏高度保持不变 */
+  margin: 0;
+  font-size: inherit;
+  font-weight: inherit;
   display: flex;
   align-items: baseline;
   gap: var(--s-2);
@@ -214,6 +218,7 @@ summary:focus-visible,
   font-size: 12px;
   color: var(--text-3);
   white-space: nowrap;
+  font-weight: 400;   /* 品牌区是 h1(全页唯一 h1),继承的 bold 会落到副标题上,显式还原 */
 }
 
 /* tab 数量固定但宽度随语言变化:允许横向滚动而不是撑破顶栏 */
@@ -1248,6 +1253,24 @@ input[type='range']:focus-visible { outline-offset: 3px; border-radius: var(--r-
   color: var(--text);
   font-size: 13px;
   cursor: pointer;
+}
+
+/* 收起态:图例只剩一个展开按钮,收成胶囊(承接 .legend-collapsed 的观感) */
+.legend[data-collapsed="true"] {
+  display: inline-flex;
+  align-items: center;
+  padding: 0;
+  border-radius: var(--r-pill);
+}
+
+.legend[data-collapsed="true"] .gp-legend-toggle {
+  margin: 0;
+  min-height: 36px;
+  padding: 6px 14px;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  font-size: 13px;
 }
 
 /* ── 12. 状态 ────────────────────────────────────────────────────── */

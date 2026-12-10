@@ -37,10 +37,10 @@ export default function Legend({ mode, colorBy }) {
   // 手机上默认折叠,桌面默认展开
   const [open, setOpen] = useState(() => (typeof window === 'undefined' ? true : window.innerWidth > 860))
 
+  // 标题只渲染一次(唯一 h2,landmark 由它命名);各模式只负责条目与说明
   let title = '台风等级'
   let body = (
     <>
-      <div className="legend-title">台风等级</div>
       <div className="legend-items">
         {Object.values(TY_CATS).map((c) => (
           <span key={c.label} className="legend-item">
@@ -63,7 +63,6 @@ export default function Legend({ mode, colorBy }) {
     title = colorBy === 'depth' ? '震源深度' : '震级'
     body = (
       <>
-        <div className="legend-title">{title}</div>
         <LegendItems items={colorBy === 'depth' ? DEPTH_ITEMS : MAG_ITEMS} />
         <div className="legend-note">圆圈大小 = 震级 · 扩散圈 = 24h 内 M4.5+</div>
       </>
@@ -72,7 +71,6 @@ export default function Legend({ mode, colorBy }) {
     title = '飞行高度'
     body = (
       <>
-        <div className="legend-title">飞行高度</div>
         <LegendItems items={ALT_ITEMS} />
         <div className="legend-note">机头朝向 = 航向 · 虚线圈 = 数据覆盖范围(463km)· 点击飞机显示航路</div>
       </>
@@ -81,7 +79,6 @@ export default function Legend({ mode, colorBy }) {
     title = '卫星类型'
     body = (
       <>
-        <div className="legend-title">卫星类型</div>
         <LegendItems items={SAT_ITEMS} />
         <div className="legend-note">3D 地球可拖拽/缩放/旋转 · 点大小~轨道高度</div>
       </>
@@ -90,7 +87,6 @@ export default function Legend({ mode, colorBy }) {
     title = '船型'
     body = (
       <>
-        <div className="legend-title">船型</div>
         <LegendItems items={Object.entries(SHIP_TYPE_LABELS).map(([k, l]) => [l, SHIP_TYPE_COLORS[k]])} />
         <div className="legend-note">船头朝向 = 航向 · ⚓ 黄色圆点 = 港口 · 点击船查看档案</div>
       </>
@@ -98,28 +94,20 @@ export default function Legend({ mode, colorBy }) {
   }
 
   return (
-    <div className="gp-legend-wrap">
-      {/* 展开态：内部提供显式"收起"按钮（原来手机端点任意位置都能收起，键盘与读屏无法操作） */}
-      <div className="legend" id={LEGEND_BODY_ID} hidden={!open} role="group" aria-label={`${title}图例`}>
-        <button
-          type="button"
-          className="gp-legend-toggle gp-btn-reset gp-focusable"
-          aria-expanded={open}
-          aria-controls={LEGEND_BODY_ID}
-          aria-label="收起图例"
-          onClick={() => setOpen(false)}
-        >收起图例</button>
-        {body}
-      </div>
+    <section className="legend" aria-labelledby="legend-title" data-collapsed={open ? undefined : 'true'}>
+      {/* 显式开关:原来手机端点任意位置都能收起,键盘与读屏无法操作 */}
       <button
         type="button"
-        className="legend legend-collapsed gp-focusable"
+        className="gp-legend-toggle gp-btn-reset gp-focusable"
         aria-expanded={open}
         aria-controls={LEGEND_BODY_ID}
-        aria-label="展开图例"
-        hidden={open}
-        onClick={() => setOpen(true)}
-      >ℹ️ 图例</button>
-    </div>
+        aria-label={open ? '收起图例' : '展开图例'}
+        onClick={() => setOpen((v) => !v)}
+      >{open ? '收起图例' : 'ℹ️ 图例'}</button>
+      <div id={LEGEND_BODY_ID} hidden={!open}>
+        <h2 id="legend-title" className="legend-title">{title}</h2>
+        {body}
+      </div>
+    </section>
   )
 }

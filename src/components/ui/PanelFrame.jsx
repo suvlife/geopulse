@@ -23,7 +23,8 @@ export default function PanelFrame({
 }) {
   const bodyRef = useRef(null)
   const toggleRef = useRef(null)
-  const titleId = `gp-panel-title-${mode}`
+  // 标题 id 与面板 id 采用 SEO 组的锚点约定:面板是 #<mode> 的落点,标题是 <mode>-title
+  const titleId = `${mode}-title`
   const bodyId = `gp-panel-body-${mode}`
   const shortTitle = MODES[modeIndex(mode)]?.label || '数据'
   const copy = panelToggleCopy(open, shortTitle)
@@ -52,6 +53,7 @@ export default function PanelFrame({
   return (
     <section
       className={`panel gp-panel${open ? '' : ' gp-panel-collapsed'}${isStale ? ' is-stale' : ''}${isDegraded ? ' is-degraded' : ''}${className ? ` ${className}` : ''}`}
+      id={mode}
       aria-labelledby={titleId}
       aria-busy={busy || undefined}
       data-mode={mode}

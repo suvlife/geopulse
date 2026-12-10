@@ -156,10 +156,10 @@ export default function QuakePanel({
         <p className="gp-hint">暂未选中地震。可在下方列表或地图上点选一条，查看深度与详情链接。</p>
       )}
 
-      <div className="list-title">
+      <h3 className="list-title">
         最新地震（点击定位）
         <span className="section-sub">{countText}</span>
-      </div>
+      </h3>
       <div className="quake-list" ref={listRef}>
         {rows.map((q) => (
           <RowButton

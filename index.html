@@ -5,14 +5,97 @@
     <!-- viewport-fit=cover:全面屏安全区(env(safe-area-inset-*))必须先覆盖到视口,
          styles.css 的 --safe-t/--safe-r/--safe-b/--safe-l 与 .gp-skip-link 才拿得到真实刘海宽度 -->
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-    <meta name="description" content="GeoPulse — 台风与地震实时追踪可视化平台" />
+    <title>GeoPulse · 台风、地震、航班、卫星、船舶实时追踪</title>
+    <meta
+      name="description"
+      content="GeoPulse 是开源的五合一实时追踪可视化平台：台风路径与多机构预报、全球地震监测、ADS-B 航班追踪、3D 地球卫星星座、AIS 船舶实时流，全部基于免费数据源。"
+    />
+    <link rel="canonical" href="https://geopulse.guofeng.me/" />
+    <meta name="theme-color" content="#0a0e1a" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+
+    <!-- Open Graph(分享卡片;图片为 public/og-image.png,1200×630) -->
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="GeoPulse" />
+    <meta property="og:title" content="GeoPulse · 台风、地震、航班、卫星、船舶实时追踪" />
+    <meta
+      property="og:description"
+      content="GeoPulse 是开源的五合一实时追踪可视化平台：台风路径与多机构预报、全球地震监测、ADS-B 航班追踪、3D 地球卫星星座、AIS 船舶实时流，全部基于免费数据源。"
+    />
+    <meta property="og:url" content="https://geopulse.guofeng.me/" />
+    <meta property="og:locale" content="zh_CN" />
+    <meta property="og:image" content="https://geopulse.guofeng.me/og-image.png" />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta
+      property="og:image:alt"
+      content="GeoPulse：台风、地震、航班、卫星、船舶五合一实时追踪"
+    />
+
+    <!-- Twitter Card(与 og:image 同一张图,故用 summary_large_image) -->
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="GeoPulse · 台风、地震、航班、卫星、船舶实时追踪" />
+    <meta
+      name="twitter:description"
+      content="GeoPulse 是开源的五合一实时追踪可视化平台：台风路径与多机构预报、全球地震监测、ADS-B 航班追踪、3D 地球卫星星座、AIS 船舶实时流，全部基于免费数据源。"
+    />
+    <meta name="twitter:image" content="https://geopulse.guofeng.me/og-image.png" />
+    <meta
+      name="twitter:image:alt"
+      content="GeoPulse：台风、地震、航班、卫星、船舶五合一实时追踪"
+    />
+
+    <!-- 结构化数据:只写仓库里可核对的事实(域名/模块/版本/许可证/仓库地址/分享图) -->
+    <script type="application/ld+json">
+      {
+        "@context": "https://schema.org",
+        "@graph": [
+          {
+            "@type": "WebSite",
+            "@id": "https://geopulse.guofeng.me/#website",
+            "name": "GeoPulse",
+            "url": "https://geopulse.guofeng.me/",
+            "description": "GeoPulse 是开源的五合一实时追踪可视化平台：台风路径与多机构预报、全球地震监测、ADS-B 航班追踪、3D 地球卫星星座、AIS 船舶实时流，全部基于免费数据源。",
+            "inLanguage": "zh-CN"
+          },
+          {
+            "@type": "WebApplication",
+            "@id": "https://geopulse.guofeng.me/#app",
+            "name": "GeoPulse",
+            "url": "https://geopulse.guofeng.me/",
+            "description": "GeoPulse 是开源的五合一实时追踪可视化平台：台风路径与多机构预报、全球地震监测、ADS-B 航班追踪、3D 地球卫星星座、AIS 船舶实时流，全部基于免费数据源。",
+            "image": "https://geopulse.guofeng.me/og-image.png",
+            "applicationCategory": "ReferenceApplication",
+            "operatingSystem": "Any",
+            "softwareVersion": "0.1.0",
+            "isAccessibleForFree": true,
+            "offers": {
+              "@type": "Offer",
+              "price": "0",
+              "priceCurrency": "CNY"
+            },
+            "featureList": [
+              "台风路径实时追踪与多机构预报对比",
+              "全球地震实时监测(USGS)",
+              "ADS-B 航班实时追踪与航线可视化",
+              "3D 地球卫星星座追踪(SGP4)",
+              "AIS 船舶实时定位与船型、国籍过滤"
+            ],
+            "license": "https://opensource.org/licenses/MIT",
+            "codeRepository": "https://github.com/suvlife/geopulse",
+            "sameAs": ["https://github.com/suvlife/geopulse"],
+            "isPartOf": { "@id": "https://geopulse.guofeng.me/#website" }
+          }
+        ]
+      }
+    </script>
+
     <link rel="preconnect" href="https://rt0.map.gtimg.com" />
     <link rel="preconnect" href="https://rt1.map.gtimg.com" />
     <link rel="preconnect" href="https://basemaps.cartocdn.com" />
     <!-- 启动测速(腾讯/CARTO/Esri 三选一)与卫星地球纹理都会用到 Esri -->
     <link rel="preconnect" href="https://server.arcgisonline.com" />
     <link rel="preconnect" href="https://earthquake.usgs.gov" />
-    <title>GeoPulse · 台风与地震实时追踪</title>
   </head>
   <body>
     <div id="root"></div>

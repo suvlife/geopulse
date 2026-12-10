@@ -30,7 +30,7 @@ import { fmtTime } from './utils/geo.js'
 import { TY_CATS } from './utils/scales.js'
 import { BASEMAPS, getBasemap, loadBasemapPref, saveBasemapPref, pickFastestBasemap } from './utils/basemaps.js'
 import {
-  MODES, modeIndex, STALE_MS, resolveDataStatus, statusCopy, shouldAnnounce,
+  modeIndex, STALE_MS, resolveDataStatus, statusCopy, shouldAnnounce,
   describeSelection, rovingIndex, flyDuration, shouldAnimatePulse,
   tleStatusCopy, computeViewportInsets, applyControlOffset,
 } from './utils/interaction.js'
@@ -39,6 +39,21 @@ import {
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => (
   { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]
 ))
+
+// 模式 id 既是导航锚点(#typhoon …),也是对应面板 section 的 id
+const MODES = [
+  { id: 'typhoon', label: '台风', icon: '🌀' },
+  { id: 'quake', label: '地震', icon: '🌍' },
+  { id: 'flight', label: '航班', icon: '✈️' },
+  { id: 'satellite', label: '卫星', icon: '🛰' },
+  { id: 'ship', label: '船舶', icon: '🚢' },
+]
+
+function modeFromHash() {
+  if (typeof window === 'undefined') return null
+  const id = window.location.hash.slice(1)
+  return MODES.some((m) => m.id === id) ? id : null
+}
 
 // 地图视野 → AIS 视野 bbox [w,s,e,n];全球视野返回 null(不过滤)
 function shipViewport(map) {
@@ -90,7 +105,7 @@ export default function App() {
   const overlayRef = useRef(null)
   const tabRefs = useRef([])
 
-  const [mode, setMode] = useState('typhoon')
+  const [mode, setMode] = useState(() => modeFromHash() || 'typhoon')
   const [now, setNow] = useState(Date.now())
   const isSatellite = mode === 'satellite'
   const modeLabel = MODES[modeIndex(mode)]?.label || '数据'
@@ -301,6 +316,16 @@ export default function App() {
     appliedBasemapRef.current = basemapId
     map.setStyle(getBasemap(basemapId).style)
   }, [basemapId])
+
+  // 导航是锚点链接,模式跟随地址栏片段:可直达、刷新保留、支持浏览器前进/后退
+  useEffect(() => {
+    const onHashChange = () => {
+      const id = modeFromHash()
+      if (id) setMode(id) // 未知片段(其他页内锚点)不打断当前模式
+    }
+    window.addEventListener('hashchange', onHashChange)
+    return () => window.removeEventListener('hashchange', onHashChange)
+  }, [])
 
   // 倒计时/相对时间时钟
   useEffect(() => {
@@ -707,11 +732,11 @@ export default function App() {
       <a className="gp-skip-link" href="#gp-main">跳到主内容</a>
 
       <header className="header">
-        <div className="brand">
+        <h1 className="brand">
           <span className="brand-logo" aria-hidden="true">🌐</span>
           <span className="brand-name">GeoPulse</span>
           <span className="brand-sub">台风 · 地震 · 航班 · 卫星 · 船舶</span>
-        </div>
+        </h1>
         <nav className="tabs" role="tablist" aria-label="数据模块" aria-orientation="horizontal">
           {MODES.map((m, i) => (
             <button

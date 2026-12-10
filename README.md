@@ -131,16 +131,34 @@ npx wrangler deploy
 >
 > AIS 排障:`curl https://geopulse-api.guofeng.me/ais/status` 返回上游连接状态(不含 Key)。若 `upstream` 为 1(已连接)但 `lastMessageAt` 为 null,说明 Key 已失效/被吊销或额度用尽,需要到 aisstream 重新生成后 `npx wrangler secret put AIS_API_KEY`;若 `lastError` 有内容,按报错处理(多为并发超限)。
 
-自部署需要修改的常量:`src/hooks/useFlights.js`、`src/hooks/useTyphoons.js`、`src/hooks/useShips.js` 里的 API/Worker 地址指向你的域名。
+自部署需要修改的常量:`src/hooks/useFlights.js`、`src/hooks/useTyphoons.js`、`src/hooks/useShips.js` 里的 API/Worker 地址指向你的域名;`index.html` 的 canonical / og:url / og:image / twitter:image / JSON-LD、`public/robots.txt`、`public/sitemap.xml` 里的域名,以及 `public/og-image.png` 上印的域名也要换成自己的(`npm run seo:smoke` 会校验这些地址是否一致;`public/_headers` 的 CSP 里还有 Worker 与底图域名)。
 
 ## 部署
 
 - **前端**:push 到 master → GitHub Actions 自动构建并部署 Cloudflare Pages(`.github/workflows/deploy.yml`,需配置 `CLOUDFLARE_API_TOKEN` / `CLOUDFLARE_ACCOUNT_ID` 两个 Secrets);工作流同时每 6 小时定时构建一次,刷新 TLE 快照
 - **Worker**:改动 `worker/` 后手动 `wrangler deploy`(低频改动,未纳入 CI);AIS secret:`npx wrangler secret put AIS_API_KEY`
 
+### 404 页面(Cloudflare Pages)
+
+`public/404.html` 会被 Vite **原样拷贝**为产物根目录的 `dist/404.html`。public/ 下的文件不经 Vite 处理,所以它的样式必须内联、不能引用 `/assets/*`(`scripts/seo-smoke.mjs` 会检查这一点)。
+
+- **自定义 404 页**:产物根目录存在 `404.html` 时,Cloudflare Pages 把它当作全站 404 页,任何匹配不到文件的路径都返回这份页面(Cloudflare Pages 文档 "Custom 404 page":`https://developers.cloudflare.com/pages/configuration/custom-404-page/`,2026-12-10 联网核对)。
+- **会关闭 SPA 兜底**:没有顶层 `404.html` 时,Pages 假定站点是单页应用,把所有未匹配路径回落到 `/index.html` 并返回 200;一旦有了顶层 `404.html`,这个兜底即失效(文档原文:"A top-level 404.html disables the fallback")。本项目五个模块全部用 hash 路由(`/#typhoon`、`/#quake`、`/#flight`、`/#satellite`、`/#ship`),不存在路径型前端路由,因此关闭兜底不会丢任何页面,换来的是未知路径返回真正的 404。
+- **线上现状(2026-12-10 实测,本次改动部署前)**:`curl -I https://geopulse.guofeng.me/nonexistent-path` 返回 `HTTP/2 200` + 首页 HTML(软 404);`/404.html`、`/robots.txt`、`/sitemap.xml` 也被兜底成 `content-type: text/html`。部署本次改动后,这三者应分别变成 404 页、`text/plain`、`application/xml`。
+- **子目录 404**:如果只想让某个子目录返回 404 而不关闭全站兜底,可把 `404.html` 放进该子目录(本项目未使用)。
+- **`/404.html` 会被重定向**:文档说明 Pages 会把 HTML 页面重定向到无扩展名路径(`/contact.html` → `/contact`),所以页面里不要直接链接 `/404.html`,统一链接 `/`。
+- **待验证(部署后用 `curl -I` 复核,当前无法联网确认)**:
+  - 顶层 404 页的响应状态码确为 404(文档只承诺"显示自定义 404 页")。
+  - `/404.html` → `/404` 的重定向行为。
+  - 404 响应不命中 `_headers` 里 `/` 与 `/index.html` 的规则,`Cache-Control` 走 Cloudflare 默认值。
+  - 文档 "Headers sometimes added" 提到部分响应会带 `X-Robots-Tag: noindex`,是否覆盖 404 响应未确认;`404.html` 自身已声明 `<meta name="robots" content="noindex">` 兜底。
+
 ## 开发说明
 
 - `scripts/screenshot.mjs`:puppeteer 可视化回归截图(页面含持续 WebGL 动画,截图前设置 `window.__animPaused=true`;macOS 上窗口必须真实可见,遮挡会挂起合成器导致 CDP 截图超时)
+- `scripts/seo-smoke.mjs`:构建产物 SEO 冒烟检查(`npm run seo:smoke`),校验 robots.txt / sitemap.xml / 404.html / _headers / 首页 meta 以及跨文件域名一致性
+- `scripts/seo-meta-check.mjs`:index.html 元信息自检(`node scripts/seo-meta-check.mjs`),校验 title / description / canonical / OG / Twitter / JSON-LD,并与 README、package.json、LICENSE、git remote 交叉核对事实
+- `scripts/seo-report.mjs`:首屏资源 / `_headers` 响应头与 CSP / 可抓取性验收(`node scripts/seo-report.mjs`,`--json` 输出 JSON);当前首屏 JS 体积超出脚本预算,记为已知项(见 Roadmap)
 - 调试全局:`window.__map`(MapLibre 实例)、`window.__overlay`(deck.gl overlay)
 - `vite.config.js` 中通过 alias 屏蔽了 satellite.js 的 wasm worker 动态导入(`#wasm-single-thread`/`#wasm-multi-thread` → `src/utils/satellite-wasm-stub.js`),强制使用纯 JS SGP4 实现,避免浏览器打包失败
 - MapLibre GL 6 通过 `new URL(..., import.meta.url)` 动态加载内部 worker,Vite 静态分析不到;`src/App.jsx` 用 `?url` 导入 `maplibre-gl-worker.mjs` 并调用 `maplibregl.setWorkerUrl()` 显式指定,否则构建产物会报 "Worker failed to load"
@@ -157,6 +175,7 @@ npx wrangler deploy
 - [ ] 历史台风库与相似路径检索
 - [ ] 机场模式:点击机场看进出港航班列表
 - [ ] 船舶:港口进出港列表、航线回放、历史轨迹
+- [ ] 首屏 JS 拆包:当前入口 + MapLibre worker gzip 后约 750 KB,超出 `scripts/seo-report.mjs` 的 450 KB 上限(deck.gl / MapLibre 需按路由或按需动态导入)
 
 ## License
 

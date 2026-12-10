@@ -96,7 +96,7 @@ export default function ShipPanel({
         </div>
       </div>
 
-      <div className="section-title">着色方式</div>
+      <h3 className="section-title">着色方式</h3>
       <div className="control-row">
         <SegmentedControl
           label="着色方式"
@@ -106,7 +106,7 @@ export default function ShipPanel({
         />
       </div>
 
-      <div className="section-title">船型过滤</div>
+      <h3 className="section-title">船型过滤</h3>
       <div className="control-row wrap" role="group" aria-label="船型过滤">
         {Object.entries(SHIP_TYPE_LABELS).map(([k, l]) => (
           <ToggleChip
@@ -121,7 +121,7 @@ export default function ShipPanel({
         ))}
       </div>
 
-      <div className="section-title">国籍过滤(点击筛选,再点取消)</div>
+      <h3 className="section-title">国籍过滤(点击筛选,再点取消)</h3>
       <div className="control-row wrap" role="group" aria-label="国籍过滤">
         {stats.countries.map(([country, count]) => (
           <ToggleChip
@@ -142,12 +142,12 @@ export default function ShipPanel({
 
       {mode === 'demo' && (
         <>
-          <div className="section-title">
+          <h3 className="section-title">
             ⏱ 模拟速度
             <span className="section-sub clock">
               {simTimeRef?.current ? new Date(simTimeRef.current.time).toISOString().slice(0, 19).replace('T', ' ') + 'Z' : ''}
             </span>
-          </div>
+          </h3>
           <div className="control-row">
             <SegmentedControl
               label="模拟速度"
@@ -201,10 +201,10 @@ export default function ShipPanel({
         <p className="gp-hint">暂未选中船舶。可在下方列表或地图上点选一艘，查看 MMSI、目的港与船型档案。</p>
       )}
 
-      <div className="list-title">
+      <h3 className="list-title">
         船舶列表
         <span className="section-sub">{countText}</span>
-      </div>
+      </h3>
       <div className="quake-list" ref={listRef}>
         {rows.map((s) => (
           <RowButton
@@ -225,9 +225,9 @@ export default function ShipPanel({
         {!filtered.length && <div className="empty">{query ? '没有匹配的船舶' : '暂无船舶数据'}</div>}
       </div>
 
-      <div className="foot-note">
+      <footer className="foot-note">
         数据源:{source} · 实时流经 Worker 单例代理 aisstream(Key 存服务端),连续重连失败时自动回退到基于真实航道的演示数据 · 国籍按 MMSI MID 识别 · 点击船查看完整档案
-      </div>
+      </footer>
     </PanelFrame>
   )
 }

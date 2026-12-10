@@ -89,9 +89,9 @@ export default function TyphoonPanel({
       )}
 
       <div className="ty-head">
-        <div className="ty-name">
+        <h3 className="ty-name">
           {typhoon.name} <span className="ty-en">{typhoon.enname} · 第 {typhoon.no || '—'} 号</span>
-        </div>
+        </h3>
         <span className="cat-badge" style={{ background: `rgb(${catColor(current.cat).join(',')})` }}>
           {cat.label}
         </span>
@@ -116,7 +116,7 @@ export default function TyphoonPanel({
         </div>
       </div>
 
-      <div className="section-title">⏱ 路径回放 <span className="section-sub">{fmtTime(current.time)}</span></div>
+      <h3 className="section-title">⏱ 路径回放 <span className="section-sub">{fmtTime(current.time)}</span></h3>
       <div className="playback">
         <button
           type="button"
@@ -160,7 +160,7 @@ export default function TyphoonPanel({
 
       {isLatest && (
         <>
-          <div className="section-title">🛰 预报机构对比</div>
+          <h3 className="section-title">🛰 预报机构对比</h3>
           <div className="agency-row">
             {Object.keys(typhoon.forecasts).map((a) => (
               <ToggleChip
@@ -178,7 +178,7 @@ export default function TyphoonPanel({
         </>
       )}
 
-      <div className="section-title">🏙 城市波及倒计时 <span className="section-sub">距路径 320km 内</span></div>
+      <h3 className="section-title">🏙 城市波及倒计时 <span className="section-sub">距路径 320km 内</span></h3>
       <div className="impact-list">
         {impacts.length === 0 && <div className="empty">预报路径暂不影响重点城市</div>}
         {impacts.map(({ city, hit }) => (
@@ -192,7 +192,7 @@ export default function TyphoonPanel({
         ))}
       </div>
 
-      <div className="section-title">🧰 应急指南</div>
+      <h3 className="section-title">🧰 应急指南</h3>
       {GUIDES.map((g) => (
         <details key={g.title} className="guide">
           <summary>{g.icon} {g.title}</summary>
@@ -200,9 +200,9 @@ export default function TyphoonPanel({
         </details>
       ))}
 
-      <div className="foot-note">
+      <footer className="foot-note">
         数据参考：中央气象台 / 浙江水利 / USGS · 信息仅供参考，请以官方预警为准
-      </div>
+      </footer>
     </PanelFrame>
   )
 }

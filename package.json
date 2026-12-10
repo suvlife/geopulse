@@ -9,7 +9,8 @@
     "prebuild": "node scripts/fetch-tle.mjs",
     "build": "vite build",
     "preview": "vite preview",
-    "test": "vitest run"
+    "test": "vitest run",
+    "seo:smoke": "node scripts/seo-smoke.mjs"
   },
   "dependencies": {
     "@deck.gl/aggregation-layers": "^9.0.36",

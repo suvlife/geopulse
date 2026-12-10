@@ -126,10 +126,10 @@ export default function SatellitePanel({
         </div>
       </div>
 
-      <div className="section-title">
+      <h3 className="section-title">
         ⏱ 时间控制
         <span className="section-sub clock" aria-label={`模拟时间 ${clock}`}>{clock}</span>
-      </div>
+      </h3>
       <div className="control-row">
         <SegmentedControl
           label="时间流速"
@@ -145,7 +145,7 @@ export default function SatellitePanel({
         >⏮ 现在</button>
       </div>
 
-      <div className="section-title">星座分组</div>
+      <h3 className="section-title">星座分组</h3>
       <div className="group-grid">
         {Object.entries(GROUP_LABELS).map(([key, label]) => (
           <ToggleChip
@@ -219,7 +219,7 @@ export default function SatellitePanel({
 
           {cat && (
             <div className="satcat-box">
-              <div className="section-title" style={{ margin: '10px 0 6px' }}>📋 档案(SATCAT)</div>
+              <h3 className="section-title" style={{ margin: '10px 0 6px' }}>📋 档案(SATCAT)</h3>
               <div className="flight-detail-grid">
                 {cat.owner && <div><i>所属</i>{cat.owner}</div>}
                 {cat.launch && <div><i>发射日期</i>{cat.launch}</div>}
@@ -242,10 +242,10 @@ export default function SatellitePanel({
         <p className="gp-hint">暂未选中卫星。可在下方列表或 3D 地球上点选一颗，查看轨道、照片与档案。</p>
       )}
 
-      <div className="list-title">
+      <h3 className="list-title">
         卫星列表
         <span className="section-sub">{countText}</span>
-      </div>
+      </h3>
       <div className="quake-list" ref={listRef}>
         {rows.map((s) => (
           <RowButton
@@ -266,9 +266,9 @@ export default function SatellitePanel({
         {!loading && !filtered.length && <div className="empty">{query ? '没有匹配的卫星' : '正在加载 TLE 数据…'}</div>}
       </div>
 
-      <div className="foot-note">
+      <footer className="foot-note">
         数据:CelesTrak NORAD GP(TLE,每 2h 刷新/构建快照,顶部显示纪元时效)+ SATCAT 档案 · SGP4 本地推算,卫星逐帧连续运动 · 时间可加速至 1000× · 3D 地球可拖拽/缩放/旋转,点任意卫星查看照片与档案
-      </div>
+      </footer>
     </PanelFrame>
   )
 }
