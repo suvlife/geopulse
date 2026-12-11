@@ -84,7 +84,11 @@ export default function SatellitePanel({
 
   // 还没有任何数据:加载中(从未成功拉取过也视为加载中) / 加载失败 / 按星历时效
   const pending = loading || (!updatedAt && !error && !total)
-  const state = pending && !total ? 'loading' : error && !total ? 'failed' : tleExpired ? 'expired' : tleWarn ? 'stale' : 'live'
+  const legacy = pending && !total ? 'loading' : error && !total ? 'failed' : tleExpired ? 'expired' : tleWarn ? 'stale' : 'live'
+  // 徽标以 status.code 为准：只有契约里的 live（ready / refreshing）才允许「实时」；其余一律非实时
+  const state = status?.code
+    ? (st.live ? 'live' : st.code === 'loading' ? 'loading' : st.code === 'error' ? 'failed' : tleExpired ? 'expired' : 'stale')
+    : legacy
   const badgeText = badge(COPY.satellite.source, COPY.satellite.badge[state])
   const panelStatus = { ...st, badge: badgeText, badgeClass: state === 'live' ? 'badge live' : state === 'failed' ? 'badge error' : 'badge demo' }
 
