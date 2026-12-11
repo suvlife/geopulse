@@ -1,33 +1,40 @@
 {
   "schema": 1,
-  "generatedAt": "2026-12-10T15:02:57.947Z",
-  "source": "last-known-good",
-  "status": "expired",
+  "generatedAt": "2026-12-11T00:06:20.818Z",
+  "source": "celestrak",
+  "status": "fresh",
   "degraded": true,
   "degradedReasons": [
-    "upstream-dedup",
-    "snapshot-expired"
+    "future-outliers-quarantined"
   ],
-  "records": 15912,
-  "referenceEpochMs": 1792829135171.232,
-  "referenceEpoch": "2026-10-24T08:05:35.171Z",
+  "records": 15773,
+  "referenceEpochMs": 1796936681695.968,
+  "referenceEpoch": "2026-12-10T21:04:41.695Z",
   "epoch": {
-    "medianMs": 1792815644152.512,
-    "p99Ms": 1792829135171.232,
-    "maxMs": 1792968981092.352,
-    "median": "2026-10-24T04:20:44.152Z",
-    "p99": "2026-10-24T08:05:35.171Z",
-    "max": "2026-10-25T22:56:21.092Z"
+    "medianMs": 1796910508730.592,
+    "p99Ms": 1796936681695.968,
+    "maxMs": 1796986868240.16,
+    "median": "2026-12-10T13:48:28.730Z",
+    "p99": "2026-12-10T21:04:41.695Z",
+    "max": "2026-12-11T11:01:08.240Z"
   },
-  "ageMs": 4085842021.7680664,
-  "clockSkewMs": -4099333040.488037,
+  "ageMs": 10899122.031982422,
+  "clockSkewMs": 0,
   "malformedLines": 0,
-  "quarantined": [],
+  "quarantined": [
+    {
+      "satnum": "25867",
+      "name": "CXO",
+      "epochMs": 1797081702695.424,
+      "epoch": "2026-12-12T13:21:42.695Z",
+      "aheadMs": 134121877.42407227
+    }
+  ],
   "upstream": {
     "url": "https://celestrak.org/NORAD/elements/gp.php?GROUP=active&FORMAT=tle",
-    "outcome": "dedup",
-    "status": 403,
+    "outcome": "ok",
+    "status": 200,
     "attempts": 1,
-    "detail": "GP data has not updated since your last successful\r\ndownload of GROUP=active at 2026-12-10 14:32:30 UTC.\r\nData is updated once every 2 hours."
+    "detail": ""
   }
 }
