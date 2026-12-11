@@ -6,6 +6,7 @@ import * as nodeFs from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { POLICY, analyzeSnapshot, runTleSnapshot } from '../scripts/tle-snapshot.mjs'
+import { isSevereFuture } from '../src/hooks/tleStats.js'
 import { NOW, HOUR, DAY, buildCatalog, bulkRecords, DEDUP_BODY } from './helpers/tleFixtures.js'
 
 const dirs = []
@@ -196,7 +197,11 @@ describe('已提交 meta 与实际快照自洽(只读校验)', () => {
     if (meta.source === 'last-known-good') {
       expect(meta.upstream.outcome).not.toBe('ok')
     }
-    // 隔离列表必须与实际严重未来记录一致
-    expect(meta.quarantined).toHaveLength(a.severe.length)
+    // 隔离列表记录已从 active.tle 移除的严重未来记录
+    const activeSatnums = new Set(a.records.map((r) => r.satnum))
+    for (const q of meta.quarantined) {
+      expect(isSevereFuture(q.epochMs, nowMs, POLICY)).toBe(true)
+      expect(activeSatnums.has(q.satnum)).toBe(false)
+    }
   })
 })
