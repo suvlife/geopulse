@@ -1,6 +1,22 @@
 import { useEffect, useRef } from 'react'
 import { DATA_SOURCES, GUIDES, REALTIME_TYPES, guideById, guideHref, linkProps } from './index.js'
 
+// 条目里的「数字 + 单位」单独包一层：等宽数字 + 不换行，扫读时数值不会和单位断成两行。
+// 只处理带单位的数值，纯数字（年份、日期、版本号）保持原样，避免把日期切碎。
+const NUM_UNIT = /(\d+(?:\.\d+)?\s?(?:km|ms|s|分钟|小时|天|秒|级|%|倍))/g
+
+function renderItem(text) {
+  const out = []
+  let last = 0
+  for (const m of text.matchAll(NUM_UNIT)) {
+    if (m.index > last) out.push(text.slice(last, m.index))
+    out.push(<span key={m.index} className="help-num">{m[0]}</span>)
+    last = m.index + m[0].length
+  }
+  if (last < text.length) out.push(text.slice(last))
+  return out
+}
+
 // 使用指南抽屉:纯展示组件。
 // 当前显示哪篇指南由 guideId 决定(由 URL hash 驱动),关闭由外部传入 onClose。
 // 未知 guideId 回退到总览,保证任何入口都不会渲染出空白面板。
@@ -27,7 +43,16 @@ export default function HelpPanel({ guideId, onClose }) {
     <aside id="help-panel" className="help-panel" ref={panelRef} tabIndex={-1} aria-labelledby="help-title">
       <div className="help-head">
         <h2 id="help-title" className="help-title">{guide.title}</h2>
-        <button type="button" className="help-close" onClick={onClose} aria-label="关闭使用指南">✕ 关闭</button>
+        <button type="button" className="help-close" onClick={onClose} aria-label="关闭使用指南">
+          <svg
+            className="gp-icon gp-icon-sm"
+            viewBox="0 0 16 16"
+            aria-hidden="true"
+          >
+            <path d="M4 4l8 8M12 4l-8 8" />
+          </svg>
+          <span>关闭</span>
+        </button>
       </div>
 
       <nav className="help-nav" aria-label="指南目录">
@@ -46,7 +71,7 @@ export default function HelpPanel({ guideId, onClose }) {
         <section key={section.heading} className="help-section">
           <h3>{section.heading}</h3>
           <ul>
-            {section.items.map((item) => <li key={item}>{item}</li>)}
+            {section.items.map((item) => <li key={item}>{renderItem(item)}</li>)}
           </ul>
         </section>
       ))}
@@ -57,12 +82,12 @@ export default function HelpPanel({ guideId, onClose }) {
           <h3>来源明细</h3>
           <ul className="source-list">
             {DATA_SOURCES.map((s) => (
-              <li key={s.id}>
-                <b>{s.name}</b>
-                <span className="source-meta">实时性：{REALTIME_TYPES[s.realtime].label}（{REALTIME_TYPES[s.realtime].detail}）</span>
-                <span className="source-meta">接入方式：{s.access}</span>
-                <span className="source-meta">刷新：{s.refresh}</span>
-                <span className="source-meta">降级：{s.fallback}</span>
+              <li key={s.id} className="source-item">
+                <b className="source-name">{s.name}</b>
+                <span className="source-meta"><span className="source-key">实时性</span>：{REALTIME_TYPES[s.realtime].label}（{REALTIME_TYPES[s.realtime].detail}）</span>
+                <span className="source-meta"><span className="source-key">接入方式</span>：{s.access}</span>
+                <span className="source-meta"><span className="source-key">刷新</span>：{s.refresh}</span>
+                <span className="source-meta"><span className="source-key">降级</span>：{s.fallback}</span>
               </li>
             ))}
           </ul>

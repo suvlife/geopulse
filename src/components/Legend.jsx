@@ -21,12 +21,15 @@ const SAT_ITEMS = Object.entries(GROUP_LABELS).map(([key, label]) => [label, GRO
 
 const LEGEND_BODY_ID = 'gp-legend-body'
 
-function LegendItems({ items }) {
+// 一组条目：色块 + 文字。色块统一走内联数据色（本文件不碰配色），
+// 文字单独包一层，条目的列宽与对齐由 CSS 决定。
+function LegendItems({ items, swatch }) {
   return (
     <div className="legend-items">
-      {items.map(([label, c]) => (
+      {items.map(([label, color]) => (
         <span key={label} className="legend-item">
-          <i style={{ background: `rgb(${c.join(',')})` }} />{label}
+          <i className={swatch === 'dash' ? 'dash' : undefined} style={{ background: `rgb(${color.join(',')})` }} />
+          <span className="legend-label">{label}</span>
         </span>
       ))}
     </div>
@@ -39,74 +42,60 @@ export default function Legend({ mode, colorBy }) {
 
   // 标题只渲染一次(唯一 h2,landmark 由它命名);各模式只负责条目与说明
   let title = '台风等级'
-  let body = (
-    <>
-      <div className="legend-items">
-        {Object.values(TY_CATS).map((c) => (
-          <span key={c.label} className="legend-item">
-            <i style={{ background: `rgb(${c.color.join(',')})` }} />{c.label}
-          </span>
-        ))}
-      </div>
-      <div className="legend-items" style={{ marginTop: 6 }}>
-        {Object.entries(AGENCY_COLORS).map(([a, c]) => (
-          <span key={a} className="legend-item">
-            <i className="dash" style={{ background: `rgb(${c.join(',')})` }} />{AGENCY_NAMES[a] || a}
-          </span>
-        ))}
-      </div>
-      <div className="legend-note">实线 = 已观测路径 · 虚线 = 预报 · 黄/橙/红圈 = 7/10/12 级风圈</div>
-    </>
-  )
+  // 台风：等级（圆点）与预报机构（虚线）分成两组，视觉上不混成一片
+  let groups = [
+    { items: Object.values(TY_CATS).map((c) => [c.label, c.color]) },
+    { items: Object.entries(AGENCY_COLORS).map(([a, c]) => [AGENCY_NAMES[a] || a, c]), swatch: 'dash' },
+  ]
+  let note = '实线 = 已观测路径 · 虚线 = 预报 · 黄/橙/红圈 = 7/10/12 级风圈'
 
   if (mode === 'quake') {
     title = colorBy === 'depth' ? '震源深度' : '震级'
-    body = (
-      <>
-        <LegendItems items={colorBy === 'depth' ? DEPTH_ITEMS : MAG_ITEMS} />
-        <div className="legend-note">圆圈大小 = 震级 · 扩散圈 = 24h 内 M4.5+</div>
-      </>
-    )
+    groups = [{ items: colorBy === 'depth' ? DEPTH_ITEMS : MAG_ITEMS }]
+    note = '圆圈大小 = 震级 · 扩散圈 = 24h 内 M4.5+'
   } else if (mode === 'flight') {
     title = '飞行高度'
-    body = (
-      <>
-        <LegendItems items={ALT_ITEMS} />
-        <div className="legend-note">机头朝向 = 航向 · 虚线圈 = 数据覆盖范围（463km）· 点击飞机显示航路</div>
-      </>
-    )
+    groups = [{ items: ALT_ITEMS }]
+    note = '机头朝向 = 航向 · 虚线圈 = 数据覆盖范围（463km）· 点击飞机显示航路'
   } else if (mode === 'satellite') {
     title = '卫星类型'
-    body = (
-      <>
-        <LegendItems items={SAT_ITEMS} />
-        <div className="legend-note">3D 地球可拖拽/缩放/旋转 · 点大小~轨道高度</div>
-      </>
-    )
+    groups = [{ items: SAT_ITEMS }]
+    note = '3D 地球可拖拽/缩放/旋转 · 点大小~轨道高度'
   } else if (mode === 'ship') {
     title = '船型'
-    body = (
-      <>
-        <LegendItems items={Object.entries(SHIP_TYPE_LABELS).map(([k, l]) => [l, SHIP_TYPE_COLORS[k]])} />
-        <div className="legend-note">船头朝向 = 航向 · ⚓ 黄色圆点 = 港口 · 点击船查看档案</div>
-      </>
-    )
+    groups = [{ items: Object.entries(SHIP_TYPE_LABELS).map(([k, l]) => [l, SHIP_TYPE_COLORS[k]]) }]
+    note = '船头朝向 = 航向 · ⚓ 黄色圆点 = 港口 · 点击船查看档案'
   }
 
   return (
     <section className="legend" aria-labelledby="legend-title" data-collapsed={open ? undefined : 'true'}>
-      {/* 显式开关:原来手机端点任意位置都能收起,键盘与读屏无法操作 */}
-      <button
-        type="button"
-        className="gp-legend-toggle gp-btn-reset gp-focusable"
-        aria-expanded={open}
-        aria-controls={LEGEND_BODY_ID}
-        aria-label={open ? '收起图例' : '展开图例'}
-        onClick={() => setOpen((v) => !v)}
-      >{open ? '收起图例' : 'ℹ️ 图例'}</button>
-      <div id={LEGEND_BODY_ID} hidden={!open}>
+      {/* 标题常驻（收起态也在，landmark 的名称不会指向被隐藏的元素）；
+          显式开关:原来手机端点任意位置都能收起,键盘与读屏无法操作 */}
+      <div className="legend-head">
         <h2 id="legend-title" className="legend-title">{title}</h2>
-        {body}
+        <button
+          type="button"
+          className="gp-legend-toggle gp-btn-reset gp-focusable"
+          aria-expanded={open}
+          aria-controls={LEGEND_BODY_ID}
+          aria-label={open ? '收起图例' : '展开图例'}
+          onClick={() => setOpen((v) => !v)}
+        >
+          <svg
+            className="gp-icon gp-icon-sm gp-legend-chevron"
+            viewBox="0 0 16 16"
+            aria-hidden="true"
+          >
+            <path d="M4 10l4-4 4 4" />
+          </svg>
+        </button>
+      </div>
+      {/* key=mode：切换模块时正文重挂载，条目淡入一次（装饰性动效，reduced-motion 下关闭） */}
+      <div id={LEGEND_BODY_ID} className="legend-body" key={mode} hidden={!open}>
+        {groups.map((group, i) => (
+          <LegendItems key={i} items={group.items} swatch={group.swatch} />
+        ))}
+        <p className="legend-note">{note}</p>
       </div>
     </section>
   )
