@@ -24,6 +24,7 @@ export default function ShipPanel({
   visibleCountries, setVisibleCountries,
   simSpeed, setSimSpeed, resetSim, simTimeRef,
   updatedAt = null, status = null, open = true, onToggle = null, onRetry = null, onClear = null,
+  revealKey = null,
 }) {
   const [query, setQuery] = useState('')
 
@@ -84,6 +85,7 @@ export default function ShipPanel({
       onToggle={onToggle}
       onRetry={onRetry}
       onEscape={clearSelection}
+      revealKey={revealKey}
     >
       {/* 演示模式下错误文案是降级说明,用提示样式 */}
       {error && <div className={mode === 'demo' ? 'notice-tip' : 'error-tip'}>{error}</div>}
@@ -181,7 +183,7 @@ export default function ShipPanel({
       />
 
       {selected ? (
-        <div className="detail-card" role="group" aria-label="选中的船舶详情">
+        <div className="detail-card" data-gp-detail role="group" aria-label="选中的船舶详情">
           <div className="detail-head">
             <span className="mag-badge" style={{ background: `rgb(${(SHIP_TYPE_COLORS[selected.type] || SHIP_TYPE_COLORS.other).join(',')})`, minWidth: 'auto', padding: '4px 10px' }}>
               {selected.name}

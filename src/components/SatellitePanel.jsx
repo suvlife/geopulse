@@ -27,6 +27,7 @@ export default function SatellitePanel({
   showFootprint, setShowFootprint,
   loading, progress, error, updatedAt, tleAge, tleWarn, tleExpired,
   status = null, open = true, onToggle = null, onRetry = null, onClear = null,
+  revealKey = null,
 }) {
   const [query, setQuery] = useState('')
   const [clock, setClock] = useState('')
@@ -102,6 +103,7 @@ export default function SatellitePanel({
       onToggle={onToggle}
       onRetry={onRetry}
       onEscape={clearSelection}
+      revealKey={revealKey}
     >
       {error && (
         <div className="error-tip">
@@ -202,7 +204,7 @@ export default function SatellitePanel({
       />
 
       {selected ? (
-        <div className="detail-card" role="group" aria-label="选中的卫星详情">
+        <div className="detail-card" data-gp-detail role="group" aria-label="选中的卫星详情">
           <div className="detail-head">
             <span
               className="mag-badge"

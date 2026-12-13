@@ -13,6 +13,7 @@ const LIST_LIMIT = 100
 export default function FlightPanel({
   flights, selected, onSelect, flightInfo, loading, error, updatedAt, source, now,
   infoLoading = false, status = null, open = true, onToggle = null, onRetry = null, onClear = null,
+  revealKey = null,
 }) {
   const [query, setQuery] = useState('')
   const q = query.trim().toUpperCase()
@@ -72,6 +73,7 @@ export default function FlightPanel({
       onToggle={onToggle}
       onRetry={onRetry}
       onEscape={clearSelection}
+      revealKey={revealKey}
     >
       {error && (
         <div className="error-tip">
@@ -108,7 +110,7 @@ export default function FlightPanel({
       />
 
       {sel ? (
-        <div className="detail-card" role="group" aria-label="选中的航班详情">
+        <div className="detail-card" data-gp-detail role="group" aria-label="选中的航班详情">
           <div className="detail-head">
             <span className="mag-badge" style={{ background: `rgb(${altColor(sel.altM).join(',')})`, minWidth: 'auto', padding: '4px 10px' }}>
               {sel.callsign}

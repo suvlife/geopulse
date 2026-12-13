@@ -14,6 +14,7 @@ import { buildQuakeLayers, quakePulseLayers } from './layers/quakeLayers.js'
 import { buildTyphoonLayers, typhoonPulseLayers } from './layers/typhoonLayers.js'
 import { buildFlightLayers, flightPulseLayers } from './layers/flightLayers.js'
 import { buildShipLayers } from './layers/shipLayers.js'
+import { FOCUS_FLY_MS, FOCUS_PAN_MS, planMapFocus } from './layers/selectFocus.js'
 import QuakePanel from './components/QuakePanel.jsx'
 import TyphoonPanel from './components/TyphoonPanel.jsx'
 import FlightPanel from './components/FlightPanel.jsx'
@@ -34,7 +35,7 @@ import { MODULES } from './content/modules.js'
 import { guideHref, guideIdForModule, moduleHref, parseHash } from './content/routes.js'
 import { COPY, errorReason } from './copy.js'
 import { fmtTime } from './utils/geo.js'
-import { TY_CATS } from './utils/scales.js'
+import { AGENCY_NAMES, TY_CATS } from './utils/scales.js'
 import { BASEMAPS, getBasemap, loadBasemapPref, saveBasemapPref, pickFastestBasemap } from './utils/basemaps.js'
 import {
   modeIndex, STALE_MS, resolveDataStatus, statusCopy, shouldAnnounce,
@@ -134,6 +135,18 @@ export default function App() {
 
   // ── 唯一播报通道：状态跃迁 + 选中变化 ──
   const [announce, setAnnounce] = useState('')
+
+  // ── 选中动作令牌：每次「明确的选择」自增一次 ──
+  // 面板据此把详情区滚进可视区域（回放推进 / 轮询刷新不会触发）；
+  // 卫星地球据此重新居中（同一颗星再点一次也要转回去）。
+  const [revealToken, setRevealToken] = useState(0)
+  const [satFocusNonce, setSatFocusNonce] = useState(0)
+  const bumpReveal = useCallback(() => setRevealToken((n) => n + 1), [])
+
+  // ── 用户手势状态：正在拖动 / 缩放地图时不抢镜头，选中请求排队到手势结束 ──
+  const gestureRef = useRef({ active: false, at: 0 })
+  const pendingFocusRef = useRef(null)
+  const focusTimerRef = useRef(null)
 
   // ── 内容路由:URL hash 驱动模块与使用指南(#/module/<id>、#/guide/<id>) ──
   // 刷新、分享、浏览器前进后退都能回到同一处;非法 hash 一律忽略(parseHash 返回 null)
@@ -343,6 +356,13 @@ export default function App() {
         setShipBbox(shipViewport(map))
       }, 700)
     })
+    // 只有带 originalEvent 的移动才是用户手势（flyTo / easeTo 触发的事件没有它）
+    const markGestureStart = (e) => {
+      if (e?.originalEvent) gestureRef.current = { active: true, at: Date.now() }
+    }
+    const markGestureEnd = () => { gestureRef.current = { active: false, at: Date.now() } }
+    for (const type of ['dragstart', 'zoomstart', 'rotatestart', 'pitchstart']) map.on(type, markGestureStart)
+    for (const type of ['dragend', 'zoomend', 'rotateend', 'pitchend']) map.on(type, markGestureEnd)
     const overlay = new MapboxOverlay({ interleaved: false, layers: [], getTooltip })
     map.addControl(overlay)
     map.addControl(new maplibregl.NavigationControl({ showCompass: false }), 'bottom-right')
@@ -428,6 +448,68 @@ export default function App() {
     return next
   }, [measureInsets])
 
+  // ── 选中 → 居中：统一的镜头规则（纯函数 planMapFocus 决定目标与缩放） ──
+  // 目标落在「可视地图区域」的中间：padding 来自实测的顶栏与面板占位，
+  // 所以面板展开 / 移动端抽屉升起之后才测量，详情不会把目标盖住。
+  const visibleBounds = (map, insets) => {
+    try {
+      const canvas = map.getCanvas?.()
+      const w = canvas?.clientWidth || 0
+      const h = canvas?.clientHeight || 0
+      if (!w || !h) return null
+      const nw = map.unproject([insets.left, insets.top])
+      const se = map.unproject([w - insets.right, h - insets.bottom])
+      return [nw.lng, se.lat, se.lng, nw.lat]
+    } catch {
+      return null
+    }
+  }
+
+  const runMapFocus = useCallback((req) => {
+    const map = mapRef.current
+    if (!map || !req?.coord) return
+    const insets = measureInsets() || computeViewportInsets({})
+    const c = map.getCenter()
+    const plan = planMapFocus({
+      mode: req.mode,
+      coord: req.coord,
+      zoom: map.getZoom(),
+      center: [c.lng, c.lat],
+      bounds: visibleBounds(map, insets),
+      minZoom: map.getMinZoom?.() ?? 1,
+      maxZoom: map.getMaxZoom?.() ?? 22,
+    })
+    if (!plan) return
+    map.flyTo({
+      center: plan.center,
+      zoom: plan.zoom,
+      padding: { top: insets.top, bottom: insets.bottom, left: insets.left, right: insets.right },
+      duration: flyDuration(plan.kind === 'pan' ? FOCUS_PAN_MS : FOCUS_FLY_MS, reduceMotionRef.current),
+    })
+  }, [measureInsets])
+
+  const requestMapFocus = useCallback((req) => {
+    if (!req?.coord) return
+    pendingFocusRef.current = req
+    if (focusTimerRef.current) clearTimeout(focusTimerRef.current)
+    const started = Date.now()
+    const attempt = () => {
+      const pending = pendingFocusRef.current
+      if (!pending) return
+      const g = gestureRef.current
+      // 用户正在拖动 / 缩放：先让手势结束；最多等 3 秒，超时仍会居中（选中必须落到中心）
+      if (g.active && Date.now() - g.at < 1500 && Date.now() - started < 3000) {
+        focusTimerRef.current = setTimeout(attempt, 180)
+        return
+      }
+      pendingFocusRef.current = null
+      runMapFocus(pending)
+    }
+    // 等面板展开 / 详情渲染完成后再测量内边距并移动镜头（rAF 在提交之后执行）
+    if (typeof requestAnimationFrame === 'function') requestAnimationFrame(() => attempt())
+    else attempt()
+  }, [runMapFocus])
+
   useEffect(() => {
     if (typeof window === 'undefined') return
     const raf = requestAnimationFrame(() => { syncMapViewport() })
@@ -491,6 +573,11 @@ export default function App() {
         [[Math.min(...lons), Math.min(...lats)], [Math.max(...lons), Math.max(...lats)]],
         {
           padding: { top: insets.top, bottom: insets.bottom, left: insets.left, right: insets.right },
+          // 选中居中时 flyTo 已经把同一份 padding 写进了 transform；fitBounds 默认会把
+          // 「选项 padding」与「transform 已有 padding」相加（移动端抽屉高度翻倍后直接
+          // 超出画布 → cameraForBounds 返回 undefined → 复位视野/模式切换静默失效）。
+          // absolutePadding 让它只按实测内边距计算。
+          absolutePadding: true,
           duration: dur(1200),
           maxZoom: 6,
         }
@@ -505,13 +592,15 @@ export default function App() {
 
   const onResetView = useCallback(() => { flyToMode(mode, { force: true }) }, [mode, flyToMode])
 
-  // ── 选中：统一走"展开面板 + 播报" ──
+  // ── 选中：统一走"展开面板 + 详情可见 + 播报 + 居中" ──
   const onSelectQuake = useCallback((q) => {
+    if (!q) return
     setSelectedQuake(q)
     ensurePanelOpen()
-    setAnnounce(describeSelection('quake', q))
-    mapRef.current?.flyTo({ center: q.coord, zoom: 5.5, duration: flyDuration(900, reduceMotionRef.current) })
-  }, [ensurePanelOpen])
+    bumpReveal()
+    setAnnounce(`${describeSelection('quake', q)}，已居中`)
+    requestMapFocus({ mode: 'quake', coord: q.coord })
+  }, [ensurePanelOpen, bumpReveal, requestMapFocus])
 
   const onClearQuake = useCallback(() => {
     setSelectedQuake(null)
@@ -519,24 +608,42 @@ export default function App() {
   }, [])
 
   const onClickTrackPoint = useCallback((info) => {
-    if (info?.index != null) { setPlaying(false); setTimeIdx(info.index) }
-  }, [])
+    if (info?.index == null) return
+    setPlaying(false)
+    setTimeIdx(info.index)
+    const t = typhoonRef.current
+    const pt = info.object?.coord ? info.object : t?.track?.[info.index]
+    if (!pt?.coord) return
+    ensurePanelOpen()
+    bumpReveal()
+    setAnnounce(`已选中台风路径点${t?.name ? ` ${t.name} ` : ''}${fmtTime(pt.time)}，已居中`)
+    requestMapFocus({ mode: 'typhoon', coord: pt.coord })
+  }, [ensurePanelOpen, bumpReveal, requestMapFocus])
+
+  // 机构预报点没有逐点详情卡：只居中 + 播报（提示框与预报线本身已给出该点信息）
+  const onClickForecastPoint = useCallback((info) => {
+    const p = info?.object
+    if (!p?.coord) return
+    ensurePanelOpen()
+    const agency = AGENCY_NAMES[p.agency] || p.agency || ''
+    setAnnounce(`已选中${agency ? ` ${agency} ` : ''}台风预报点，已居中`)
+    requestMapFocus({ mode: 'typhoon', coord: p.coord })
+  }, [ensurePanelOpen, requestMapFocus])
 
   const onSelectFlight = useCallback((f) => {
+    if (!f) return
     setSelectedFlight(f.hex)
     setFlightInfo(null)
     setFlightInfoLoading(true)
     ensurePanelOpen()
-    setAnnounce(describeSelection('flight', f))
+    bumpReveal()
+    setAnnounce(`${describeSelection('flight', f)}，已居中`)
     fl.loadServerTrail(f.hex)
     fl.loadFlightInfo(f.hex, f.callsign)
       .then((info) => { if (info) setFlightInfo(info) })
       .finally(() => setFlightInfoLoading(false))
-    const map = mapRef.current
-    if (map && map.getZoom() < 6) {
-      map.flyTo({ center: f.coord, zoom: 6.5, duration: flyDuration(800, reduceMotionRef.current) })
-    }
-  }, [fl.loadServerTrail, fl.loadFlightInfo, ensurePanelOpen])
+    requestMapFocus({ mode: 'flight', coord: f.coord })
+  }, [fl.loadServerTrail, fl.loadFlightInfo, ensurePanelOpen, bumpReveal, requestMapFocus])
 
   const onClearFlight = useCallback(() => {
     setSelectedFlight(null)
@@ -546,10 +653,13 @@ export default function App() {
   }, [])
 
   const onSelectSat = useCallback((s) => {
+    if (!s) return
     setSelectedSat(s)
     ensurePanelOpen()
-    setAnnounce(describeSelection('satellite', s))
-  }, [ensurePanelOpen])
+    bumpReveal()
+    setSatFocusNonce((n) => n + 1)
+    setAnnounce(`${describeSelection('satellite', s)}，已居中`)
+  }, [ensurePanelOpen, bumpReveal])
 
   const onClearSat = useCallback(() => {
     setSelectedSat(null)
@@ -576,14 +686,13 @@ export default function App() {
   }, [sat.satellites, sat.getOrbitPath, selectedSat])
 
   const onSelectShip = useCallback((s) => {
+    if (!s) return
     setSelectedShip(s)
     ensurePanelOpen()
-    setAnnounce(describeSelection('ship', s))
-    const map = mapRef.current
-    if (map && map.getZoom() < 7) {
-      map.flyTo({ center: s.coord, zoom: 8, duration: flyDuration(800, reduceMotionRef.current) })
-    }
-  }, [ensurePanelOpen])
+    bumpReveal()
+    setAnnounce(`${describeSelection('ship', s)}，已居中`)
+    requestMapFocus({ mode: 'ship', coord: s.coord })
+  }, [ensurePanelOpen, bumpReveal, requestMapFocus])
 
   const onClearShip = useCallback(() => {
     setSelectedShip(null)
@@ -600,15 +709,10 @@ export default function App() {
   }, [mode, selectedQuake, fl.flights, selectedFlight, selectedShip, typhoon, safeIdx])
 
   const onLocateSelected = useCallback(() => {
-    const map = mapRef.current
     const t = locateTarget
-    if (!map || !t?.coord) return
-    map.flyTo({
-      center: t.coord,
-      zoom: Math.max(map.getZoom(), 6),
-      duration: flyDuration(800, reduceMotionRef.current),
-    })
-  }, [locateTarget])
+    if (!t?.coord) return
+    requestMapFocus({ mode, coord: t.coord })
+  }, [locateTarget, mode, requestMapFocus])
 
   // 模拟速度同步
   useEffect(() => {
@@ -638,8 +742,11 @@ export default function App() {
         onClick: (info) => info.object && onSelectShip(info.object),
       })
     }
-    return buildTyphoonLayers({ typhoon, timeIdx: safeIdx, agencies, onClickPoint: onClickTrackPoint })
-  }, [mode, quakes, quakeParams.colorBy, quakeParams.heatmap, typhoon, safeIdx, agencies, onSelectQuake, onClickTrackPoint, fl.flights, fl.trails, fl.trailsVersion, selectedFlight, flightInfo, flightCenter, onSelectFlight, ship.ships, selectedShip, shipColorBy, visibleTypes, visibleCountries, onSelectShip])
+    return buildTyphoonLayers({
+      typhoon, timeIdx: safeIdx, agencies,
+      onClickPoint: onClickTrackPoint, onClickForecast: onClickForecastPoint,
+    })
+  }, [mode, quakes, quakeParams.colorBy, quakeParams.heatmap, typhoon, safeIdx, agencies, onSelectQuake, onClickTrackPoint, onClickForecastPoint, fl.flights, fl.trails, fl.trailsVersion, selectedFlight, flightInfo, flightCenter, onSelectFlight, ship.ships, selectedShip, shipColorBy, visibleTypes, visibleCountries, onSelectShip])
 
   // 脉冲动画源
   const pulseSource = useMemo(() => {
@@ -744,6 +851,7 @@ export default function App() {
       open={panelOpen}
       onToggle={togglePanel}
       onRetry={onRefresh}
+      revealKey={revealToken}
     />
   ) : mode === 'quake' ? (
     <QuakePanel
@@ -754,6 +862,7 @@ export default function App() {
       open={panelOpen}
       onToggle={togglePanel}
       onRetry={onRefresh}
+      revealKey={revealToken}
     />
   ) : mode === 'flight' ? (
     <FlightPanel
@@ -764,6 +873,7 @@ export default function App() {
       open={panelOpen}
       onToggle={togglePanel}
       onRetry={onRefresh}
+      revealKey={revealToken}
     />
   ) : isShip ? (
     <ShipPanel
@@ -778,6 +888,7 @@ export default function App() {
       open={panelOpen}
       onToggle={togglePanel}
       onRetry={onRefresh}
+      revealKey={revealToken}
     />
   ) : (
     <TyphoonPanel
@@ -790,6 +901,7 @@ export default function App() {
       open={panelOpen}
       onToggle={togglePanel}
       onRetry={onRefresh}
+      revealKey={revealToken}
     />
   )
 
@@ -882,6 +994,7 @@ export default function App() {
             orbitPath={orbitPath}
             showFootprint={showFootprint}
             onClick={onSelectSat}
+            focusNonce={satFocusNonce}
           />
         )}
         {!isSatellite && (

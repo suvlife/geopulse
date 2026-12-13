@@ -1,7 +1,10 @@
 import { useEffect, useRef } from 'react'
-import { Deck } from '@deck.gl/core'
+import { Deck, FlyToInterpolator } from '@deck.gl/core'
 import { getGlobeView, buildSatelliteLayers, resetSatelliteLayerCache } from '../layers/satelliteLayers.js'
 import { createFrameGate } from '../layers/frameGate.js'
+import { FOCUS_FLY_MS, planGlobeFocus } from '../layers/selectFocus.js'
+import { flyDuration } from '../utils/interaction.js'
+import { usePrefersReducedMotion } from './ui/hooks.js'
 
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => (
   { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]
@@ -24,9 +27,24 @@ function getTooltip({ object }) {
   }
 }
 
+// 读取地球当前视角（GlobeView 的 viewState 按 viewId 嵌套在 globe 下）
+function readGlobeViewState(deck) {
+  const vs = deck?.viewState || {}
+  const cam = vs.globe || vs
+  const num = (v, d) => (Number.isFinite(v) ? v : d)
+  return {
+    longitude: num(cam.longitude, 0),
+    latitude: num(cam.latitude, 0),
+    zoom: num(cam.zoom, 1.8),
+    pitch: num(cam.pitch, 10),
+    minZoom: num(cam.minZoom, 0.3),
+    maxZoom: num(cam.maxZoom, 12),
+  }
+}
+
 export default function SatelliteGlobe({
   positionsRef, frameRef, visibleGroupsRef,
-  selected, orbitPath, showFootprint, onClick,
+  selected, orbitPath, showFootprint, onClick, focusNonce = null,
 }) {
   const canvasRef = useRef(null)
   const deckRef = useRef(null)
@@ -35,10 +53,15 @@ export default function SatelliteGlobe({
   const selectedRef = useRef(selected)
   const orbitPathRef = useRef(orbitPath)
   const footprintRef = useRef(showFootprint)
+  // 用户正在拖动 / 缩放地球时不抢镜头：手势结束后再转过去
+  const gestureRef = useRef({ active: false, at: 0 })
+  const reduceMotion = usePrefersReducedMotion()
+  const reduceMotionRef = useRef(reduceMotion)
   onClickRef.current = onClick
   selectedRef.current = selected
   orbitPathRef.current = orbitPath
   footprintRef.current = showFootprint
+  reduceMotionRef.current = reduceMotion
 
   // 初始化 DeckGL。
   // onClick 走 ref:它若进入依赖数组,每次回调身份变化都会 finalize 整个 WebGL 上下文
@@ -60,8 +83,18 @@ export default function SatelliteGlobe({
       controller: true,
       layers: [],
       getTooltip,
+      // 卫星点最小只有 1.5px 且每秒在动，deck 默认 pickingRadius=0 时点击很容易点空
+      //（实测刚挂载后的 4 次点击有 2 次 onClick 拿到空对象，等于"点了没反应"）。
+      // 给 6px 的点选半径：点在目标附近就算点中。
+      pickingRadius: 6,
       parameters: { clearColor: [4, 7, 16, 1] },
       useDevicePixels: Math.min(2, typeof window === 'undefined' ? 1 : window.devicePixelRatio || 1),
+      onInteractionStateChange: (state) => {
+        gestureRef.current = {
+          active: !!(state?.isDragging || state?.isZooming),
+          at: Date.now(),
+        }
+      },
       onClick: (info) => {
         if (info.object?.lon != null) onClickRef.current?.(info.object)
       },
@@ -126,27 +159,49 @@ export default function SatelliteGlobe({
     }
   })
 
-  // 选中卫星 → 视角跟随:按轨道高度选缩放,让整个轨道椭圆可见
-  // (近视角下轨道大圆看起来像切线,必须拉远到全地球视角)
+  // 选中卫星 → 把地球转到以它为中心:按轨道高度选缩放,让整个轨道椭圆可见
+  // (近视角下轨道大圆看起来像切线,必须拉远到全地球视角)。
+  // 只在「选中动作」时触发(选中 id 或 focusNonce 变化),卫星自己移动不会带着镜头跑;
+  // 视角经 deck.gl FlyToInterpolator 平滑过渡,减少动态效果时直接跳到位。
+  // 依赖数组里只有 id / nonce:回调与选中对象都走 ref,不会让 Deck 重建(那会 finalize WebGL 上下文)。
   useEffect(() => {
     const deck = deckRef.current
-    if (!deck || !selected) return
-    const altKm = selected.alt / 1000
-    let zoom
-    if (altKm < 2000) zoom = 1.6       // LEO
-    else if (altKm < 30000) zoom = 1.0 // MEO
-    else zoom = 0.6                    // GEO
-    const cur = deck.viewState?.globe || deck.viewState || {}
-    deck.setProps({
-      initialViewState: {
-        ...cur,
-        longitude: selected.lon,
-        latitude: Math.max(-60, Math.min(60, selected.lat)),
-        zoom,
-        transitionDuration: 900,
-      },
-    })
-  }, [selected?.id])
+    const sat = selectedRef.current
+    if (!deck || !sat) return
+    const started = Date.now()
+    let timer = null
+    let cancelled = false
+    const fly = () => {
+      if (cancelled) return
+      const g = gestureRef.current
+      // 手势进行中先让用户操作;最多等 3 秒,超时仍会转过去(选中必须落到中心)
+      if (g.active && Date.now() - g.at < 1500 && Date.now() - started < 3000) {
+        timer = setTimeout(fly, 200)
+        return
+      }
+      const plan = planGlobeFocus({ lon: sat.lon, lat: sat.lat, alt: sat.alt })
+      if (!plan) return
+      deck.setProps({
+        initialViewState: {
+          ...readGlobeViewState(deck),
+          longitude: plan.longitude,
+          latitude: plan.latitude,
+          zoom: plan.zoom,
+          transitionDuration: flyDuration(FOCUS_FLY_MS, reduceMotionRef.current),
+          transitionInterpolator: new FlyToInterpolator({ speed: 1.2, curve: 1.4 }),
+          // deck 只在 initialViewState 与上一次不同(deepEqual)时才覆盖内部视角;
+          // 用户拖走后再点同一颗星时目标值可能完全相同,带一个只增不减的令牌强制重新应用。
+          // GlobeViewport / Controller 会忽略这个未知键。
+          focusToken: started,
+        },
+      })
+    }
+    fly()
+    return () => {
+      cancelled = true
+      if (timer) clearTimeout(timer)
+    }
+  }, [selected?.id, focusNonce])
 
   return (
     <canvas

@@ -1,12 +1,20 @@
-import { useRef } from 'react'
+import { useEffect, useRef } from 'react'
 import { MODES, modeIndex, panelToggleCopy } from '../../utils/interaction.js'
 import StateBlock from './StateBlock.jsx'
 import './gp-ui.css'
+
+// 选中后持续校正"详情必须在可视区"的时长：覆盖照片 / 航线等异步内容的到达，
+// 又不至于在用户已经开始浏览列表后还去动滚动条（用户一交互就立即停止）。
+const REVEAL_GUARD_MS = 6000
 
 /**
  * 面板外框：landmark + 标题 + 状态徽标 + 折叠开关 + 状态块。
  * - 折叠时只隐藏 body（保留 DOM 与输入状态），焦点若在 body 内会被移回开关；
  * - Escape 只在焦点位于面板内、且不在输入框时触发 onEscape（取消选中）。
+ * - revealKey 变化（一次明确的选中动作）时，把 body 里带 [data-gp-detail] 的详情区滚进可视区域：
+ *   面板自身就是滚动容器（桌面端 max-height + overflow-y:auto，移动端底部抽屉同理），
+ *   所以直接改 panel.scrollTop，不动焦点、不用平滑滚动，也不会连带滚动整页；
+ *   异步内容到达引起的布局变化会在短时间内继续校正，用户一旦自己滚动就立刻放手。
  */
 export default function PanelFrame({
   mode,
@@ -17,10 +25,12 @@ export default function PanelFrame({
   onToggle = null,
   onRetry = null,
   onEscape = null,
+  revealKey = null,
   className = '',
   children,
   footer = null,
 }) {
+  const sectionRef = useRef(null)
   const bodyRef = useRef(null)
   const toggleRef = useRef(null)
   // 标题 id 与面板 id 采用 SEO 组的锚点约定:面板是 #<mode> 的落点,标题是 <mode>-title
@@ -34,6 +44,55 @@ export default function PanelFrame({
   const isStale = status?.code === 'stale-error' || status?.code === 'stale-delay'
     || status?.code === 'snapshot' || status?.code === 'snapshot-updating'
   const isDegraded = status?.code === 'degraded'
+
+  // 选中后详情必须可见：面板展开后把详情区滚进面板的可视范围。
+  // 只在「选中动作」时触发（revealKey 变化），回放推进 / 轮询刷新不打扰用户。
+  useEffect(() => {
+    if (revealKey == null || !open) return
+    const section = sectionRef.current
+    const body = bodyRef.current
+    if (!section || !body) return
+    const GAP = 8
+    const reveal = () => {
+      const detail = body.querySelector?.('[data-gp-detail]')
+      if (!detail) return
+      const box = section.getBoundingClientRect?.()
+      const rect = detail.getBoundingClientRect?.()
+      if (!box || !rect || !(rect.height > 0)) return
+      if (rect.top >= box.top + GAP && rect.bottom <= box.bottom - GAP) return
+      section.scrollTop += rect.top - box.top - GAP
+    }
+    reveal()
+
+    // 详情里的照片 / 航线 / 错误提示是异步到的：卡片一变高，浏览器的滚动锚定就会把面板
+    // 滚过详情（实测选中航班后详情顶部被滚到面板上方约 100px，等于"点了看不到"）。
+    // 选中后的一小段时间内持续校正；用户一旦自己滚动 / 键盘操作就立刻放手，不跟用户抢。
+    let alive = true
+    let ro = null
+    let timer = null
+    const stop = () => {
+      if (!alive) return
+      alive = false
+      ro?.disconnect()
+      if (timer) clearTimeout(timer)
+      section.removeEventListener('wheel', stop)
+      section.removeEventListener('touchmove', stop)
+      section.removeEventListener('keydown', stop)
+      section.removeEventListener('pointerdown', stop)
+    }
+    if (typeof ResizeObserver !== 'undefined') {
+      ro = new ResizeObserver(() => { if (alive) reveal() })
+      ro.observe(body)
+      const detail = body.querySelector?.('[data-gp-detail]')
+      if (detail) ro.observe(detail)
+    }
+    timer = setTimeout(stop, REVEAL_GUARD_MS)
+    section.addEventListener('wheel', stop, { passive: true })
+    section.addEventListener('touchmove', stop, { passive: true })
+    section.addEventListener('keydown', stop)
+    section.addEventListener('pointerdown', stop)
+    return stop
+  }, [revealKey, open])
 
   const handleToggle = () => {
     // 折叠前把焦点移回开关，避免焦点随 body 一起从 tab 序消失
@@ -53,6 +112,7 @@ export default function PanelFrame({
 
   return (
     <section
+      ref={sectionRef}
       className={`panel gp-panel${open ? '' : ' gp-panel-collapsed'}${isStale ? ' is-stale' : ''}${isDegraded ? ' is-degraded' : ''}${className ? ` ${className}` : ''}`}
       id={mode}
       aria-labelledby={titleId}
