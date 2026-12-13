@@ -22,7 +22,8 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
+          # 最新 wrangler 要求 Node >= 22.19（v20 会被直接拒绝）
+          node-version: 22
       # worker/ 是零依赖纯 JS（只用 Cloudflare 运行时 API），不需要 npm ci
       - name: Install wrangler
         run: npm install -g wrangler@latest
