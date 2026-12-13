@@ -91,7 +91,12 @@ export default function SatellitePanel({
     ? (st.live ? 'live' : st.code === 'loading' ? 'loading' : st.code === 'error' ? 'failed' : tleExpired ? 'expired' : 'stale')
     : legacy
   const badgeText = badge(COPY.satellite.source, COPY.satellite.badge[state])
-  const panelStatus = { ...st, badge: badgeText, badgeClass: state === 'live' ? 'badge live' : state === 'failed' ? 'badge error' : 'badge demo' }
+  const panelStatus = {
+    ...st,
+    badge: badgeText,
+    badgeClass: state === 'live' ? 'badge live' : state === 'failed' ? 'badge error' : 'badge demo',
+    badgeTone: state === 'live' ? 'live' : state === 'failed' ? 'error' : state === 'loading' ? 'muted' : 'warn',
+  }
 
   return (
     <PanelFrame
@@ -234,24 +239,24 @@ export default function SatellitePanel({
           )}
 
           <div className="flight-detail-grid">
-            <div><i>经度</i>{selected.lon.toFixed(2)}°</div>
-            <div><i>纬度</i>{selected.lat.toFixed(2)}°</div>
-            <div><i>高度</i>{(selected.alt / 1000).toFixed(0)} km</div>
-            <div><i>NORAD ID</i>{selected.norad}</div>
-            <div><i>轨道速度</i>~{(Math.sqrt(398600 / (6371 + selected.alt / 1000)) * 3600).toFixed(0)} km/h</div>
-            <div><i>轨道类型</i><span style={{ color: orbitType?.color }}>{orbitType?.label}</span></div>
+            <div><i>经度</i><span className="gp-num">{selected.lon.toFixed(2)}°</span></div>
+            <div><i>纬度</i><span className="gp-num">{selected.lat.toFixed(2)}°</span></div>
+            <div><i>高度</i><span className="gp-num">{(selected.alt / 1000).toFixed(0)}</span> km</div>
+            <div><i>NORAD ID</i><span className="gp-num">{selected.norad}</span></div>
+            <div><i>轨道速度</i>~<span className="gp-num">{(Math.sqrt(398600 / (6371 + selected.alt / 1000)) * 3600).toFixed(0)}</span> km/h</div>
+            <div><i>轨道类型</i><span className="gp-num" style={{ color: orbitType?.color }}>{orbitType?.label}</span></div>
           </div>
 
           {cat && (
             <div className="satcat-box">
               <h3 className="section-title" style={{ margin: '10px 0 6px' }}>📋 档案（SATCAT）</h3>
               <div className="flight-detail-grid">
-                {cat.owner && <div><i>所属</i>{cat.owner}</div>}
-                {cat.launch && <div><i>发射日期</i>{cat.launch}</div>}
-                {cat.period && <div><i>轨道周期</i>{cat.period.toFixed(1)} min</div>}
-                {cat.inclination && <div><i>倾角</i>{cat.inclination.toFixed(1)}°</div>}
-                {cat.apogee && <div><i>远地点</i>{cat.apogee.toFixed(0)} km</div>}
-                {cat.perigee && <div><i>近地点</i>{cat.perigee.toFixed(0)} km</div>}
+                {cat.owner && <div><i>所属</i><span className="gp-num">{cat.owner}</span></div>}
+                {cat.launch && <div><i>发射日期</i><span className="gp-num">{cat.launch}</span></div>}
+                {cat.period && <div><i>轨道周期</i><span className="gp-num">{cat.period.toFixed(1)}</span> min</div>}
+                {cat.inclination && <div><i>倾角</i><span className="gp-num">{cat.inclination.toFixed(1)}°</span></div>}
+                {cat.apogee && <div><i>远地点</i><span className="gp-num">{cat.apogee.toFixed(0)}</span> km</div>}
+                {cat.perigee && <div><i>近地点</i><span className="gp-num">{cat.perigee.toFixed(0)}</span> km</div>}
               </div>
             </div>
           )}
@@ -288,9 +293,17 @@ export default function SatellitePanel({
             </div>
           </RowButton>
         ))}
-        {pending && !total && <div className="empty">{COPY.satellite.loading}</div>}
+        {pending && !total && (
+          <div className="empty gp-empty" data-state="loading">
+            <span className="gp-empty-art" aria-hidden="true" />
+            {COPY.satellite.loading}
+          </div>
+        )}
         {!pending && !filtered.length && (
-          <div className="empty">{query.trim() ? COPY.satellite.empty.noMatch : COPY.satellite.empty.list}</div>
+          <div className="empty gp-empty" data-state="empty">
+            <span className="gp-empty-art" aria-hidden="true" />
+            {query.trim() ? COPY.satellite.empty.noMatch : COPY.satellite.empty.list}
+          </div>
         )}
       </div>
 

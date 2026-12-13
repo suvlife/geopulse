@@ -60,7 +60,12 @@ export default function ShipPanel({
   const hasFilter = Boolean(query.trim()) || visibleCountries.size > 0
     || Object.values(visibleTypes).some((v) => v === false)
   const badgeText = mode === 'demo' ? COPY.ship.badge.demo : badge(COPY.ship.source, COPY.ship.badge[mode])
-  const panelStatus = { ...st, badge: badgeText, badgeClass: mode === 'live' ? 'badge live' : 'badge demo' }
+  const panelStatus = {
+    ...st,
+    badge: badgeText,
+    badgeClass: mode === 'live' ? 'badge live' : 'badge demo',
+    badgeTone: mode === 'live' ? 'live' : mode === 'demo' ? 'demo' : 'muted',
+  }
 
   const rows = filtered.slice(0, LIST_LIMIT)
   const countText = resultCountCopy({
@@ -128,8 +133,8 @@ export default function ShipPanel({
             label={`${l}（${stats.byType[k] || 0} 艘）`}
             onClick={() => setVisibleTypes((v) => ({ ...v, [k]: v[k] === false }))}
           >
-            <span className="flight-dot" style={{ background: `rgb(${SHIP_TYPE_COLORS[k].join(',')})`, display: 'inline-block', marginRight: 4 }} />
-            {l} <span className="section-sub">{stats.byType[k] || 0}</span>
+            <span className="flight-dot" style={{ background: `rgb(${SHIP_TYPE_COLORS[k].join(',')})` }} />
+            {l} <span className="group-count">{stats.byType[k] || 0}</span>
           </ToggleChip>
         ))}
       </div>
@@ -199,15 +204,15 @@ export default function ShipPanel({
             )}
           </div>
           <div className="flight-detail-grid">
-            <div><i>MMSI</i>{selected.mmsi}</div>
-            <div><i>IMO</i>{selected.imo || '—'}</div>
-            <div><i>国籍</i>{selected.country}</div>
-            <div><i>航速</i>{selected.speedKnots != null ? `${selected.speedKnots.toFixed(1)} 节` : '—'}</div>
-            <div><i>航向</i>{selected.bearing != null ? `${Math.round(selected.bearing)}°` : '—'}</div>
-            <div><i>目的港</i>{selected.dest || '—'}</div>
-            <div><i>载重吨</i>{selected.dwt ? Math.round(selected.dwt).toLocaleString() : '—'}</div>
-            <div><i>船长</i>{selected.length ? Math.round(selected.length) : '—'} m</div>
-            <div><i>位置</i>{selected.coord?.[1]?.toFixed(2)}°, {selected.coord?.[0]?.toFixed(2)}°</div>
+            <div><i>MMSI</i><span className="gp-num">{selected.mmsi}</span></div>
+            <div><i>IMO</i><span className="gp-num">{selected.imo || '—'}</span></div>
+            <div><i>国籍</i><span className="gp-num">{selected.country}</span></div>
+            <div><i>航速</i><span className="gp-num">{selected.speedKnots != null ? `${selected.speedKnots.toFixed(1)} 节` : '—'}</span></div>
+            <div><i>航向</i><span className="gp-num">{selected.bearing != null ? `${Math.round(selected.bearing)}°` : '—'}</span></div>
+            <div><i>目的港</i><span className="gp-num">{selected.dest || '—'}</span></div>
+            <div><i>载重吨</i><span className="gp-num">{selected.dwt ? Math.round(selected.dwt).toLocaleString() : '—'}</span></div>
+            <div><i>船长</i><span className="gp-num">{selected.length ? Math.round(selected.length) : '—'}</span> m</div>
+            <div><i>位置</i><span className="gp-num">{selected.coord?.[1]?.toFixed(2)}°, {selected.coord?.[0]?.toFixed(2)}°</span></div>
           </div>
         </div>
       ) : (
@@ -235,9 +240,17 @@ export default function ShipPanel({
             </div>
           </RowButton>
         ))}
-        {pending && <div className="empty">{COPY.ship.loading}</div>}
+        {pending && (
+          <div className="empty gp-empty" data-state="loading">
+            <span className="gp-empty-art" aria-hidden="true" />
+            {COPY.ship.loading}
+          </div>
+        )}
         {!pending && !filtered.length && (
-          <div className="empty">{hasFilter ? COPY.ship.empty.noMatch : COPY.ship.empty.list}</div>
+          <div className="empty gp-empty" data-state="empty">
+            <span className="gp-empty-art" aria-hidden="true" />
+            {hasFilter ? COPY.ship.empty.noMatch : COPY.ship.empty.list}
+          </div>
         )}
       </div>
 

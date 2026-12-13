@@ -3,6 +3,7 @@ import { createRoot } from 'react-dom/client'
 import 'maplibre-gl/dist/maplibre-gl.css'
 import './styles/tokens.css'   // 设计令牌（--gp-*）：必须先于 styles.css，颜色与尺度只有这一处定义
 import './styles.css'
+import './components/panels.css'   // 面板层视觉重构：同特异度时覆盖 styles.css，不重设 .panel 背景与毛玻璃
 import './styles/motion.css'   // 减少动态效果 / 减少透明度：最后加载，优先级高于 styles.css
 import App from './App.jsx'
 

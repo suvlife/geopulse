@@ -1,0 +1,224 @@
+/* ==========================================================================
+   GeoPulse · 面板层视觉重构（第二阶段）
+   --------------------------------------------------------------------------
+   约定
+     · 只覆盖表现层：DOM 结构、props 契约、事件与 aria 语义都不动；
+     · 色 / 间距 / 圆角 / 动效一律引用 tokens.css 的 --gp-*（模块识别色沿用 styles.css 的 --module*）；
+     · 状态不再靠类名组合分支，统一读 data-tone（live / demo / warn / error / muted）；
+     · 数值用 .gp-num（等宽 + tabular-nums），标签与文案保持无衬线，不整格切等宽；
+     · 本文件在 main.jsx 里紧随 styles.css 加载：同特异度时覆盖 styles.css；
+       motion.css 仍在最后加载，减少透明度 / 减少动态效果的全局开关照旧生效
+       （本文件不重设 .panel 的背景与毛玻璃）。
+   ========================================================================== */
+
+/* ── 1. 色调：徽标与状态块共用一套 data-tone ─────────────────────────── */
+[data-tone] { --tone: var(--gp-text-2); --tone-bg: var(--gp-surface-2); --tone-line: var(--gp-border); }
+[data-tone='live'] { --tone: var(--gp-ok); --tone-bg: rgba(61, 220, 132, 0.12); --tone-line: rgba(61, 220, 132, 0.42); }
+[data-tone='demo'],
+[data-tone='warn'] { --tone: var(--gp-warn); --tone-bg: rgba(255, 194, 71, 0.12); --tone-line: rgba(255, 194, 71, 0.45); }
+[data-tone='error'] { --tone: var(--gp-danger); --tone-bg: rgba(255, 123, 114, 0.12); --tone-line: rgba(255, 123, 114, 0.48); }
+
+/* 减少透明度：徽标与状态块的色底退回实色，只保留色调描边与文字（沿用 motion.css 的同一档开关） */
+@media (prefers-reduced-transparency: reduce) {
+  [data-tone] { --tone-bg: var(--gp-bg-elev); }
+}
+
+/* 徽标：形状 + 颜色双线索（实心点=实时，空心环=演示/降级，方块=失败） */
+.panel[data-tone] .gp-panel-head .badge { color: var(--tone); background: var(--tone-bg); border-color: var(--tone-line); }
+.panel[data-tone] .gp-panel-head .badge::before { background: transparent; box-shadow: inset 0 0 0 1.5px currentColor; }
+.panel[data-tone='live'] .gp-panel-head .badge::before { background: currentColor; box-shadow: none; }
+.panel[data-tone='error'] .gp-panel-head .badge::before { border-radius: 1px; background: currentColor; box-shadow: none; }
+
+/* ── 2. 抽屉把手（纯装饰）与标题区 ──────────────────────────────────── */
+.gp-sheet-handle { display: none; }
+
+@media (max-width: 860px) {
+  /* 绝对定位：不占流、不改收起态的固定高度，展开/收起的可点区域仍是标题行的开关 */
+  .gp-sheet-handle {
+    display: block;
+    position: absolute;
+    top: 6px;
+    left: 50%;
+    width: 36px;
+    height: 4px;
+    margin-left: -18px;
+    border-radius: 999px;
+    background: var(--gp-border-strong);
+  }
+
+  /* 只在非触屏窄窗口加大命中区；触屏的 44px 由 styles.css 的 pointer:coarse 档决定 */
+  .gp-panel-toggle { padding: 0 var(--gp-space-3); }
+}
+
+@media (max-width: 860px) and (pointer: fine) {
+  .gp-panel-toggle { min-height: 36px; }
+}
+
+.gp-panel-toggle:active { transform: translateY(1px); }
+
+/* ── 3. 状态块：图标槽位，error / warn / live 不只靠颜色与左边框 ─────── */
+.gp-state { display: flex; align-items: flex-start; gap: var(--gp-space-2); }
+.gp-state[data-tone] { border-color: var(--tone-line); border-left-color: var(--tone); background: var(--tone-bg); }
+.gp-state-text { flex: 1 1 auto; min-width: 0; }
+
+.gp-state-icon {
+  position: relative;
+  flex: 0 0 auto;
+  width: 16px;
+  height: 16px;
+  margin-top: 2px;
+  border: 1.5px solid var(--tone);
+  border-radius: 50%;
+  color: var(--tone);
+}
+
+.gp-state-icon::after {
+  content: "";
+  position: absolute;
+  inset: 4px;
+  border-radius: inherit;
+  background: currentColor;
+}
+
+.gp-state[data-tone='error'] .gp-state-icon { border-radius: 3px; }
+.gp-state[data-tone='demo'] .gp-state-icon,
+.gp-state[data-tone='warn'] .gp-state-icon { border-radius: 3px; transform: rotate(45deg); }
+.gp-state[data-tone='muted'] .gp-state-icon { border-style: dashed; }
+.gp-state[data-tone='muted'] .gp-state-icon::after { background: transparent; }
+
+/* ── 4. 指标卡：数值大、单位小、标签最弱 ────────────────────────────── */
+.stat-card {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: var(--gp-space-1);
+  padding: var(--gp-space-3);
+}
+
+.stat-value { line-height: 1.2; }
+.stat-label { margin-top: 0; font-size: var(--gp-fs-micro); letter-spacing: 0.02em; }
+
+/* ── 5. 详情卡：字段分组有呼吸感，键值对齐，数值等宽 ─────────────────── */
+.detail-card {
+  margin-top: var(--gp-space-4);
+  padding: var(--gp-space-4);
+  border-radius: var(--gp-radius-md);
+  box-shadow: var(--gp-shadow-sm);
+}
+
+.detail-head { gap: var(--gp-space-3); }
+.detail-place { font-size: var(--gp-fs-body); }
+
+.flight-detail-grid {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--gp-space-2);
+  margin-top: var(--gp-space-4);
+}
+
+.flight-detail-grid > div {
+  min-width: 0;
+  padding: var(--gp-space-2) var(--gp-space-3);
+  border-radius: var(--gp-radius-sm);
+  background: var(--gp-surface-2);
+  font-family: var(--gp-font-sans);
+}
+
+.flight-detail-grid i { font-size: var(--gp-fs-micro); letter-spacing: 0.04em; }
+
+.gp-num { font-family: var(--gp-font-mono); font-variant-numeric: tabular-nums; }
+
+/* ── 6. 列表行：悬停 / 选中 / 键盘聚焦三态，选中行有明确视觉锚点 ─────── */
+.gp-row-btn {
+  border-radius: var(--gp-radius-sm);
+  transition: background var(--gp-dur-fast) var(--gp-ease), border-color var(--gp-dur-fast) var(--gp-ease);
+}
+
+.gp-row-btn[aria-current='true'] {
+  background: var(--module-soft);
+  border-color: var(--module-line);
+  box-shadow: inset 3px 0 0 var(--module);
+}
+
+.gp-row-btn:focus-visible { outline: 2px solid var(--gp-accent); outline-offset: -2px; }
+
+/* ── 7. 筛选 chip 体系：选中态明确，计数右对齐 ──────────────────────── */
+.gp-chip {
+  min-width: 0;
+  max-width: 100%;
+  padding: 0 var(--gp-space-3);
+  gap: var(--gp-space-2);
+  border-radius: var(--gp-radius-sm);
+}
+
+.gp-chip[aria-pressed='true'] {
+  color: var(--gp-text);
+  background: var(--gp-surface-3);
+  border-color: var(--c, var(--module-line));
+  border-style: solid;
+}
+
+.gp-chip[aria-pressed='false'] { color: var(--gp-text-3); border-style: dashed; }
+.gp-chip[aria-pressed='false'] :is(.group-dot, .agency-dot, .flight-dot) { opacity: 0.4; }
+.gp-chip .group-count { min-width: 3ch; text-align: right; }
+
+/* ── 8. 搜索框：清除按钮与输入框右内边距由同一个变量联动 ─────────────── */
+.gp-search { --gp-clear-w: 28px; }
+.gp-search .search-input[type='text'] { padding-right: calc(var(--gp-clear-w) + var(--gp-space-2)); }
+.gp-search .gp-search-clear { right: var(--gp-space-1); width: var(--gp-clear-w); height: var(--gp-clear-w); }
+
+@media (pointer: coarse) {
+  .gp-search { --gp-clear-w: 44px; }
+}
+
+/* ── 9. 空态 / 加载态：统一插画位（纯 CSS），加载态用骨架而不是文字闪烁 ── */
+.gp-empty { display: flex; flex-direction: column; align-items: center; gap: var(--gp-space-2); }
+
+.gp-empty-art {
+  position: relative;
+  width: 28px;
+  height: 28px;
+  border: 1.5px dashed var(--gp-border-strong);
+  border-radius: 50%;
+}
+
+.gp-empty-art::after {
+  content: "";
+  position: absolute;
+  inset: 7px;
+  border: 1.5px solid var(--gp-text-3);
+  border-radius: 50%;
+  opacity: 0.55;
+}
+
+.gp-empty[data-state='loading'] { color: var(--gp-text-3); font-size: var(--gp-fs-label); }
+
+.gp-empty[data-state='loading'] .gp-empty-art,
+.gp-empty[data-state='loading'] .gp-empty-art::before,
+.gp-empty[data-state='loading'] .gp-empty-art::after {
+  position: static;
+  display: block;
+  height: 10px;
+  border: 0;
+  border-radius: var(--gp-radius-sm);
+  background: var(--gp-surface-3);
+  opacity: 1;
+}
+
+.gp-empty[data-state='loading'] .gp-empty-art { width: 100%; }
+.gp-empty[data-state='loading'] .gp-empty-art::before { content: ""; width: 82%; margin-top: 6px; }
+.gp-empty[data-state='loading'] .gp-empty-art::after { content: ""; width: 64%; margin-top: 6px; }
+
+/* ── 10. 节奏：标题区 → 状态区 → 指标区 → 控件区 → 详情区 → 列表区 ───── */
+.gp-panel-body > .gp-hint { margin-top: var(--gp-space-4); }
+
+.gp-panel-body > .list-title {
+  margin-top: var(--gp-space-5);
+  padding-top: var(--gp-space-4);
+  border-top: 1px solid var(--gp-border);
+}
+
+/* ── 11. 响应式：窄屏收紧内边距，抽屉内不横向溢出 ───────────────────── */
+@media (max-width: 420px) {
+  .detail-card { padding: var(--gp-space-3); }
+  .stat-card { padding: var(--gp-space-2) var(--gp-space-3); }
+}

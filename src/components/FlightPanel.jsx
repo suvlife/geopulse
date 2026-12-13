@@ -48,7 +48,12 @@ export default function FlightPanel({
   const pending = loading || (!updatedAt && !error && !flights.length)
   const contentState = loading && !flights.length ? 'loading' : error && !flights.length ? 'failed' : 'live'
   const badgeText = badge(contentState === 'live' ? source || COPY.flight.source : COPY.flight.source, COPY.flight.badge[contentState])
-  const panelStatus = { ...st, badge: badgeText, badgeClass: contentState === 'live' ? 'badge live' : contentState === 'failed' ? 'badge error' : 'badge demo' }
+  const panelStatus = {
+    ...st,
+    badge: badgeText,
+    badgeClass: contentState === 'live' ? 'badge live' : contentState === 'failed' ? 'badge error' : 'badge demo',
+    badgeTone: contentState === 'live' ? 'live' : contentState === 'failed' ? 'error' : 'muted',
+  }
 
   const rows = filtered.slice(0, LIST_LIMIT)
   const countText = resultCountCopy({
@@ -170,12 +175,12 @@ export default function FlightPanel({
 
           {sel.emergency && <div className="error-tip" style={{ marginTop: 8 }}>⚠️ {COPY.flight.emergency.label}：{emergencyLabel(sel.emergency)}</div>}
           <div className="flight-detail-grid">
-            <div><i>高度</i>{sel.onGround ? '地面' : sel.altM != null ? `${sel.altM} m` : '—'}</div>
-            <div><i>地速</i>{sel.speedKmh != null ? `${sel.speedKmh} km/h` : '—'}</div>
-            <div><i>航向</i>{sel.track != null ? `${Math.round(sel.track)}°` : '—'}</div>
-            <div><i>垂直速率</i>{sel.vrateMs != null ? `${sel.vrateMs > 0 ? '↑' : sel.vrateMs < 0 ? '↓' : ''}${Math.abs(sel.vrateMs)} m/s` : '—'}</div>
-            <div><i>应答机</i>{sel.squawk || '—'}</div>
-            <div><i>ICAO24</i>{sel.hex.toUpperCase()}</div>
+            <div><i>高度</i><span className="gp-num">{sel.onGround ? '地面' : sel.altM != null ? `${sel.altM} m` : '—'}</span></div>
+            <div><i>地速</i><span className="gp-num">{sel.speedKmh != null ? `${sel.speedKmh} km/h` : '—'}</span></div>
+            <div><i>航向</i><span className="gp-num">{sel.track != null ? `${Math.round(sel.track)}°` : '—'}</span></div>
+            <div><i>垂直速率</i><span className="gp-num">{sel.vrateMs != null ? `${sel.vrateMs > 0 ? '↑' : sel.vrateMs < 0 ? '↓' : ''}${Math.abs(sel.vrateMs)} m/s` : '—'}</span></div>
+            <div><i>应答机</i><span className="gp-num">{sel.squawk || '—'}</span></div>
+            <div><i>ICAO24</i><span className="gp-num">{sel.hex.toUpperCase()}</span></div>
           </div>
           <div className="detail-meta">位置更新：{timeAgo(sel.time, now)}</div>
         </div>
@@ -208,8 +213,18 @@ export default function FlightPanel({
             </div>
           </RowButton>
         ))}
-        {pending && !flights.length && <div className="empty">{COPY.flight.loading}</div>}
-        {!pending && !filtered.length && <div className="empty">{q ? COPY.flight.empty.noMatch : COPY.flight.empty.list}</div>}
+        {pending && !flights.length && (
+          <div className="empty gp-empty" data-state="loading">
+            <span className="gp-empty-art" aria-hidden="true" />
+            {COPY.flight.loading}
+          </div>
+        )}
+        {!pending && !filtered.length && (
+          <div className="empty gp-empty" data-state="empty">
+            <span className="gp-empty-art" aria-hidden="true" />
+            {q ? COPY.flight.empty.noMatch : COPY.flight.empty.list}
+          </div>
+        )}
       </div>
 
       <footer className="foot-note">
