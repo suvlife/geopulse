@@ -6,6 +6,18 @@
 #       /* 只放安全头,路径规则只放 Cache-Control,两者互不重叠。
 # 范围:_headers 只作用于本静态站的资源响应,不影响 Worker(geopulse-api.guofeng.me)。
 # 校验:node scripts/seo-report.mjs
+#
+# CSP 里的两个第三方主机,都是「边缘注入 / 上游真实返回」的既定事实,不是放宽:
+#   1) script-src 的 https://static.cloudflareinsights.com —— Cloudflare Web Analytics 在边缘注入的
+#      beacon.min.js(带 SRI + crossorigin=anonymous)。只放行这一个精确主机,不加 unsafe-inline / data: / *。
+#      实测:放行后 beacon 加载成功,其上报走同源 POST /cdn-cgi/rum,已由 connect-src 'self' 覆盖,
+#      不需要再为它加 connect-src。
+#   2) img-src 的 https://t.plnspttrs.net —— Worker /photo 返回的 planespotters 缩略图真实主机。
+#      注意它不是 planespotters.net 的子域,https://*.planespotters.net 匹配不到,漏放行会让航班照片全被拦。
+#      只放行实测到的主机;若上游将来换了主机,tests/csp-headers.test.js 的 fixture 与
+#      node scripts/csp-check.mjs --live 会报出来。
+# 未处理:Cloudflare Bot Management 的 JavaScript Detections(jsd)注入的内联引导脚本。它每次请求内容都不同
+#   (含 ray 与时间戳),无法用固定 hash 放行;而 'unsafe-inline' 是本项目红线。取舍见 README / 交付报告。
 
 /*
   Strict-Transport-Security: max-age=31536000; includeSubDomains
@@ -15,7 +27,7 @@
   Permissions-Policy: accelerometer=(), camera=(), geolocation=(), gyroscope=(), magnetometer=(), microphone=(), payment=(), usb=()
   Cross-Origin-Opener-Policy: same-origin
   X-XSS-Protection: 0
-  Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https://upload.wikimedia.org https://*.planespotters.net https://rt0.map.gtimg.com https://rt1.map.gtimg.com https://rt2.map.gtimg.com https://rt3.map.gtimg.com https://basemaps.cartocdn.com https://tiles.basemaps.cartocdn.com https://server.arcgisonline.com https://webrd01.is.autonavi.com https://webrd02.is.autonavi.com https://webrd03.is.autonavi.com https://webrd04.is.autonavi.com; font-src 'self'; connect-src 'self' data: https://data.istrongcloud.com https://geopulse-api.guofeng.me wss://geopulse-api.guofeng.me https://earthquake.usgs.gov https://api.adsbdb.com https://rt0.map.gtimg.com https://rt1.map.gtimg.com https://rt2.map.gtimg.com https://rt3.map.gtimg.com https://basemaps.cartocdn.com https://tiles.basemaps.cartocdn.com https://server.arcgisonline.com https://webrd01.is.autonavi.com https://webrd02.is.autonavi.com https://webrd03.is.autonavi.com https://webrd04.is.autonavi.com; worker-src 'self' blob:; manifest-src 'self'; object-src 'none'; frame-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'self'; upgrade-insecure-requests
+  Content-Security-Policy: default-src 'self'; script-src 'self' https://static.cloudflareinsights.com; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https://upload.wikimedia.org https://*.planespotters.net https://t.plnspttrs.net https://rt0.map.gtimg.com https://rt1.map.gtimg.com https://rt2.map.gtimg.com https://rt3.map.gtimg.com https://basemaps.cartocdn.com https://tiles.basemaps.cartocdn.com https://server.arcgisonline.com https://webrd01.is.autonavi.com https://webrd02.is.autonavi.com https://webrd03.is.autonavi.com https://webrd04.is.autonavi.com; font-src 'self'; connect-src 'self' data: https://data.istrongcloud.com https://geopulse-api.guofeng.me wss://geopulse-api.guofeng.me https://earthquake.usgs.gov https://api.adsbdb.com https://rt0.map.gtimg.com https://rt1.map.gtimg.com https://rt2.map.gtimg.com https://rt3.map.gtimg.com https://basemaps.cartocdn.com https://tiles.basemaps.cartocdn.com https://server.arcgisonline.com https://webrd01.is.autonavi.com https://webrd02.is.autonavi.com https://webrd03.is.autonavi.com https://webrd04.is.autonavi.com; worker-src 'self' blob:; manifest-src 'self'; object-src 'none'; frame-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'self'; upgrade-insecure-requests
 
 # 文档入口:每次访问都向边缘验证,发版后立刻拿到新的资源清单
 # 首页("/")与 "/index.html" 各写一条:文档未说明 /index.html 规则是否覆盖 "/",两条都写最稳妥
