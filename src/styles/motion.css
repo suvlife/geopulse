@@ -1,0 +1,50 @@
+/* ==========================================================================
+   GeoPulse · 动效与透明度的统一开关（必须在 main.jsx 里最后加载，优先级高于 styles.css）
+   --------------------------------------------------------------------------
+   约定
+     · 时长只用 --gp-dur-fast(120ms) / --gp-dur-base(200ms)，缓动只用 --gp-ease；
+     · 只动 background / color / border-color / box-shadow / transform / opacity，
+       不做尺寸与布局动画（面板开合由 JS 改 class，不做 JS 动画）；
+     · 用户一旦声明"减少动态效果"或"减少透明度"，下面两档必须整体生效：
+       装饰性循环动画关闭、毛玻璃关闭、半透明表面退回实色。
+   ========================================================================== */
+
+/* 减少动态效果：非必要动画全部停掉，状态变化改为瞬时（仍是可感知的颜色/描边变化） */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+
+  .pulse-dot { animation: none; }
+  .spinner { animation: none; border-top-color: var(--gp-accent); }
+  .refresh-btn:hover,
+  .play-btn:hover,
+  .gp-map-btn:active { transform: none; }
+}
+
+/* 减少透明度：毛玻璃与半透明表面全部退回实色，底图不再透过面板 */
+@media (prefers-reduced-transparency: reduce) {
+  .header,
+  .panel,
+  .legend,
+  .help-panel,
+  .gp-map-btn,
+  .map-loading,
+  .map-error {
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+
+  .header,
+  .panel,
+  .legend,
+  .help-panel,
+  .gp-map-btn,
+  .map-loading,
+  .map-error { background: var(--gp-bg-elev); }
+}

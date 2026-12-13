@@ -1,11 +1,11 @@
 /*
- * 语义化改造的安全网（交互/无障碍专家③ 所有）。
+ * 语义化改造的安全网（交互/无障碍专家③ 所有；视觉决策已全部移交 src/styles.css）。
  * 约定：
- * 1) 除 [hidden] 与 focus-visible 外，全部使用 :where()（特异度 0），
- *    styles.css 里任何规则都能覆盖，不会与视觉专家的改动打架；
+ * 1) 除 [hidden] 外全部使用 :where()（特异度 0），styles.css 里任何规则都能覆盖，
+ *    不会与视觉改动打架；本文件即使被整体删除，styles.css §15 的并入规则仍成立；
  * 2) 只做"去掉浏览器默认按钮样式 / 保证隐藏与焦点可见"这类功能必需项，
  *    不做配色、间距、字体等视觉决策；
- * 3) 视觉专家可整体删除本文件，把需要的规则并入 styles.css。
+ * 3) 颜色一律引用 --gp-* 令牌并带 fallback（令牌定义在 src/styles/tokens.css）。
  */
 
 /* hidden 属性必须真的隐藏（面板折叠、图例折叠都依赖它） */
@@ -26,74 +26,64 @@
 }
 :where(.gp-row-btn) { width: 100%; }
 
-/* 面板标题由 div 改成 h2，保持原有字号 */
+/* 面板标题由 div 改成 h2，保持原有字号与流式布局 */
 :where(.gp-panel-heading) { font: inherit; margin: 0; flex: 1 1 auto; min-width: 0; }
-:where(.gp-panel-toggle) { flex: 0 0 auto; margin-left: auto; padding: 4px 8px; font-size: 12px; }
+:where(.gp-panel-toggle) { flex: 0 0 auto; margin-left: auto; }
 :where(.gp-panel-collapsed .gp-panel-head) { margin-bottom: 0; }
 :where(.gp-source) { flex: 0 0 auto; }
 
-/* 可见焦点：styles.css 里 .search-input / .basemap-select 写了 outline:none，
-   这里用更高特异度补回键盘焦点环（视觉专家可覆盖） */
+/* 可见焦点：即使 styles.css 整体缺席，键盘焦点环也不能消失 */
 :where(.gp-focusable:focus-visible) {
-  outline: 2px solid var(--accent, #4da3ff); outline-offset: 2px;
+  outline: 2px solid var(--gp-accent, #5aa9ff); outline-offset: 2px;
 }
-.search-input.gp-focusable:focus-visible,
-.basemap-select.gp-focusable:focus-visible {
-  outline: 2px solid var(--accent, #4da3ff); outline-offset: 1px;
+:where(.search-input.gp-focusable:focus-visible, .basemap-select.gp-focusable:focus-visible) {
+  outline: 2px solid var(--gp-accent, #5aa9ff); outline-offset: 1px;
 }
 
 /* 跳转链接：聚焦时才出现 */
 :where(.gp-skip-link) {
   position: absolute; left: -9999px; top: 0; z-index: 100;
   padding: 8px 14px; border-radius: 0 0 8px 0;
-  background: var(--bg, #0a0e1a); color: var(--text, #e8ecf6);
+  background: var(--gp-bg-elev, #0b101e); color: var(--gp-text, #eef2fb);
 }
 :where(.gp-skip-link:focus) { left: 0; }
 
-/* 状态块：错误复用现有 .error-tip，其余给出最小可读样式 */
+/* 状态块 / 提示：只给最小可读版式，色与间距由 styles.css 决定 */
 :where(.gp-state) {
   margin-bottom: 12px; padding: 10px 12px; border-radius: 10px;
-  border: 1px solid rgba(255, 255, 255, 0.1);
-  background: rgba(255, 255, 255, 0.04); font-size: 12px;
+  border: 1px solid var(--gp-border, rgba(255, 255, 255, 0.11));
+  background: var(--gp-surface-2, rgba(255, 255, 255, 0.05)); font-size: 12px;
 }
-:where(.gp-state-warn) { border-color: rgba(255, 190, 60, 0.3); background: rgba(255, 190, 60, 0.08); }
 :where(.gp-state-title) { font-weight: 700; margin: 0 0 4px; }
-:where(.gp-state-detail) { margin: 0; color: var(--text-dim, #97a0b8); }
+:where(.gp-state-detail) { margin: 0; color: var(--gp-text-2, #b6c0d4); }
 :where(.gp-state-action) {
   margin-top: 8px; padding: 6px 12px; border-radius: 8px;
-  border: 1px solid rgba(255, 255, 255, 0.16);
+  border: 1px solid var(--gp-border-strong, rgba(255, 255, 255, 0.24));
 }
-
-/* "暂未选中"提示 */
 :where(.gp-hint) {
   margin-top: 12px; padding: 8px 10px; border-radius: 9px;
-  border: 1px dashed rgba(255, 255, 255, 0.12);
-  font-size: 12px; color: var(--text-dim, #97a0b8);
+  border: 1px dashed var(--gp-border, rgba(255, 255, 255, 0.11));
+  font-size: 12px; color: var(--gp-text-3, #93a0b9);
 }
 
-/* 详情卡关闭按钮 */
+/* 详情卡关闭按钮 / 搜索框清除按钮 / 图例折叠按钮 */
 :where(.gp-detail-close) { margin-left: auto; min-width: 28px; min-height: 28px; }
-
-/* 搜索框 + 清除按钮 */
 :where(.gp-search) { position: relative; display: block; margin-bottom: 4px; }
 :where(.gp-search-clear) {
-  position: absolute; right: 6px; top: 50%; transform: translateY(-50%);
+  position: absolute; right: 4px; top: 50%; transform: translateY(-50%);
   width: 28px; height: 28px; border-radius: 50%;
 }
-.gp-search .search-input { padding-right: 36px; }
+:where(.gp-legend-toggle) { display: block; margin: 0 0 6px auto; font-size: 11px; }
 
-/* 地图控件簇：右上角，避开左下面板/图例与右下 MapLibre 控件 */
+/* 地图控件簇：避开左下面板/图例与右下 MapLibre 控件（定位细节由 styles.css 决定） */
 :where(.gp-map-controls) {
   position: absolute; top: 12px; right: 12px; z-index: 11;
   display: flex; flex-direction: column; gap: 8px;
 }
 :where(.gp-map-btn) {
   min-width: 44px; min-height: 44px; padding: 6px 10px;
-  border-radius: 10px; border: 1px solid rgba(255, 255, 255, 0.1);
-  background: rgba(15, 20, 36, 0.82); color: var(--text, #e8ecf6);
+  border-radius: 10px; border: 1px solid var(--gp-border, rgba(255, 255, 255, 0.11));
+  background: var(--gp-surface, rgba(11, 16, 30, 0.92)); color: var(--gp-text, #eef2fb);
   font-size: 12px; text-align: center;
 }
-:where(.gp-map-btn[aria-disabled='true']) { opacity: 0.55; cursor: not-allowed; }
-
-/* 图例折叠按钮 */
-:where(.gp-legend-toggle) { display: block; margin: 0 0 6px auto; font-size: 11px; }
+:where(.gp-map-btn[aria-disabled='true']) { cursor: not-allowed; }

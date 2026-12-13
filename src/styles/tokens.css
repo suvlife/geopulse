@@ -1,0 +1,78 @@
+/* ==========================================================================
+   GeoPulse · 设计令牌（唯一色源 / 其它样式文件只引用，不重复定义色值）
+   --------------------------------------------------------------------------
+   约定
+     · 本文件必须在 styles.css 之前加载（main.jsx 里 import 顺序即优先级）；
+     · 每个令牌都有值：并行分支写 var(--gp-accent, #5ad1ff) 这类带 fallback 的引用时，
+       拿到的永远是同一套色，不会因为加载顺序退化成浏览器默认值；
+     · 深色主题唯一（底图是暗色地图 / 3D 地球），不提供浅色档；
+     · 数值型令牌一律落在 4/8/12/16/24/32 的间距体系上；1/2/3px 只用于描边与发丝线。
+   ========================================================================== */
+
+:root {
+  color-scheme: dark;
+
+  /* ── 表面：由暗到亮的三级 ───────────────────────────────────────── */
+  --gp-bg: #060a14;                          /* 画布底色 */
+  --gp-bg-elev: #0b101e;                     /* 抬升实色（面板底、图例底、选项底） */
+  --gp-surface: rgba(11, 16, 30, 0.92);      /* 面板/浮层：半透明 + 细边框 */
+  --gp-surface-2: rgba(255, 255, 255, 0.05); /* 卡片/输入/轨道 */
+  --gp-surface-3: rgba(255, 255, 255, 0.1);  /* 悬停/抬升（附加令牌） */
+
+  /* ── 描边 ─────────────────────────────────────────────────────── */
+  --gp-border: rgba(255, 255, 255, 0.11);
+  --gp-border-strong: rgba(255, 255, 255, 0.24);
+
+  /* ── 文字：三级，正文 ≥4.5:1、次要 ≥3:1（含叠在亮底图上的最坏情况） ── */
+  --gp-text: #eef2fb;
+  --gp-text-2: #b6c0d4;
+  --gp-text-3: #93a0b9;
+
+  /* ── 强调与语义：一个冷色强调 + 一个暖色告警，语义色低饱和高可读 ──── */
+  --gp-accent: #5aa9ff;      /* 焦点环 / 链接 / 进度 */
+  --gp-accent-2: #8fc4ff;    /* 同一冷色的提亮档：悬停 / 次级强调 */
+  --gp-ok: #3ddc84;
+  --gp-warn: #ffc247;
+  --gp-danger: #ff7b72;
+
+  /* ── 圆角 ─────────────────────────────────────────────────────── */
+  --gp-radius-sm: 6px;
+  --gp-radius-md: 10px;
+  --gp-radius-lg: 14px;
+
+  /* ── 阴影：越小越贴地，面板用 lg ───────────────────────────────── */
+  --gp-shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.45);
+  --gp-shadow-md: 0 10px 28px -14px rgba(0, 0, 0, 0.75), 0 2px 10px rgba(0, 0, 0, 0.35);
+  --gp-shadow-lg: 0 28px 60px -28px rgba(0, 0, 0, 0.85), 0 6px 20px rgba(0, 0, 0, 0.4);
+
+  /* ── 间距 ─────────────────────────────────────────────────────── */
+  --gp-space-1: 4px;
+  --gp-space-2: 8px;
+  --gp-space-3: 12px;
+  --gp-space-4: 16px;
+  --gp-space-5: 24px;
+  --gp-space-6: 32px;
+
+  /* ── 字体：中文优先系统字体；等宽只给坐标/高度/航向这类数值 ─────── */
+  --gp-font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
+    "HarmonyOS Sans SC", "MiSans", "Noto Sans CJK SC", "Source Han Sans SC",
+    "Microsoft YaHei UI", "Microsoft YaHei", Roboto, "Helvetica Neue", Arial,
+    system-ui, sans-serif, "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji";
+  --gp-font-mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, "Cascadia Mono",
+    Consolas, "Liberation Mono", monospace;
+
+  /* ── 动效：统一时长与缓动（reduced-motion 在 motion.css 里统一关闭） ── */
+  --gp-dur-fast: 120ms;
+  --gp-dur-base: 200ms;
+  --gp-ease: cubic-bezier(0.2, 0.7, 0.3, 1);
+
+  /* ── 字阶（附加令牌）：标题 / 小标题 / 正文 / 标签 / 微标签 ────────── */
+  --gp-fs-title: 16px;
+  --gp-fs-sub: 13px;
+  --gp-fs-body: 14px;
+  --gp-fs-label: 12px;
+  --gp-fs-micro: 11px;
+  /* 数值字阶：指标卡 / 台风名这类"大数字"，压缩布局下退到 sm */
+  --gp-fs-display: 22px;
+  --gp-fs-display-sm: 18px;
+}
