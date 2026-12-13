@@ -912,8 +912,10 @@ export default function App() {
       <header className="header">
         <h1 className="brand">
           <span className="brand-logo" aria-hidden="true">{SITE.logo}</span>
-          <span className="brand-name">{SITE.name}</span>
-          <span className="brand-sub">{SITE.tagline}</span>
+          <span className="brand-text">
+            <span className="brand-name">{SITE.name}</span>
+            <span className="brand-sub">{SITE.tagline}</span>
+          </span>
         </h1>
         <nav className="tabs" role="tablist" aria-label="数据模块" aria-orientation="horizontal">
           {MODULES.map((m, i) => (
@@ -947,13 +949,17 @@ export default function App() {
               </select>
             </>
           )}
-          {/* 绿色脉冲点只在"实时"时出现，避免把旧数据/演示数据暗示成实时 */}
-          {status.tone === 'live' && <span className="pulse-dot" aria-hidden="true" />}
-          <span className={`updated${staleish ? ' is-stale' : ''}`}>{status.headline}</span>
+          {/* 状态指示：脉冲点 + 一句话状态同属一个整体，语义色只在状态异常时出现 */}
+          <span className="status">
+            {/* 绿色脉冲点只在"实时"时出现，避免把旧数据/演示数据暗示成实时 */}
+            {status.tone === 'live' && <span className="pulse-dot" aria-hidden="true" />}
+            <span className={`updated${staleish ? ' is-stale' : ''}`}>{status.headline}</span>
+          </span>
           <button
             type="button"
             className="refresh-btn gp-focusable"
             aria-label={`立即刷新${modeLabel}数据`}
+            title={`立即刷新${modeLabel}数据`}
             aria-disabled={busy || undefined}
             aria-busy={busy || undefined}
             onClick={onRefresh}
@@ -970,8 +976,18 @@ export default function App() {
         {/* 内容入口(导航信息):浮在地图右上角,不占顶栏宽度,窄屏顶栏不会溢出。
             地图控件(地图操作)另放在右边缘中部 / 移动端地图区左上角,两者分区不互相遮挡。 */}
         <div className="help-entries">
-          <a className="help-entry" href={guideHref('data-sources')} aria-label="数据来源与免责声明">
-            <span className="entry-icon" aria-hidden="true">📚</span>
+          <a
+            className="help-entry"
+            href={guideHref('data-sources')}
+            aria-label="数据来源与免责声明"
+            title="数据来源与免责声明"
+          >
+            <span className="entry-icon" aria-hidden="true">
+              <svg className="gp-icon" viewBox="0 0 16 16">
+                <path d="M2.5 3.5h11v9h-11z" />
+                <path d="M5 6.2h6M5 8.5h6M5 10.8h3.5" />
+              </svg>
+            </span>
             <span className="entry-text">数据来源</span>
           </a>
           <button
@@ -981,7 +997,13 @@ export default function App() {
             aria-label="打开当前模块的使用指南"
             title="打开当前模块的使用指南"
           >
-            <span className="entry-icon" aria-hidden="true">❓</span>
+            <span className="entry-icon" aria-hidden="true">
+              <svg className="gp-icon" viewBox="0 0 16 16">
+                <circle cx="8" cy="8" r="6.2" />
+                <path d="M6.3 6.3a1.75 1.75 0 1 1 2.5 1.6c-.5.3-.8.7-.8 1.3" />
+                <path d="M8 11.3v.1" />
+              </svg>
+            </span>
             <span className="entry-text">使用指南</span>
           </button>
         </div>

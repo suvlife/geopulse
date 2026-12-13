@@ -221,6 +221,8 @@ summary:focus-visible,
 
 .brand-logo { font-size: 18px; line-height: 1; }
 
+.brand-text { display: flex; align-items: baseline; gap: var(--s-2); min-width: 0; }
+
 .brand-name {
   font-size: 18px;
   font-weight: 700;
@@ -254,6 +256,7 @@ summary:focus-visible,
 .tabs::-webkit-scrollbar { display: none; }
 
 .tab {
+  position: relative;
   flex: 0 0 auto;
   min-height: 34px;
   padding: 0 var(--s-3);
@@ -264,8 +267,14 @@ summary:focus-visible,
   font-size: var(--gp-fs-body);
   line-height: 1.2;
   white-space: nowrap;
+  /* 图标与文字之间只有一个空格:用 word-spacing 控制这段间距 */
+  word-spacing: 1px;
   transition: background var(--dur-1) var(--ease), color var(--dur-1) var(--ease);
 }
+
+/* 图标字号独立于文字:按钮内容是「emoji + 空格 + 模块名」的单个文本节点,
+   ::first-letter 命中 emoji,可以在不改 DOM 的前提下单独放大图标 */
+.tab::first-letter { font-size: 16px; }
 
 @media (hover: hover) and (pointer: fine) {
   .tab:hover { color: var(--text); background: var(--surface-3); }
@@ -273,13 +282,27 @@ summary:focus-visible,
 
 .tab:active { background: var(--surface-3); }
 
-/* 活动 tab:模块色实底 + 深墨,不靠透明度区分 */
+/* 活动 tab:模块色实底 + 深墨 + 深墨描边 + 抬升阴影 + 底部短横(位置线索),
+   不只靠背景色区分;forced-colors 下另有 outline 兜底 */
 .tab.active {
   color: var(--ink);
   background: var(--module);
-  border-color: transparent;
+  border-color: rgba(5, 8, 15, 0.5);
   font-weight: 600;
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.4), inset 0 1px 0 rgba(255, 255, 255, 0.28);
+  box-shadow: 0 2px 6px -2px rgba(0, 0, 0, 0.7), inset 0 1px 0 rgba(255, 255, 255, 0.3);
+}
+
+.tab.active::after {
+  content: '';
+  position: absolute;
+  left: 50%;
+  bottom: 3px;
+  width: 14px;
+  height: 2px;
+  margin-left: -7px;
+  border-radius: 2px;
+  background: var(--ink);
+  opacity: 0.45;
 }
 
 .header-right {
@@ -289,6 +312,15 @@ summary:focus-visible,
   flex: 0 0 auto;
   min-width: 0;
   margin-left: auto;
+}
+
+/* 状态指示:脉冲点与一句话状态是一个整体,与右侧控件留出更宽的间距 */
+.status {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--s-2);
+  min-width: 0;
+  margin-right: var(--s-1);
 }
 
 .pulse-dot {
@@ -369,6 +401,15 @@ summary:focus-visible,
 }
 
 .refresh-btn:active { background: var(--surface-3); }
+
+.refresh-btn[aria-disabled='true'] { color: var(--text-3); }
+
+/* 刷新进行中:accent 描边 + 强调色（瞬时状态变化,不做循环动画;进度由面板状态块给出）。
+   写在禁用态之后:刷新时两个属性同时为真,busy 的视觉优先 */
+.refresh-btn[aria-busy='true'] {
+  color: var(--accent);
+  border-color: var(--border-strong);
+}
 
 /* 地图区浮层:底图加载提示(.map-loading)与错误态(.map-error)共用同一套胶囊外观。
    两者都必须"容器不拦截地图点击/拖拽,内部可交互元素照常响应"。 */
@@ -477,22 +518,24 @@ summary:focus-visible,
   box-shadow: none;
 }
 
+/* 比例尺:与浮层同源的半透明底 + 等宽数字,贴边不抢视觉 */
 .map .maplibregl-ctrl-scale {
-  padding: 1px var(--s-1);
-  background: rgba(11, 16, 30, 0.86);
+  padding: 1px var(--s-2);
+  background: var(--surface-1);
   border-color: var(--text-3);
-  color: var(--text-2);
+  color: var(--text-3);
   font-size: var(--gp-fs-micro);
   font-variant-numeric: tabular-nums;
+  line-height: 1.4;
 }
 
 /* 署名是法律要求,不能为了"干净"压到看不清 */
 .map .maplibregl-ctrl-attrib,
 .map .maplibregl-ctrl-attrib.maplibregl-compact {
   padding: 2px var(--s-1);
-  background: rgba(11, 16, 30, 0.86);
+  background: var(--surface-1);
   border-radius: var(--r-1);
-  color: var(--text-2);
+  color: var(--text-3);
   font-size: var(--gp-fs-micro);
   line-height: 1.5;
 }
@@ -526,6 +569,8 @@ summary:focus-visible,
   text-decoration: underline;
   text-underline-offset: 2px;
 }
+
+.map .maplibregl-ctrl-attrib a:hover { color: var(--text); }
 
 .map .maplibregl-ctrl-attrib-button { background-color: transparent; filter: invert(1); }
 
@@ -1325,9 +1370,32 @@ input[type='range']:focus-visible { outline-offset: 3px; border-radius: var(--r-
   z-index: var(--z-legend);
 }
 
-.legend-title { margin-bottom: var(--s-2); font-size: var(--gp-fs-label); font-weight: 700; letter-spacing: 0.02em; color: var(--text); }
+/* 标题行:标题常驻(收起态也在,landmark 名称不会指向被隐藏的元素),右侧是折叠开关 */
+.legend-head {
+  display: flex;
+  align-items: center;
+  gap: var(--s-2);
+  margin-bottom: var(--s-2);
+}
+
+.legend-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  margin: 0;
+  font-size: var(--gp-fs-label);
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  color: var(--text);
+}
 
 .legend-items { display: flex; flex-wrap: wrap; gap: var(--s-1) var(--s-3); }
+
+/* 第二组条目(台风:预报机构)与第一组之间用发丝线分开,两组不混成一片 */
+.legend-items + .legend-items {
+  margin-top: var(--s-2);
+  padding-top: var(--s-2);
+  border-top: 1px solid var(--border);
+}
 
 .legend-item {
   display: inline-flex;
@@ -1348,36 +1416,43 @@ input[type='range']:focus-visible { outline-offset: 3px; border-radius: var(--r-
 
 .legend-item i.dash { width: 14px; height: 3px; border-radius: 2px; }
 
-.legend-note { margin-top: var(--s-2); font-size: var(--gp-fs-micro); line-height: 1.5; color: var(--text-3); }
+/* 数值型标签(M<3 / 3km / 300+)用等宽数字,色块与文字的列宽才稳定 */
+.legend-label { font-variant-numeric: tabular-nums; }
 
-.legend-collapsed {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--s-1);
-  min-height: 36px;
-  padding: 0 var(--s-3);
-  border-radius: var(--r-pill);
-  color: var(--text);
-  font-size: var(--gp-fs-sub);
-  cursor: pointer;
+.legend-note {
+  margin-top: var(--s-2);
+  padding-top: var(--s-2);
+  border-top: 1px solid var(--border);
+  font-size: var(--gp-fs-micro);
+  line-height: 1.5;
+  color: var(--text-3);
 }
 
-/* 收起态:图例只剩一个展开按钮,收成胶囊(承接 .legend-collapsed 的观感) */
+/* 收起态:整块收成一枚胶囊,只留标题与展开开关 */
 .legend[data-collapsed="true"] {
   display: inline-flex;
   align-items: center;
-  padding: 0;
+  padding: 0 var(--s-1) 0 var(--s-3);
   border-radius: var(--r-pill);
 }
 
+.legend[data-collapsed="true"] .legend-head { margin-bottom: 0; }
+
 .legend[data-collapsed="true"] .gp-legend-toggle {
   margin: 0;
-  min-height: 36px;
-  padding: 0 var(--s-3);
   border: 0;
   background: transparent;
   color: var(--text);
-  font-size: var(--gp-fs-sub);
+}
+
+.legend[data-collapsed="true"] .gp-legend-chevron { transform: rotate(180deg); }
+
+/* 展开态:条目淡入一次(切换模块时正文重挂载);reduced-motion 下由 motion.css 关闭 */
+.legend-body { animation: gp-legend-in var(--gp-dur-base) var(--gp-ease); }
+
+@keyframes gp-legend-in {
+  from { opacity: 0; transform: translateY(2px); }
+  to { opacity: 1; transform: none; }
 }
 
 /* ── 12. 状态 ────────────────────────────────────────────────────── */
@@ -1409,7 +1484,12 @@ input[type='range']:focus-visible { outline-offset: 3px; border-radius: var(--r-
 /* 手机/小平板:面板转为底部面板。860px 这个断点与 App.jsx 的 fitBounds 判定一致,不要改 */
 @media (max-width: 860px) {
   /* 左上角地图控件行(横排,高 44px)的占位:图例展开时必须让出这段高度,内容可滚动 */
-  :root { --map-ctrl-reserve: 72px; }
+  :root {
+    --map-ctrl-reserve: 72px;
+    /* 右下角 MapLibre 控件栈(比例尺 + 缩放 + 署名)上移到面板之上后,署名那一条占掉面板上方约 48px;
+       图例必须整条让出,否则收起态胶囊会压住署名(署名是法律要求,不能被遮住) */
+    --attrib-band: 48px;
+  }
 
   .header { gap: var(--s-2); }
   .updated { display: none; }
@@ -1435,11 +1515,11 @@ input[type='range']:focus-visible { outline-offset: 3px; border-radius: var(--r-
 
   .legend {
     left: max(var(--s-3), var(--safe-l));
-    bottom: calc(var(--sheet-h) + var(--s-2));
+    bottom: calc(var(--sheet-h) + var(--attrib-band));
     /* 右侧必须让出 MapLibre 右下控件(实测约 69px 宽 + 间距),否则图例会盖住缩放按钮 */
     max-width: calc(100% - var(--s-3) - var(--safe-l) - var(--safe-r) - 80px);
     /* 展开也不吞掉整张地图:顶部还要让出左上角的地图控件行 */
-    max-height: calc(100% - var(--sheet-h) - var(--s-5) - var(--map-ctrl-reserve));
+    max-height: calc(100% - var(--sheet-h) - var(--attrib-band) - var(--map-ctrl-reserve));
     overflow-y: auto;
     overscroll-behavior: contain;
   }
@@ -1468,8 +1548,8 @@ input[type='range']:focus-visible { outline-offset: 3px; border-radius: var(--r-
   }
 
   .app[data-panel-open="false"] .legend {
-    bottom: calc(var(--sheet-collapsed-h) + var(--safe-b) + var(--s-2));
-    max-height: calc(100% - var(--sheet-collapsed-h) - var(--safe-b) - var(--s-5) - var(--map-ctrl-reserve));
+    bottom: calc(var(--sheet-collapsed-h) + var(--safe-b) + var(--attrib-band));
+    max-height: calc(100% - var(--sheet-collapsed-h) - var(--safe-b) - var(--attrib-band) - var(--map-ctrl-reserve));
   }
 }
 
@@ -1515,6 +1595,10 @@ input[type='range']:focus-visible { outline-offset: 3px; border-radius: var(--r-
   .header-right { gap: var(--s-2); }
   .list-title,
   .section-title { margin-top: var(--s-3); }
+
+  /* 地图控件在窄屏只留图标:两个文字按钮会占掉半张地图的可视宽度 */
+  .gp-map-btn-label { display: none; }
+  .gp-map-btn { width: 44px; padding: 0; }
 }
 
 @media (max-width: 420px) {
@@ -1852,6 +1936,7 @@ input[type='range']:focus-visible { outline-offset: 3px; border-radius: var(--r-
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  gap: var(--s-2);
   min-width: 44px;
   min-height: 44px;
   padding: 0 var(--s-3);
@@ -1869,8 +1954,27 @@ input[type='range']:focus-visible { outline-offset: 3px; border-radius: var(--r-
     transform var(--dur-1) var(--ease);
 }
 
+/* 内联图标:描边、尺寸统一在这里给,组件里只写 viewBox 与路径(省首屏体积,样式也只有一处) */
+.gp-icon {
+  flex: 0 0 auto;
+  width: 18px;
+  height: 18px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.6;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.gp-icon-sm { width: 14px; height: 14px; }
+
+.gp-map-btn .gp-icon { color: var(--text-2); }
+
+.gp-map-btn-label { white-space: nowrap; }
+
 @media (hover: hover) and (pointer: fine) {
   .gp-map-btn:hover { background: var(--surface-3); border-color: var(--border-strong); }
+  .gp-map-btn:hover .gp-icon { color: var(--text); }
 }
 
 .gp-map-btn:active { transform: translateY(1px); }
@@ -1883,6 +1987,8 @@ input[type='range']:focus-visible { outline-offset: 3px; border-radius: var(--r-
   box-shadow: none;
   cursor: not-allowed;
 }
+
+.gp-map-btn[aria-disabled='true'] .gp-icon { color: var(--text-3); }
 
 /* 列表行改成真实 button 后的默认外观复位(RowButton 未挂 gp-btn-reset) */
 .gp-row-btn {
@@ -1903,17 +2009,25 @@ input[type='range']:focus-visible { outline-offset: 3px; border-radius: var(--r-
 .gp-legend-toggle {
   display: inline-flex;
   align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  width: 28px;
   min-height: 28px;
-  margin: 0 0 var(--s-2) auto;
-  padding: 0 var(--s-2);
+  margin: 0 0 0 auto;
+  padding: 0;
   border: 1px solid var(--border);
   border-radius: var(--r-pill);
   background: var(--surface-2);
-  color: var(--text-2);
-  font-size: var(--gp-fs-label);
+  color: var(--text-3);
   transition: background var(--dur-1) var(--ease), color var(--dur-1) var(--ease),
     border-color var(--dur-1) var(--ease);
 }
+
+@media (hover: hover) and (pointer: fine) {
+  .gp-legend-toggle:hover { color: var(--text); background: var(--surface-3); border-color: var(--border-strong); }
+}
+
+.gp-legend-chevron { transition: transform var(--gp-dur-base) var(--gp-ease); }
 
 /* 跳转链接:平时移出视口,聚焦时滑入 */
 .gp-skip-link {
@@ -1943,6 +2057,8 @@ input[type='range']:focus-visible { outline-offset: 3px; border-radius: var(--r-
   .gp-search-clear,
   .gp-legend-toggle { min-height: 44px; }
 
+  .gp-legend-toggle { width: 44px; }
+
   .gp-detail-close,
   .gp-search-clear { width: 44px; height: 44px; }
 
@@ -1951,7 +2067,7 @@ input[type='range']:focus-visible { outline-offset: 3px; border-radius: var(--r-
 
 /* ── 使用指南 ─────────────────────── */
 .help-panel {
-  position: fixed; top: 0; right: 0; bottom: 0; width: min(420px, 100%);
+  position: fixed; top: 0; right: 0; bottom: 0; width: min(460px, 100%);
   z-index: 30; overflow-y: auto;
   background: var(--gp-surface);
   border-left: 1px solid var(--border);
@@ -1962,16 +2078,27 @@ input[type='range']:focus-visible { outline-offset: 3px; border-radius: var(--r-
   font-size: var(--gp-fs-sub); line-height: 1.7;
 }
 .help-panel:focus { outline: none; }
-.help-head { display: flex; align-items: flex-start; justify-content: space-between; gap: var(--s-3); margin-bottom: var(--s-3); }
-.help-title { font-size: var(--gp-fs-title); font-weight: 700; letter-spacing: 0.01em; }
+
+/* 标题行吸顶:正文滚到标题下方时被实色底挡住,不会和内容叠在一起 */
+.help-head {
+  position: sticky;
+  top: calc(var(--s-4) * -1);
+  z-index: 1;
+  display: flex; align-items: flex-start; justify-content: space-between; gap: var(--s-3);
+  margin: calc(var(--s-4) * -1) calc(var(--s-4) * -1) var(--s-3);
+  padding: var(--s-4) var(--s-4) var(--s-3);
+  background: var(--gp-bg-elev);
+  border-bottom: 1px solid var(--border);
+}
+.help-title { font-size: var(--gp-fs-title); font-weight: 700; letter-spacing: 0.01em; line-height: 1.4; }
 .help-close {
+  display: inline-flex; align-items: center; gap: var(--s-1);
   flex-shrink: 0; min-height: 32px; padding: 0 var(--s-3); font-size: var(--gp-fs-label); cursor: pointer;
   border: 1px solid var(--border); border-radius: var(--r-pill);
   background: var(--surface-2); color: var(--text-2);
   transition: background var(--dur-1) var(--ease), color var(--dur-1) var(--ease),
     border-color var(--dur-1) var(--ease);
 }
-
 @media (hover: hover) and (pointer: fine) {
   .help-close:hover { color: var(--text); background: var(--surface-3); border-color: var(--border-strong); }
 }
@@ -1992,17 +2119,48 @@ input[type='range']:focus-visible { outline-offset: 3px; border-radius: var(--r-
 .help-nav a[aria-current='page'] {
   color: var(--text); border-color: rgba(90, 169, 255, 0.5); background: rgba(90, 169, 255, 0.16);
 }
-.help-summary { color: var(--text); margin-bottom: var(--s-1); }
-.help-section { margin-top: var(--s-3); }
-.help-section h3 { font-size: var(--gp-fs-sub); font-weight: 700; margin-bottom: var(--s-1); color: var(--text); }
-.help-section ul { padding-left: 18px; }
-.help-section li { color: var(--text-2); margin-bottom: var(--s-1); }
+
+/* 摘要当作导语:正文字号 + 发丝线与正文分开,一眼能看出这是"这篇讲什么" */
+.help-summary {
+  color: var(--text);
+  font-size: var(--gp-fs-body);
+  line-height: 1.65;
+  padding-bottom: var(--s-3);
+  border-bottom: 1px solid var(--border);
+}
+
+.help-section { margin-top: var(--s-4); }
+.help-section h3 {
+  font-size: var(--gp-fs-sub); font-weight: 700; letter-spacing: 0.02em;
+  margin-bottom: var(--s-2); color: var(--text);
+}
+.help-section ul { padding-left: 1.15em; }
+.help-section li { color: var(--text-2); line-height: 1.65; margin-bottom: var(--s-2); }
+.help-section li::marker { color: var(--text-3); }
+
+/* 数值(带单位)单独一档:等宽数字 + 不换行,扫读时数值不会和单位断成两行 */
+.help-num { font-variant-numeric: tabular-nums; color: var(--text); white-space: nowrap; }
+
+/* 相关链接:整行可点,外链的 ↗ 靠右,内部链接只有文字 */
 .help-section .help-links { list-style: none; padding-left: 0; display: flex; flex-direction: column; gap: var(--s-1); }
-.help-links a { color: var(--gp-accent); text-decoration: none; }
-.help-links a:hover { text-decoration: underline; }
+.help-section .help-links li { margin-bottom: 0; }
+.help-links a {
+  display: flex; align-items: center; justify-content: space-between; gap: var(--s-2);
+  padding: var(--s-2) var(--s-3);
+  border: 1px solid var(--border); border-radius: var(--r-2);
+  background: var(--surface-2); color: var(--gp-accent); text-decoration: none;
+  transition: background var(--dur-1) var(--ease), border-color var(--dur-1) var(--ease);
+}
+.help-links a:hover { background: var(--surface-3); border-color: var(--border-strong); text-decoration: underline; text-underline-offset: 3px; }
+
+/* 来源明细:每条来源一张卡,字段名弱化、字段值正常,长段落才读得下去 */
 .help-section .source-list { list-style: none; padding-left: 0; display: flex; flex-direction: column; gap: var(--s-2); }
-.source-list b { display: block; color: var(--text); }
-.source-meta { display: block; }
+.help-section .source-list li { margin-bottom: 0; }
+.source-item { padding: var(--s-3); border: 1px solid var(--border); border-radius: var(--r-2); background: var(--surface-2); }
+.source-name { display: block; margin-bottom: var(--s-1); font-size: var(--gp-fs-sub); color: var(--text); }
+.source-meta { display: block; font-size: var(--gp-fs-label); line-height: 1.6; color: var(--text-2); }
+.source-meta + .source-meta { margin-top: 2px; }
+.source-key { color: var(--text-3); }
 
 @media (max-width: 860px) {
   .help-panel { width: 100%; border-left: none; }
