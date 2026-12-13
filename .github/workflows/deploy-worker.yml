@@ -1,0 +1,32 @@
+name: Deploy Worker (geopulse-api)
+
+# Worker 与 Pages 分开部署：Pages 只在 master 推送 / 定时重建时发静态站，
+# Worker 只在 worker/** 真的变了时才发，避免每次前端改动都重发边缘代码。
+on:
+  push:
+    branches: [master]
+    paths:
+      - 'worker/**'
+      - '.github/workflows/deploy-worker.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: worker-deploy
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      # worker/ 是零依赖纯 JS（只用 Cloudflare 运行时 API），不需要 npm ci
+      - name: Deploy geopulse-api
+        working-directory: worker
+        run: npx --yes wrangler@4 deploy
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
