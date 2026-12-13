@@ -1,7 +1,9 @@
 import React from 'react'
 import { createRoot } from 'react-dom/client'
 import 'maplibre-gl/dist/maplibre-gl.css'
+import './styles/tokens.css'   // 设计令牌（--gp-*）：必须先于 styles.css，颜色与尺度只有这一处定义
 import './styles.css'
+import './styles/motion.css'   // 减少动态效果 / 减少透明度：最后加载，优先级高于 styles.css
 import App from './App.jsx'
 
 class ErrorBoundary extends React.Component {
