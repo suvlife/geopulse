@@ -99,7 +99,7 @@ export const COPY = {
     },
     // 顶栏时间对卫星显示的是 TLE 纪元(星历时间),不是拉取时间
     timeLabel: '星历时间',
-    footnote: '数据源：CelesTrak NORAD GP（TLE，每 2h 刷新 / 构建快照，顶部显示星历时间）+ SATCAT 档案 · SGP4 本地推算，卫星逐帧连续运动 · 时间可加速至 1000× · 3D 地球可拖拽 / 缩放 / 旋转，点任意卫星查看照片与档案',
+    footnote: '数据源：CelesTrak NORAD GP（TLE，每 2h 刷新 / 构建快照；上游不可用时回退站点快照，顶部显示星历时间）+ SATCAT 档案 · SGP4 本地推算，卫星逐帧连续运动 · 时间可加速至 1000× · 3D 地球可拖拽 / 缩放 / 旋转，点任意卫星查看照片与档案',
   },
 
   ship: {

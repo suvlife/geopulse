@@ -24,6 +24,21 @@ const TLE_WARN_MS = TLE_POLICY.WARN_MS // 超过 24h 标记“非实时”
 const TLE_EXPIRE_MS = TLE_POLICY.EXPIRE_MS // 超过 7 天视为过期
 const MIN_RECORDS = 1000
 
+// Worker 刷新失败的退避状态跨页面持久化:否则每次进页面都会对着已死的上游再打一次 40s 的 502。
+// 只存 { at, fails } 两个数字;读写全部兜异常(隐私模式 / 配额耗尽时退回内存态)。
+const BACKOFF_KEY = 'geopulse:tle-worker-backoff'
+const backoffStorage = {
+  get() {
+    try { return globalThis.localStorage?.getItem(BACKOFF_KEY) ?? null } catch { return null }
+  },
+  set(value) {
+    try {
+      if (value && value.fails > 0) globalThis.localStorage?.setItem(BACKOFF_KEY, JSON.stringify(value))
+      else globalThis.localStorage?.removeItem(BACKOFF_KEY)
+    } catch { /* 存不进去不影响本轮加载 */ }
+  },
+}
+
 // 按名称归类(CelesTrak 命名规则)
 const NAME_RULES = [
   ['starlink', /^STARLINK/i],
@@ -264,12 +279,11 @@ export function useSatellites(enabled) {
               setTleStatus('loading')
             }
           },
-          // 已有数据时的刷新失败:保留旧数据并标记降级,不能覆盖成“加载失败”
+          // 已有数据时的刷新失败:保留旧数据并如实记“刷新失败”,不能覆盖成“加载失败”。
+          // 不再把整模块打成 degraded —— 数据是否可信由数据年龄决定,来源失败只是提示性备注。
           onRefreshFailed: (r) => {
             // 稳定原因码,中文由 copy.js / TLE_REASON_COPY 翻译
             setTleRefreshError(r.error || 'refresh-failed')
-            setDegraded(true)
-            setTleDegradedReasons((prev) => Array.from(new Set([...prev, 'refresh-failed'])))
           },
           onFatalError: (r) => {
             setError(r.error || 'tle-unavailable')
@@ -296,6 +310,7 @@ export function useSatellites(enabled) {
       urls: FULL_URLS,
       policy: TLE_POLICY,
       minRecords: MIN_RECORDS,
+      storage: backoffStorage,
     })
     loaderRef.current = loader
     runRef.current = (force) => runLoad(force)
@@ -484,8 +499,9 @@ export function useSatellites(enabled) {
     tleAge, tleWarn: tleAge != null && tleAge > TLE_WARN_MS, tleExpired: tleAge != null && tleAge > TLE_EXPIRE_MS,
     // 数据可靠性契约(新增):
     //   refreshing      后台刷新中(不阻塞、不清空现有数据)
-    //   stale           数据不新鲜(参考纪元 > 6h / > 7d)
-    //   degraded        存在可信度/可刷新性问题(时钟偏差、隔离记录、元数据不符、Worker 失败、刷新失败)
+    //   stale           数据不新鲜(参考纪元 > 24h 非实时 / > 7d 已过期)
+    //   degraded        存在"数据本身"的可信度问题(时钟偏差、参考纪元在未来、快照过期/过旧、元数据不符);
+    //                   来源刷新失败与离群记录隔离只作为提示性备注,不触发整模块降级
     //   clockSkewMs     数据比本机时钟超前的毫秒数(0 表示无偏差;数据落后属于 stale,不算偏差)
     //   tleStatus       idle | loading | fresh | stale | expired | empty | error
     //   tleSource       local | worker | null

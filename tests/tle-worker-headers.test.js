@@ -30,7 +30,7 @@ const makeLoader = (workerImpl) => {
 }
 
 describe('Worker 响应头 → 稳定原因码', () => {
-  it('stale 副本:必须标记 worker-stale-copy 且 degraded,即使纪元看起来新鲜也不得冒充实时', async () => {
+  it('stale 副本:必须如实标记来源备注,但数据是否实时只看星历年龄', async () => {
     const { loader } = makeLoader(async () => ({
       text: WORKER_FRESH, // 纪元新鲜,但这是上游失败后兜底的 stale 副本
       status: 200,
@@ -44,15 +44,25 @@ describe('Worker 响应头 → 稳定原因码', () => {
     const r = await loader.load()
     expect(r.ok).toBe(true)
     expect(r.source).toBe('worker')
-    expect(r.degraded).toBe(true)
     expect(r.degradedReasons).toContain('worker-stale-copy')
     expect(r.sourceNotes).toContain('worker-stale-copy')
     expect(r.sourceNotes).toContain('worker-upstream-timeout')
     expect(r.workerStaleAgeMs).toBe(123000)
     expect(r.workerCache).toBe('STALE')
-    // 语义上不得显示成实时
-    expect(r.status).toBe('fresh') // 纪元确实新鲜
-    expect(r.degraded).toBe(true) // 但整体判定必须是降级
+    // 数据本身在 24 小时实时口径内 → 不降级;来源备注如实说明"这是旧副本,不是新鲜回源"
+    expect(r.status).toBe('fresh')
+    expect(r.degraded).toBe(false)
+  })
+
+  it('备用上游(站点构建快照)必须如实标注来源,不得顶着主源的名字', async () => {
+    const { loader } = makeLoader(async () => ({
+      text: WORKER_FRESH,
+      status: 200,
+      headers: headersOf({ 'x-cache': 'STALE', 'x-stale': '1', 'x-upstream-name': 'snapshot' }),
+    }))
+    const r = await loader.load()
+    expect(r.sourceNotes).toContain('worker-source-snapshot')
+    expect(r.degraded).toBe(false)
   })
 
   it('边缘缓存命中:只记 note,不降级', async () => {
@@ -98,14 +108,15 @@ describe('Worker 响应头 → 稳定原因码', () => {
     const r = await loader.load()
     expect(r.source).toBe('local')
     expect(r.sourceNotes).toContain('worker-upstream-timeout')
-    expect(r.degraded).toBe(true)
+    // 来源失败不构成数据可信度降级:本地快照是否"非实时"由数据年龄决定
+    expect(r.degraded).toBe(false)
   })
 
   it('Worker 失败但响应没有 code:保持既有 worker-failed 原因码(向后兼容)', async () => {
     const { loader } = makeLoader(async () => { throw new Error('502 TimeoutError') })
     const r = await loader.load()
     expect(r.sourceNotes).toContain('worker-failed')
-    expect(r.degraded).toBe(true)
+    expect(r.degraded).toBe(false)
   })
 
   it('全部上游错误码都有稳定映射', async () => {

@@ -100,7 +100,7 @@ describe('meta 诚实性:上游不可用 + 快照过期', () => {
 })
 
 describe('meta 不变量', () => {
-  it('status=fresh 只可能来自真实新鲜数据(上游 ok 或跳过,且 ageMs ≤ FRESH_MS)', async () => {
+  it('status=fresh 只可能来自真实新鲜数据(上游 ok 或跳过,且 ageMs ≤ WARN_MS 实时口径)', async () => {
     // a) 真实抓取的新鲜数据
     const dirA = tmpDir()
     await runTleSnapshot({
@@ -110,7 +110,7 @@ describe('meta 不变量', () => {
     const metaA = readMeta(dirA)
     expect(metaA.status).toBe('fresh')
     expect(['ok', 'skipped']).toContain(metaA.upstream.outcome)
-    expect(metaA.ageMs).toBeLessThanOrEqual(POLICY.FRESH_MS)
+    expect(metaA.ageMs).toBeLessThanOrEqual(POLICY.WARN_MS)
     expect(metaA.source).toBe('celestrak')
     expect(readFileSync(join(dirA, 'active.tle'), 'utf8')).toBe(FRESH)
 
@@ -125,6 +125,21 @@ describe('meta 不变量', () => {
     expect(metaB.status).toBe('fresh')
     expect(metaB.upstream.outcome).toBe('skipped')
     expect(metaB.source).toBe('last-known-good')
+  })
+
+  it('6~24 小时的快照:meta 必须是 fresh(实时口径),不得写成 stale', async () => {
+    // CI 每 6 小时重建一次:快照年龄在 6h 上下抖动是常态,不能因此把整站标成"非实时"
+    const dir = tmpDir()
+    const tenHours = buildCatalog(bulkRecords({ count: 1200, baseMs: NOW - 10 * HOUR, spreadMs: 2 * HOUR }))
+    await runTleSnapshot({
+      now: () => NOW, outDir: dir, fs: nodeFs,
+      fetchImpl: async () => res(200, tenHours), log: silentLog, sleep: noSleep,
+    })
+    const meta = readMeta(dir)
+    expect(meta.status).toBe('fresh')
+    expect(meta.degraded).toBe(false)
+    expect(meta.ageMs).toBeGreaterThan(POLICY.FRESH_MS)
+    expect(meta.ageMs).toBeLessThanOrEqual(POLICY.WARN_MS)
   })
 
   it('source=celestrak 时 active.tle 必须确实等于上游内容', async () => {
@@ -191,7 +206,8 @@ describe('已提交 meta 与实际快照自洽(只读校验)', () => {
     // fresh 只能来自真实新鲜数据
     if (meta.status === 'fresh') {
       expect(['ok', 'skipped']).toContain(meta.upstream.outcome)
-      expect(meta.ageMs).toBeLessThanOrEqual(POLICY.FRESH_MS)
+      // fresh = 实时口径(≤ WARN_MS 24h),与前端徽标同一套阈值
+      expect(meta.ageMs).toBeLessThanOrEqual(POLICY.WARN_MS)
     }
     // 没有真正回源成功就不可能标成 celestrak
     if (meta.source === 'last-known-good') {

@@ -38,6 +38,11 @@ describe('tleStats: 纪元统计与分级', () => {
     expect(fresh.usable).toBe(true)
     expect(fresh.reasons).toEqual([])
 
+    // 6~24h:超过回源阈值(FRESH_MS)但仍在实时口径(WARN_MS)内 → 仍是 fresh
+    const between = stats.classifyTle({ summary: stats.summarizeEpochs([NOW - 8 * HOUR]), now: NOW })
+    expect(between.status).toBe('fresh')
+    expect(between.reasons).toEqual([])
+
     const stale = stats.classifyTle({ summary: stats.summarizeEpochs([NOW - 2 * DAY]), now: NOW })
     expect(stale.status).toBe('stale')
     expect(stale.usable).toBe(true)
@@ -55,6 +60,13 @@ describe('tleStats: 纪元统计与分级', () => {
     expect(skewed.usable).toBe(false)
     expect(skewed.reasons).toContain('clock-skew')
     expect(skewed.clockSkewMs).toBeGreaterThan(HOUR)
+  })
+
+  it('isLiveAge 是徽标口径的唯一判定:≤24h 实时,>24h 非实时', () => {
+    expect(stats.isLiveAge(0)).toBe(true)
+    expect(stats.isLiveAge(24 * HOUR)).toBe(true)
+    expect(stats.isLiveAge(24 * HOUR + 1)).toBe(false)
+    expect(stats.isLiveAge(Infinity)).toBe(false)
   })
 
   it('parseTleMeta 严格校验结构,不合格式直接丢弃(绝不把伪造元数据当实时)', () => {
@@ -77,7 +89,7 @@ describe('tleStats: 纪元统计与分级', () => {
 })
 
 describe('tleLoader: 竞态 / 卸载 / 降级 / 轮询', () => {
-  const makeLoader = (routes, { now = NOW, minRecords = 10 } = {}) => {
+  const makeLoader = (routes, { now = NOW, minRecords = 10, storage = null, clock = null, policy = TLE_POLICY } = {}) => {
     const calls = []
     const fetchText = async (url, opts = {}) => {
       calls.push({ url, opts })
@@ -91,9 +103,10 @@ describe('tleLoader: 竞态 / 卸载 / 降级 / 轮询', () => {
     const loader = loaderMod.createTleLoader({
       fetchText,
       parse: (text, o) => parseTLE(text, o),
-      now: () => now,
-      policy: TLE_POLICY,
+      now: clock || (() => now),
+      policy,
       minRecords,
+      storage,
       urls: { local: '/data/active.tle', worker: 'https://api/tle', meta: '/data/tle-meta.json' },
     })
     return { loader, calls }
@@ -156,8 +169,128 @@ describe('tleLoader: 竞态 / 卸载 / 降级 / 轮询', () => {
     const r = await loader.load()
     expect(r.ok).toBe(true)
     expect(r.source).toBe('local')
-    expect(r.degraded).toBe(true)
+    // 来源失败只是备注:2 天的数据是"非实时",但数据本身没有可信度问题
+    expect(r.degraded).toBe(false)
+    expect(r.stale).toBe(true)
     expect(r.sourceNotes).toContain('worker-failed')
+  })
+
+  it('数据仍在实时口径内(≤24h)+ Worker 失败:不降级、不标非实时,只出来源备注', async () => {
+    const { loader } = makeLoader({
+      '/data/active.tle': { text: catalog(NOW - 8 * HOUR) },
+      'https://api/tle': { error: '502' },
+      '/data/tle-meta.json': { text: meta(40) },
+    })
+    const r = await loader.load()
+    expect(r.ok).toBe(true)
+    expect(r.source).toBe('local')
+    expect(r.status).toBe('fresh')
+    expect(r.stale).toBe(false)
+    expect(r.degraded).toBe(false)
+    expect(r.sourceNotes).toContain('worker-failed')
+  })
+
+  it('本地快照超过回源阈值(6h)但仍在实时口径内:仍然回源 Worker', async () => {
+    const { loader, calls } = makeLoader({
+      '/data/active.tle': { text: catalog(NOW - 8 * HOUR) },
+      'https://api/tle': { text: catalog(NOW - 30 * 60e3) },
+      '/data/tle-meta.json': { text: meta(40) },
+    })
+    const r = await loader.load()
+    expect(calls.some((c) => c.url === 'https://api/tle')).toBe(true)
+    expect(r.source).toBe('worker')
+    expect(r.status).toBe('fresh')
+  })
+
+  it('离群未来记录被隔离:必须上报,但不得触发整模块降级', async () => {
+    const { loader } = makeLoader({
+      '/data/active.tle': { text: catalog(NOW - HOUR, 40, [CXO_OUTLIER]) },
+      '/data/tle-meta.json': { text: meta(40) },
+    })
+    const r = await loader.load()
+    expect(r.dropped).toHaveLength(1)
+    expect(r.degradedReasons).toContain('future-outliers-quarantined')
+    expect(r.degraded).toBe(false)
+  })
+
+  it('Worker 失败后进入退避:窗口内自动刷新不再打上游,点 ⟳(force)可强制重试', async () => {
+    // 退避窗口(3h)必须大于刷新窗口(1min),否则这一轮根本不会发生,测不到退避
+    const policy = { ...TLE_POLICY, REFRESH_MS: 60e3, WORKER_BACKOFF_MS: 3 * HOUR, WORKER_BACKOFF_MAX_MS: 6 * HOUR }
+    let t = NOW
+    const { loader, calls } = makeLoader({
+      '/data/active.tle': { text: catalog(NOW - 2 * DAY) },
+      'https://api/tle': { error: '502' },
+      '/data/tle-meta.json': { text: meta(40) },
+    }, { clock: () => t, policy })
+    const workerCalls = () => calls.filter((c) => c.url === 'https://api/tle').length
+
+    const first = await loader.load({ force: true })
+    expect(first.sourceNotes).toContain('worker-failed')
+    expect(workerCalls()).toBe(1)
+
+    // 已过刷新窗口但仍在退避窗口内:自动刷新必须跳过上游,并如实记退避原因
+    t = NOW + 2 * 60e3
+    const skipped = await loader.load()
+    expect(skipped.ok).toBe(true)
+    expect(skipped.sourceNotes).toContain('worker-backoff')
+    expect(workerCalls()).toBe(1)
+
+    // 用户点 ⟳:强制重试不受退避限制
+    const forced = await loader.load({ force: true })
+    expect(forced.sourceNotes).toContain('worker-failed')
+    expect(workerCalls()).toBe(2)
+
+    // 退避窗口过期后自动恢复重试(第 2 次失败 → 退避 6h,必须越过它)
+    t = NOW + 8 * HOUR
+    const recovered = await loader.load()
+    expect(recovered.sourceNotes).toContain('worker-failed')
+    expect(workerCalls()).toBe(3)
+  })
+
+  it('退避状态跨页面持久化:新 loader 读到后同样不再自动重试', async () => {
+    const store = { value: null }
+    const storage = { get: () => store.value, set: (v) => { store.value = JSON.stringify(v) } }
+    const routes = {
+      '/data/active.tle': { text: catalog(NOW - 2 * DAY) },
+      'https://api/tle': { error: '502' },
+      '/data/tle-meta.json': { text: meta(40) },
+    }
+    const first = makeLoader(routes, { storage })
+    await first.loader.load({ force: true })
+    expect(store.value).toBeTruthy()
+    expect(JSON.parse(store.value).fails).toBe(1)
+
+    // 新开一个页面(新 loader):仍在退避窗口内 → 不再对着已死的上游打 40s 的 502
+    const second = makeLoader(routes, { storage })
+    const r = await second.loader.load()
+    expect(r.sourceNotes).toContain('worker-backoff')
+    expect(second.calls.some((c) => c.url === 'https://api/tle')).toBe(false)
+  })
+
+  it('Worker 成功后清除退避状态', async () => {
+    const store = { value: JSON.stringify({ at: NOW, fails: 3 }) }
+    const storage = { get: () => store.value, set: (v) => { store.value = JSON.stringify(v) } }
+    const { loader } = makeLoader({
+      '/data/active.tle': { text: catalog(NOW - 2 * DAY) },
+      'https://api/tle': { text: catalog(NOW - 30 * 60e3) },
+      '/data/tle-meta.json': { text: meta(40) },
+    }, { storage })
+    const r = await loader.load({ force: true })
+    expect(r.source).toBe('worker')
+    expect(JSON.parse(store.value)).toEqual({ at: 0, fails: 0 })
+  })
+
+  it('本地不可用时退避不得挡住 Worker(否则用户会卡在空白页)', async () => {
+    const store = { value: JSON.stringify({ at: NOW, fails: 5 }) }
+    const storage = { get: () => store.value, set: (v) => { store.value = JSON.stringify(v) } }
+    const { loader, calls } = makeLoader({
+      '/data/active.tle': { error: '404' },
+      'https://api/tle': { text: catalog(NOW - 30 * 60e3) },
+      '/data/tle-meta.json': { text: meta(40) },
+    }, { storage })
+    const r = await loader.load()
+    expect(r.source).toBe('worker')
+    expect(calls.some((c) => c.url === 'https://api/tle')).toBe(true)
   })
 
   it('两个来源都不可用:返回明确错误(而不是静默空列表)', async () => {

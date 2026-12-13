@@ -5,6 +5,8 @@ import { fmtTime } from './geo.js'
 // 降级名单的唯一事实来源在架构侧(tleLoader):UI 不得自行维护一份,
 // 否则新增原因码时两边会漂移,出现"loader 说不降级、UI 说降级"或反之。
 import { DEGRADING_REASONS as TLE_DEGRADING_REASONS } from '../hooks/tleLoader.js'
+// 实时 / 非实时的分界(24h)同样只有一个事实来源:架构侧的 TLE_POLICY。
+import { TLE_POLICY, isLiveAge } from '../hooks/tleStats.js'
 
 // 模块顺序必须与现有 .tab 顺序一致（scripts/*.mjs 依赖第 5 个 tab 为船舶）
 export const MODES = [
@@ -321,7 +323,7 @@ export const TLE_REASON_COPY = Object.freeze({
   'clock-skew': '本机时钟与星历纪元相差较大，推算位置可能整体偏移',
   'future-reference': '参考纪元晚于当前时间，至少 1% 的记录位于未来',
   'future-systemic': '上游数据整体晚于当前时间，疑似上游时钟错乱',
-  'future-outliers-quarantined': '已隔离纪元严重超前的个别异常记录',
+  'future-outliers-quarantined': '已隔离纪元严重超前的个别异常记录，不影响整体数据可信度',
   // 快照时效
   'snapshot-stale': '星历快照已超过 24 小时未更新',
   'snapshot-expired': '星历快照已超过 7 天，低轨位置误差可能很大',
@@ -337,17 +339,21 @@ export const TLE_REASON_COPY = Object.freeze({
   'local-snapshot-stale': '本地星历快照比 Worker 返回的数据旧',
   'tle-unavailable': '本地快照与 Worker 代理均不可用',
   // Worker / 上游（运行期）
-  'worker-unavailable': 'Worker 代理不可用',
-  'worker-failed': 'Worker 取数失败',
+  // 来源失败只作为提示性备注:数据是否"非实时"由星历年龄决定,不由来源是否刷新成功决定。
+  'worker-unavailable': '后台更新失败：Worker 代理不可用',
+  'worker-failed': '后台更新失败：Worker 取数失败',
+  'worker-backoff': '上游连续失败，已暂停自动重试，点右上角 ⟳ 可强制刷新',
   'worker-not-needed': '本地快照足够新，无需回源 Worker',
   'worker-older-than-local': 'Worker 返回的数据比本地快照更旧，已保留本地快照',
-  'worker-stale-copy': 'Worker 返回的是过期副本，不是实时数据',
+  'worker-stale-copy': '本次数据来自边缘缓存中的旧副本，不是实时回源（徽标仍以星历年龄为准）',
+  'worker-source-snapshot': '本次数据来自站点构建快照（上游不可用时的兜底源）',
+  'worker-source-alt': '本次数据来自备用上游',
   'worker-cache-hit': 'Worker 命中边缘缓存',
-  'worker-upstream-timeout': '上游请求超时',
-  'worker-upstream-network': '上游网络错误',
-  'worker-upstream-http': '上游返回 HTTP 错误',
-  'worker-upstream-bad-body': '上游返回的数据无法解析',
-  'worker-upstream-dedup': '上游对重复请求做了去重限流',
+  'worker-upstream-timeout': '后台更新失败：上游请求超时',
+  'worker-upstream-network': '后台更新失败：上游网络错误',
+  'worker-upstream-http': '后台更新失败：上游返回 HTTP 错误',
+  'worker-upstream-bad-body': '后台更新失败：上游返回的数据无法解析',
+  'worker-upstream-dedup': '上游暂无新数据（去重限流），沿用现有快照',
   'refresh-failed': '后台刷新失败，仍在使用旧副本',
   // 上游（构建期 / 通用别名，保持与既有原因码命名兼容）
   'upstream-dedup': '上游对重复请求做了去重限流',
@@ -369,6 +375,35 @@ export const TLE_REASON_COPY = Object.freeze({
 
 const asCodeList = (v) => (Array.isArray(v) ? v.filter((c) => typeof c === 'string' && c.trim()) : [])
 
+// 来源类原因码:只作为"提示性来源备注"渲染,绝不触发整模块降级。
+// 带上年龄后缀后,用户看到的是"后台更新失败,仍在使用 N 小时前的快照",而不是"数据不可信"。
+const SOURCE_ISSUE_CODES = new Set([
+  'worker-failed',
+  'worker-unavailable',
+  'worker-backoff',
+  'worker-stale-copy',
+  'worker-source-snapshot',
+  'worker-source-alt',
+  'worker-upstream-timeout',
+  'worker-upstream-network',
+  'worker-upstream-http',
+  'worker-upstream-bad-body',
+])
+
+// 「刷新通道本身坏了」的原因码:数据还在实时口径内时只作备注;
+// 数据已经非实时(>24h)时,叠加来源失败才升级为降级 —— 旧数据 + 刷不动,确实该提醒。
+// (tests/interaction.test.js 锁定:旧快照 + worker-upstream-timeout → 降级且不实时)
+const SOURCE_FAILURE_CODES = new Set([
+  'worker-failed',
+  'worker-unavailable',
+  'worker-backoff',
+  'worker-stale-copy',
+  'worker-upstream-timeout',
+  'worker-upstream-network',
+  'worker-upstream-http',
+  'worker-upstream-bad-body',
+])
+
 /**
  * 原因码 → 中文条目。顺序：degradedReasons → sourceNotes → （隔离记录）→ 后台刷新失败。
  * 未知码只进 unknown，不产生文案（"有则用、无则忽略"）。
@@ -381,6 +416,9 @@ export function describeTleReasons(input = {}) {
     ? droppedRaw.length
     : Number.isFinite(Number(droppedRaw)) && Number(droppedRaw) > 0 ? Number(droppedRaw) : 0
   const quarantineNote = droppedCount ? `（已隔离 ${droppedCount} 条）` : ''
+  // 可选的星历年龄:给来源类备注补一句"仍在使用 N 小时前的快照"
+  const ageMs = Number.isFinite(Number(i.age ?? i.tleAge)) ? Number(i.age ?? i.tleAge) : null
+  const ageSuffix = ageMs != null && ageMs >= 0 ? `（仍在使用 ${fmtAgeZh(ageMs)}前的快照）` : ''
 
   const items = []
   const unknown = []
@@ -390,9 +428,12 @@ export function describeTleReasons(input = {}) {
     seen.add(code)
     const base = TLE_REASON_COPY[code]
     if (!base) { unknown.push(code); return }
+    const suffix = code === 'future-outliers-quarantined' && quarantineNote
+      ? quarantineNote
+      : SOURCE_ISSUE_CODES.has(code) ? ageSuffix : ''
     items.push({
       code,
-      text: code === 'future-outliers-quarantined' && quarantineNote ? `${base}${quarantineNote}` : base,
+      text: suffix ? `${base}${suffix}` : base,
     })
   }
 
@@ -442,10 +483,19 @@ export function tleStatusCopy(input = {}) {
     notes: i.sourceNotes ?? i.tleSourceNotes,
     dropped: i.dropped ?? i.tleDropped,
     refreshError,
+    age: tleAge,
   })
 
+  // 快照态只看"数据本身"的时效:>24h 非实时、>7d 已过期(与 src/content/guides.js 的承诺一致)。
+  // meta.source==='last-known-good' 只有在"上游失败、保留旧副本"时才算快照信号;
+  // 构建期"快照仍新鲜、跳过下载"(upstream.outcome==='skipped')不是数据问题,不得压掉实时。
+  const metaFallback = meta?.source === 'last-known-good' && meta?.upstream?.outcome !== 'skipped'
+  // hook 已把年龄钳到 ≥0(数据超前属于时钟偏差,由 clockSkewMs 表达)
+  const ageOverLive = tleAge != null && !isLiveAge(tleAge)
+  const expiredLike = tleStatus === 'expired' || !!i.tleExpired
+    || (tleAge != null && tleAge > TLE_POLICY.EXPIRE_MS)
   const snapshotLike = tleStatus === 'stale' || tleStatus === 'expired' || !!i.stale
-    || !!i.tleWarn || !!i.tleExpired || meta?.source === 'last-known-good'
+    || !!i.tleWarn || !!i.tleExpired || ageOverLive || metaFallback
   // 降级判定只有三个来源,且必须与架构侧一致:
   //   1) loader 自己算出的 degraded 标志;
   //   2) 架构侧 DEGRADING_REASONS 里的原因码(纯信息性 note 如 worker-cache-hit /
@@ -457,14 +507,21 @@ export function tleStatusCopy(input = {}) {
     ...asCodeList(i.sourceNotes ?? i.tleSourceNotes),
   ]
   const hasDegradingCode = allCodes.some((c) => TLE_DEGRADING_REASONS.has(c))
+  // 数据仍在实时口径内时,来源刷新失败只是备注:不得升级成"历史快照 · 更新失败"。
+  const dataIsLive = !snapshotLike && !skewStale
+  const hasSourceIssue = info.items.some((it) => SOURCE_ISSUE_CODES.has(it.code) || it.code === 'refresh-failed')
+  const hasSourceFailure = info.items.some((it) => SOURCE_FAILURE_CODES.has(it.code))
   const degradedLike = !!i.degraded || hasDegradingCode || info.unknown.length > 0
+    // 数据已经非实时(>24h)且刷新通道也坏了:旧数据 + 刷不动,才升级为降级;
+    // 数据仍在 24 小时内时,来源失败绝不降级(这正是线上长期误报的根因)。
+    || (hasSourceFailure && !dataIsLive)
 
   let code
   if (count === 0) {
     if (error) code = STATUS.ERROR
     else if (loading) code = STATUS.LOADING
     else code = STATUS.EMPTY
-  } else if (error || refreshError) {
+  } else if (error || (refreshError && !dataIsLive)) {
     code = STATUS.STALE_ERROR
   } else if (degradedLike) {
     code = STATUS.DEGRADED
@@ -483,6 +540,12 @@ export function tleStatusCopy(input = {}) {
   const ageText = tleAge != null ? fmtAgeZh(tleAge) : null
   const errText = error ? `：${error}` : refreshError ? `：${refreshError}` : ''
   const live = code === STATUS.READY || code === STATUS.REFRESHING
+  // 实时口径内的细节说明:如实告诉用户"这是 N 小时前的快照",后台失败时再补一句来源备注
+  const liveDetail = hasSourceIssue
+    ? `星历纪元${ageText ? ` ${ageText}前` : ''}，仍在 24 小时实时口径内；后台更新未成功，具体原因见下方说明。`
+    : (ageText && tleAge != null && tleAge >= 3600e3
+      ? `星历纪元 ${ageText}前，在 24 小时实时口径内。`
+      : '')
   let badge = '状态未知'
   let headline = '数据状态未知'
   let detail = '请稍后重试或刷新页面。'
@@ -492,12 +555,12 @@ export function tleStatusCopy(input = {}) {
     case STATUS.READY:
       badge = '实时数据'
       headline = when ? `更新于 ${when}` : '数据已就绪'
-      detail = ''
+      detail = liveDetail
       break
     case STATUS.REFRESHING:
       badge = '实时数据'
       headline = when ? `更新于 ${when} · 正在刷新…` : '正在刷新…'
-      detail = ''
+      detail = liveDetail
       break
     case STATUS.LOADING:
       badge = '加载中'
@@ -523,7 +586,7 @@ export function tleStatusCopy(input = {}) {
       break
     case STATUS.DEGRADED:
       badge = '降级数据'
-      headline = '数据可信度降级（非实时）'
+      headline = expiredLike ? '数据可信度降级（星历已过期）' : '数据可信度降级（非实时）'
       // detail 只给一句摘要：完整原因由面板的 ul.gp-reason-list 承担，避免读屏读两遍
       detail = info.unknown.length
         ? '当前数据可信度降级（含未识别的状态码），不是实时数据；具体原因见下方说明。'
@@ -549,9 +612,16 @@ export function tleStatusCopy(input = {}) {
   }
 
   let sourceLabel
-  if (tleSource === 'worker') sourceLabel = '数据来源：Worker 服务'
+  const snapshotFallback = info.items.some((it) => it.code === 'worker-source-snapshot')
+  if (tleSource === 'worker') {
+    sourceLabel = snapshotFallback ? '数据来源：Worker 服务（站点构建快照兜底）' : '数据来源：Worker 服务'
+  }
   else if (tleSource === 'local') sourceLabel = '数据来源：本地快照'
-  else if (meta?.source === 'last-known-good') sourceLabel = '数据来源：本地最后可用副本'
+  else if (meta?.source === 'last-known-good') {
+    sourceLabel = meta?.upstream?.outcome === 'skipped'
+      ? '数据来源：CelesTrak 快照（构建期快照仍新鲜，未重复下载）'
+      : '数据来源：本地最后可用副本'
+  }
   else if (meta?.source === 'celestrak') sourceLabel = '数据来源：CelesTrak 快照'
   else sourceLabel = '数据来源：TLE 快照'
 

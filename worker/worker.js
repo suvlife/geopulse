@@ -6,13 +6,13 @@
 // /photo?hex=                飞机照片(planespotters 要求合规 UA,必须代理,缓存 24h)
 // /typhoon/list?year=        台风列表(istrongcloud 年度文件,缓存 300s,跨年自动回退)
 // /typhoon/detail?id=        台风详情(istrongcloud,缓存 300s)
-// /tle?group= /satcat        卫星 TLE / 卫星档案(CelesTrak,服务端代理)
+// /tle?group= /satcat        卫星 TLE / 卫星档案(CelesTrak 主源 + 站点快照兜底,服务端代理)
 // /ais                       AIS WebSocket(aisstream,DO 单例复用,Key 仅存 Worker secret)
 
 const CORS = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Methods': 'GET, OPTIONS',
-  'Access-Control-Expose-Headers': 'X-Cache, X-Source, X-Stale, X-Stale-Age, X-Upstream-Error',
+  'Access-Control-Expose-Headers': 'X-Cache, X-Source, X-Stale, X-Stale-Age, X-Upstream-Error, X-Upstream-Name',
   'Access-Control-Max-Age': '86400',
 }
 
@@ -42,8 +42,43 @@ export const UPSTREAM = {
   '/satcat': { timeoutMs: 30000, attempts: 2, staleTtl: 604800, retryDelayMs: 500 },
 }
 
+// /tle 备用源(站点构建快照)的独立预算:主源失败后才轮到它,必须显著短于主源,
+// 否则前端等待上限会被拉长到不可接受(前端镜像常量见 src/hooks/tleStats.js)。
+export const TLE_FALLBACK_PLAN = { timeoutMs: 15000, attempts: 1, staleTtl: 604800, retryDelayMs: 0 }
+
+// 单个上游计划的最坏合法时延:超时 × 尝试 + 重试间隔
+export const upstreamWorstCaseMs = (plan) =>
+  plan.timeoutMs * Math.max(1, plan.attempts || 1)
+  + (plan.retryDelayMs || 0) * (Math.max(1, plan.attempts || 1) - 1)
+
+// /tle 全链路(主源 + 备用源)最坏时延:前端等待上限必须覆盖它(tests/tle-budget.test.js 锁定)
+export const tleWorstCaseMs = () => upstreamWorstCaseMs(UPSTREAM['/tle']) + upstreamWorstCaseMs(TLE_FALLBACK_PLAN)
+
 const DEDUP_RE = /has not updated|too many requests/i
 const delay = (ms) => (ms > 0 ? new Promise((r) => setTimeout(r, ms)) : Promise.resolve())
+
+// 统计 TLE 记录数(第 1 行 + 紧随其后的第 2 行),用来识别被截断的上游响应。
+// 上游 522/超时后可能返回"200 但只吐了一半"的响应体,只靠 minBytes 挡不住,
+// 一旦写进边缘缓存就会被整站当成完整星历用满 2 小时。
+export function countTleRecords(text) {
+  const lines = text.split('\n')
+  let n = 0
+  for (let i = 0; i < lines.length - 1; i++) {
+    const l1 = lines[i]
+    if (l1.charCodeAt(0) !== 49 || l1[1] !== ' ') continue
+    if (lines[i + 1].startsWith('2 ')) n++
+  }
+  return n
+}
+
+const staleCopy = (body, contentType, staleTtl) => new Response(body, {
+  status: 200,
+  headers: {
+    'Content-Type': contentType,
+    'Cache-Control': `public, max-age=${staleTtl}`,
+    'X-Stored-At': String(Date.now()),
+  },
+})
 
 // 以规范化的 upstream URL 为缓存键;坐标已在调用方取整,全体用户共享同一份缓存
 async function cachedProxy(upstreamUrl, ttl, ctx, opts = {}) {
@@ -51,7 +86,12 @@ async function cachedProxy(upstreamUrl, ttl, ctx, opts = {}) {
     fallbackUrl = null,
     contentType = 'application/json',
     minBytes = 0,
+    minRecords = 0,
     plan = { timeoutMs: 9000, attempts: 1, staleTtl: 0, retryDelayMs: 0 },
+    // 多源回退:每个源可自带 contentType / minBytes / minRecords / plan / asStale。
+    //   asStale=true 的源(站点构建快照)只写 stale 副本、响应显式标 STALE,
+    //   绝不冒充"新鲜回源",也不污染 2h 的新鲜缓存。
+    sources = null,
   } = opts
   const cache = caches.default
   const cacheKey = cacheKeyFor(upstreamUrl)
@@ -65,8 +105,19 @@ async function cachedProxy(upstreamUrl, ttl, ctx, opts = {}) {
   }
 
   const UA = 'GeoPulse/1.0 (satellite tracker; +https://geopulse.guofeng.me)'
-  const targets = fallbackUrl ? [upstreamUrl, fallbackUrl] : [upstreamUrl]
-  const maxAttempts = Math.max(1, plan.attempts || 1)
+  const targets = (sources && sources.length
+    ? sources
+    : [{ url: upstreamUrl, name: 'primary' }, ...(fallbackUrl ? [{ url: fallbackUrl, name: 'fallback' }] : [])]
+  ).map((s, index) => ({
+    name: s.name || (index === 0 ? 'primary' : 'fallback'),
+    url: s.url,
+    contentType: s.contentType ?? contentType,
+    minBytes: s.minBytes ?? minBytes,
+    minRecords: s.minRecords ?? minRecords,
+    asStale: Boolean(s.asStale),
+    plan: s.plan ?? plan,
+    index,
+  }))
   let lastCode = 'UPSTREAM_NETWORK'
   let lastErr = 'upstream failed'
   let lastStatus = null
@@ -74,17 +125,19 @@ async function cachedProxy(upstreamUrl, ttl, ctx, opts = {}) {
 
   outer:
   for (const target of targets) {
+    const targetPlan = target.plan
+    const maxAttempts = Math.max(1, targetPlan.attempts || 1)
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
       let up
       try {
-        up = await fetch(target, { headers: { 'User-Agent': UA }, signal: AbortSignal.timeout(plan.timeoutMs) })
+        up = await fetch(target.url, { headers: { 'User-Agent': UA }, signal: AbortSignal.timeout(targetPlan.timeoutMs) })
       } catch (e) {
         // 超时/网络错误:有限重试
         const isTimeout = /timeout|abort/i.test(`${e?.name || ''} ${e?.message || ''}`)
         lastCode = isTimeout ? 'UPSTREAM_TIMEOUT' : 'UPSTREAM_NETWORK'
         lastErr = String(e)
         lastStatus = null
-        if (attempt < maxAttempts) { await delay(plan.retryDelayMs); continue }
+        if (attempt < maxAttempts) { await delay(targetPlan.retryDelayMs); continue }
         continue outer
       }
 
@@ -109,12 +162,12 @@ async function cachedProxy(upstreamUrl, ttl, ctx, opts = {}) {
         lastErr = `upstream ${up.status}`
         lastStatus = up.status
         const retryable = up.status >= 500 || up.status === 429
-        if (retryable && attempt < maxAttempts) { await delay(plan.retryDelayMs); continue }
+        if (retryable && attempt < maxAttempts) { await delay(targetPlan.retryDelayMs); continue }
         continue outer
       }
 
       const ct = (up.headers.get('content-type') || '').toLowerCase()
-      if (contentType === 'application/json' && ct.includes('text/html')) {
+      if (target.contentType === 'application/json' && ct.includes('text/html')) {
         // 上游把错误页/维护页当 200 返回时,不要污染缓存
         lastCode = 'UPSTREAM_BAD_BODY'
         lastErr = 'upstream returned html'
@@ -130,38 +183,63 @@ async function cachedProxy(upstreamUrl, ttl, ctx, opts = {}) {
         lastCode = 'UPSTREAM_BAD_BODY'
         lastErr = String(e)
         lastStatus = up.status
-        if (attempt < maxAttempts) { await delay(plan.retryDelayMs); continue }
+        if (attempt < maxAttempts) { await delay(targetPlan.retryDelayMs); continue }
         continue outer
       }
-      if (body.byteLength < minBytes) {
+      if (body.byteLength < target.minBytes) {
         lastCode = 'UPSTREAM_BAD_BODY'
         lastErr = `upstream too small (${body.byteLength})`
         lastStatus = up.status
         continue outer
       }
+      if (target.minRecords > 0) {
+        const records = countTleRecords(new TextDecoder().decode(body))
+        if (records < target.minRecords) {
+          lastCode = 'UPSTREAM_BAD_BODY'
+          lastErr = `upstream too few records (${records})`
+          lastStatus = up.status
+          continue outer
+        }
+      }
+
+      const sourceHeader = target.index === 0 ? 'primary' : 'fallback'
+
+      if (target.asStale) {
+        // 兜底源(站点构建快照):只写 stale 副本,响应显式标 STALE + 上游失败原因码。
+        // 这保证"有 stale 兜底机制却永远没有副本"的空壳状态不再出现:
+        // 只要站点快照可达,/tle 就一定有一份可用副本,并且绝不冒充实时回源。
+        if (staleKey) ctx.waitUntil(cache.put(staleKey, staleCopy(body, target.contentType, plan.staleTtl)))
+        return new Response(body, {
+          status: 200,
+          headers: {
+            'Content-Type': target.contentType,
+            'X-Content-Type-Options': 'nosniff',
+            ...CORS,
+            'Cache-Control': 'no-store',
+            'X-Cache': 'STALE',
+            'X-Stale': '1',
+            'X-Source': sourceHeader,
+            'X-Upstream-Name': target.name,
+            'X-Upstream-Error': lastCode,
+          },
+        })
+      }
 
       const res = new Response(body, {
         status: 200,
         headers: {
-          'Content-Type': contentType,
+          'Content-Type': target.contentType,
           'Cache-Control': `public, max-age=${ttl}`,
           'X-Content-Type-Options': 'nosniff',
           ...CORS,
           'X-Cache': 'MISS',
-          'X-Source': target === upstreamUrl ? 'primary' : 'fallback',
+          'X-Source': sourceHeader,
+          'X-Upstream-Name': target.name,
         },
       })
       if (ttl >= 60) ctx.waitUntil(cache.put(cacheKey, res.clone()))
-      if (staleKey) {
-        ctx.waitUntil(cache.put(staleKey, new Response(body, {
-          status: 200,
-          headers: {
-            'Content-Type': contentType,
-            'Cache-Control': `public, max-age=${plan.staleTtl}`,
-            'X-Stored-At': String(Date.now()),
-          },
-        })))
-      }
+      // 任何一次成功回源都必须落下 stale 副本(兜底语义的前提是有副本)
+      if (staleKey) ctx.waitUntil(cache.put(staleKey, staleCopy(body, target.contentType, plan.staleTtl)))
       return res
     }
   }
@@ -191,6 +269,21 @@ async function cachedProxy(upstreamUrl, ttl, ctx, opts = {}) {
   }
   return json({ error: lastErr, code: lastCode, status: lastStatus }, 502, { 'Cache-Control': 'no-store' })
 }
+
+// /tle 备用源:站点构建快照(CI 每 6 小时从 CelesTrak 重建,随静态站分发)。
+// 实测 2026-12-13:200 / 2.65 MB / 15,767 条 3LE(含名称行)/ 约 0.7s,
+// 与 CelesTrak gp.php 的格式完全一致,前端无需任何适配。
+// 可用 env.TLE_SNAPSHOT_ORIGIN 覆盖(自建部署时指向自己的静态站)。
+export const DEFAULT_TLE_SNAPSHOT_ORIGIN = 'https://geopulse.guofeng.me'
+const snapshotOrigin = (env) => {
+  const raw = typeof env?.TLE_SNAPSHOT_ORIGIN === 'string' ? env.TLE_SNAPSHOT_ORIGIN.trim().replace(/\/+$/, '') : ''
+  return /^https:\/\/[a-z0-9.-]+$/.test(raw) ? raw : DEFAULT_TLE_SNAPSHOT_ORIGIN
+}
+
+const TLE_CONTENT_TYPE = 'text/plain; charset=utf-8'
+const TLE_MIN_BYTES = 10000
+// active 组完整星历约 1.5 万条;低于 5000 条基本可以断定响应被截断或上游异常
+const TLE_ACTIVE_MIN_RECORDS = 5000
 
 const GRID = (v) => Math.round(v * 2) / 2
 
@@ -364,15 +457,36 @@ export default {
       return cachedProxy(`https://data.istrongcloud.com/v2/data/complex/${id}.json`, 300, ctx, { minBytes: 100 })
     }
 
-    // 卫星 TLE/档案:CelesTrak 对浏览器 Origin 请求返回 403,必须服务端代理
+    // 卫星 TLE/档案:CelesTrak 对浏览器 Origin 请求返回 403,必须服务端代理。
+    // CelesTrak gp.php 对 Cloudflare 出口 IP 长期返回 522(实测 2026-12-13,连极小的
+    // stations 分组也一样,与体积/超时无关),因此 active 组额外挂一个站点构建快照兜底源:
+    // 它随静态站分发、格式一致、记录数完整,失败时仍会走 stale 副本 / 502 + 原因码。
     if (p === '/tle') {
       const group = url.searchParams.get('group') || 'active'
       if (!/^[a-z0-9-]{2,30}$/.test(group)) return json({ error: 'bad group' }, 400)
+      const sources = [{
+        name: 'celestrak',
+        url: `https://celestrak.org/NORAD/elements/gp.php?GROUP=${group}&FORMAT=tle`,
+        contentType: TLE_CONTENT_TYPE,
+        minBytes: TLE_MIN_BYTES,
+        minRecords: group === 'active' ? TLE_ACTIVE_MIN_RECORDS : 0,
+      }]
+      if (group === 'active') {
+        sources.push({
+          name: 'snapshot',
+          url: `${snapshotOrigin(env)}/data/active.tle`,
+          contentType: TLE_CONTENT_TYPE,
+          minBytes: TLE_MIN_BYTES,
+          minRecords: TLE_ACTIVE_MIN_RECORDS,
+          asStale: true,
+          plan: TLE_FALLBACK_PLAN,
+        })
+      }
       return cachedProxy(
         `https://celestrak.org/NORAD/elements/gp.php?GROUP=${group}&FORMAT=tle`,
         7200, // 2h,与 CelesTrak 数据更新周期一致
         ctx,
-        { contentType: 'text/plain; charset=utf-8', minBytes: 10000, plan: UPSTREAM['/tle'] }
+        { contentType: TLE_CONTENT_TYPE, minBytes: TLE_MIN_BYTES, plan: UPSTREAM['/tle'], sources }
       )
     }
 

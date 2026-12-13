@@ -14,7 +14,12 @@ export const HOUR = 3600e3
 export const DAY = 86400e3
 
 export const TLE_POLICY = {
+  // FRESH_MS:本地快照"仍够新、无需回源"的阈值(超过它才去请求 Worker 刷新)。
+  // 它只决定"要不要去刷新",不决定"徽标怎么说" —— 两者混用正是线上长期误报
+  // 「非实时」的根因之一(CI 每 6 小时重建,快照年龄在 6h 上下抖动)。
   FRESH_MS: 6 * HOUR,
+  // WARN_MS:徽标口径的"实时 / 非实时"分界(与 src/content/guides.js 的承诺一致)。
+  // ≤24h 视为实时(附「快照 N 小时前」细节),>24h 非实时,>7d 已过期。
   WARN_MS: 24 * HOUR,
   EXPIRE_MS: 7 * DAY,
   HARD_STALE_MS: 180 * DAY,
@@ -28,14 +33,25 @@ export const TLE_POLICY = {
   WORKER_UPSTREAM_TIMEOUT_MS: 30000,
   WORKER_UPSTREAM_ATTEMPTS: 2,
   WORKER_UPSTREAM_RETRY_DELAY_MS: 500,
+  // /tle 备用源(站点构建快照)的镜像预算:与 worker/worker.js 的 TLE_FALLBACK_PLAN 一致
+  WORKER_FALLBACK_TIMEOUT_MS: 15000,
+  WORKER_FALLBACK_ATTEMPTS: 1,
+  WORKER_FALLBACK_RETRY_DELAY_MS: 0,
+  // Worker 刷新失败后的客户端退避:避免每个访客每次进页面都对着已死的上游打一次 40s 的 502。
+  // 指数退避(10min → 20min → 40min,上限 60min);用户点 ⟳ 强制重试不受限制。
+  WORKER_BACKOFF_MS: 10 * 60e3,
+  WORKER_BACKOFF_MAX_MS: 60 * 60e3,
   // 边缘排队 + 传输 + 序列化余量
   WORKER_OVERHEAD_MS: 5000,
 }
 
-// Worker 回源的最坏合法时延:每次超时 × 尝试次数 + 重试间隔
+// Worker 回源的最坏合法时延:主源(超时 × 尝试 + 重试间隔)+ 备用源
 export function workerUpstreamBudgetMs(policy = TLE_POLICY) {
-  return policy.WORKER_UPSTREAM_TIMEOUT_MS * policy.WORKER_UPSTREAM_ATTEMPTS
+  const primary = policy.WORKER_UPSTREAM_TIMEOUT_MS * policy.WORKER_UPSTREAM_ATTEMPTS
     + policy.WORKER_UPSTREAM_RETRY_DELAY_MS * (policy.WORKER_UPSTREAM_ATTEMPTS - 1)
+  const fallback = policy.WORKER_FALLBACK_TIMEOUT_MS * policy.WORKER_FALLBACK_ATTEMPTS
+    + policy.WORKER_FALLBACK_RETRY_DELAY_MS * (policy.WORKER_FALLBACK_ATTEMPTS - 1)
+  return primary + fallback
 }
 
 // 前端等待上限必须覆盖 Worker 最坏时延(否则会在 Worker 仍在合法重试时提前 abort,
@@ -104,7 +120,11 @@ export function summarizeEpochs(epochs) {
   }
 }
 
-// 分级:返回展示用状态 + 是否可用 + 降级原因码(稳定字符串,前端可直接消费)
+// 分级:返回展示用状态 + 是否可用 + 降级原因码(稳定字符串,前端可直接消费)。
+// 状态口径严格对齐 src/content/guides.js 的承诺:
+//   age ≤ WARN_MS(24h) → fresh(实时) / >24h → stale(非实时) / >7d → expired(已过期)。
+// 注意:FRESH_MS(6h)只用于"要不要回源刷新",不再参与状态分级 ——
+// 否则 CI 每 6 小时重建的快照在每个周期的后半段都会被判成"非实时"。
 export function classifyTle({ summary, now, policy = TLE_POLICY }) {
   if (!summary || !summary.count) {
     return { status: 'empty', usable: false, referenceEpochMs: 0, ageMs: Infinity, clockSkewMs: 0, reasons: ['empty'] }
@@ -130,7 +150,7 @@ export function classifyTle({ summary, now, policy = TLE_POLICY }) {
   if (ageMs > policy.EXPIRE_MS) {
     status = 'expired'
     reasons.push('snapshot-expired')
-  } else if (ageMs > policy.FRESH_MS) {
+  } else if (ageMs > policy.WARN_MS) {
     status = 'stale'
   }
   if (ageMs > policy.WARN_MS && status !== 'expired') reasons.push('snapshot-stale')
@@ -140,6 +160,12 @@ export function classifyTle({ summary, now, policy = TLE_POLICY }) {
   }
 
   return { status, usable, referenceEpochMs, ageMs, clockSkewMs, reasons }
+}
+
+// 徽标口径:参考纪元年龄是否仍在"实时"窗口内(≤ WARN_MS)。
+// 交互层与 loader 共用这一判定,避免两边各写一份阈值。
+export function isLiveAge(ageMs, policy = TLE_POLICY) {
+  return Number.isFinite(ageMs) && ageMs >= 0 && ageMs <= policy.WARN_MS
 }
 
 const META_SOURCES = ['celestrak', 'last-known-good']

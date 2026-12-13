@@ -184,7 +184,8 @@ describe('tleLoader: 渐进呈现(onLocal)', () => {
     expect(r.ok).toBe(true)
     expect(r.source).toBe('local')
     expect(r.stale).toBe(true)
-    expect(r.degraded).toBe(true)
+    // 来源失败只是备注:数据本身是 3 天前的"非实时"快照,不构成可信度降级
+    expect(r.degraded).toBe(false)
     expect(r.sourceNotes).toContain('worker-upstream-timeout')
     // 最终结果与已交付的本地那份是同一份数据
     expect(isSameDataset(seen[0], r)).toBe(true)

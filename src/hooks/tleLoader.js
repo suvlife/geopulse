@@ -71,11 +71,13 @@ function readWorkerSignals(res) {
   // 头缺失时必须保持 null(Number(null) 会变成 0,会被误读成"刚存下的 stale 副本")
   const ageSec = ageRaw == null || ageRaw === '' ? NaN : Number(ageRaw)
   const upstreamError = headerGet(res?.headers, 'X-Upstream-Error')
+  const upstreamName = headerGet(res?.headers, 'X-Upstream-Name')
   return {
     cache,
     stale,
     staleAgeMs: Number.isFinite(ageSec) ? ageSec * 1000 : null,
     upstreamError: upstreamError ? String(upstreamError) : null,
+    upstreamName: upstreamName ? String(upstreamName).toLowerCase() : null,
   }
 }
 
@@ -125,23 +127,47 @@ const errorResult = (error, notes) => ({
   error,
 })
 
-// 只有"数据可信度/可刷新性"问题才算降级;单纯"数据旧"由 stale/status 表达,
-// 否则前端状态机(DEGRADED 优先于 SNAPSHOT)会永远盖掉"历史快照"态。
+// 只有"数据本身"的问题才算降级;来源刷新失败只是提示性备注。
+//
+// 线上教训:早期版本把"来源失败类"(worker-failed / worker-upstream-*)与"数据类"
+// 混在一个集合里,任一命中即整模块 degraded —— 于是 CelesTrak 对 CF 出口 IP 长期 522
+// 时,每个访客都会看到「数据可信度降级(非实时)」,而本地快照其实在 24 小时口径内完全可用。
+// 现在:
+//   - 数据类(时钟偏差 / 参考纪元在未来 / 快照过期 / 快照过旧 / 元数据不符)→ 降级;
+//   - 来源类(Worker 失败、stale 副本、上游超时/5xx、离群记录隔离)→ 只作为来源备注,
+//     是否"非实时"一律由数据年龄(≤24h 实时 / >24h 非实时 / >7d 已过期)决定。
 // 导出给交互层消费:UI 的降级判定必须与这里完全一致,不能各自维护一份名单。
 export const DEGRADING_REASONS = new Set([
   'clock-skew',
   'future-reference',
-  'future-outliers-quarantined',
   'meta-invalid',
   'meta-mismatch',
+  'snapshot-expired',
+  'snapshot-too-old',
+])
+
+// 来源类原因码:只进来源备注,绝不触发整模块降级(每一条都必须有中文文案,
+// 否则交互层会把"看不懂的码"当成降级)。
+export const SOURCE_NOTE_REASONS = new Set([
+  'future-outliers-quarantined',
   'worker-failed',
   'worker-unavailable',
-  // 上游失败但用了 stale 副本:绝不允许在 UI 语义上冒充实时
   'worker-stale-copy',
+  'worker-backoff',
+  'worker-source-snapshot',
+  'worker-source-alt',
   'worker-upstream-timeout',
   'worker-upstream-network',
   'worker-upstream-http',
   'worker-upstream-bad-body',
+  'worker-upstream-dedup',
+  'worker-cache-hit',
+  'worker-not-needed',
+  'worker-older-than-local',
+  'local-unavailable',
+  'local-snapshot-stale',
+  'no-meta',
+  'too-few-records',
 ])
 
 export function createTleLoader({
@@ -151,6 +177,9 @@ export function createTleLoader({
   policy = TLE_POLICY,
   urls,
   minRecords = 1000,
+  // 可选:{ get(), set(value) },用于把"Worker 刷新失败"的退避状态跨页面持久化。
+  // 不传则只在本次会话内退避(仍然能挡住同一页面里的重复重试)。
+  storage = null,
 }) {
   let inflight = null
   let inflightCbs = null
@@ -161,6 +190,28 @@ export function createTleLoader({
   let last = null
   let lastFetch = 0
   let runs = 0
+
+  // Worker 失败退避:失败后的一段时间内不再自动重试(用户点 ⟳ 强制重试不受限)。
+  let backoff = { at: 0, fails: 0 }
+  try {
+    const raw = storage?.get?.()
+    const v = typeof raw === 'string' ? JSON.parse(raw) : raw
+    if (v && Number.isFinite(v.at) && Number.isFinite(v.fails) && v.fails > 0) {
+      backoff = { at: v.at, fails: Math.floor(v.fails) }
+    }
+  } catch { /* 存储不可用(隐私模式/配额)时退回内存态 */ }
+
+  const saveBackoff = (next) => {
+    backoff = next
+    try { storage?.set?.(next) } catch { /* 同上:存不进去不影响本轮加载 */ }
+  }
+  const backoffMs = (fails) => Math.min(
+    policy.WORKER_BACKOFF_MAX_MS,
+    policy.WORKER_BACKOFF_MS * 2 ** Math.max(0, fails - 1),
+  )
+  const backoffActive = (force) => !force
+    && backoff.fails > 0
+    && now() - backoff.at < backoffMs(backoff.fails)
 
   const stats = () => ({ runs, lastFetch })
 
@@ -213,7 +264,7 @@ export function createTleLoader({
     }
   }
 
-  async function run({ emitLocal } = {}) {
+  async function run({ emitLocal, force = false } = {}) {
     runs++
     controller = new AbortController()
     const notes = []
@@ -238,7 +289,9 @@ export function createTleLoader({
       if (isAborted()) return abortedResult()
 
       let best = local && local.usable ? local : null
-      const localFresh = Boolean(best && best.cls.status === 'fresh')
+      // 是否需要回源只看"本地快照够不够新"(FRESH_MS),与徽标口径(≤24h 实时)无关:
+      // 快照在 6~24h 之间仍然算实时,但仍应尝试后台更新。
+      const localFresh = Boolean(best && best.cls.ageMs <= policy.FRESH_MS)
 
       // 渐进呈现:本地可用但不新鲜时,先把本地这份交给 UI(首屏不再被 Worker 回源阻塞),
       // 状态如实标注 stale/expired,绝不标成实时;Worker 仍在后台回源。
@@ -250,26 +303,35 @@ export function createTleLoader({
 
       // 2) 本地不新鲜才回源 Worker;取参考纪元更新的一份(更旧的数据不得冒充实时)
       if (!localFresh) {
-        let worker = null
-        try {
-          worker = evaluate(await fetchSource(urls.worker, policy.WORKER_TIMEOUT_MS))
-          if (!worker.usable) {
-            notes.push('worker-unavailable')
-            if (worker.reason) notes.push(worker.reason)
+        // 退避只在"手上已有可用数据"时生效:没有任何数据时必须去试,否则用户会被卡在空白页。
+        if (best && backoffActive(force)) {
+          notes.push('worker-backoff')
+        } else {
+          let worker = null
+          try {
+            worker = evaluate(await fetchSource(urls.worker, policy.WORKER_TIMEOUT_MS))
+            if (!worker.usable) {
+              notes.push('worker-unavailable')
+              if (worker.reason) notes.push(worker.reason)
+            }
+          } catch (e) {
+            if (isAborted()) return abortedResult()
+            // Worker 明确返回了失败原因码就映射成稳定原因码,否则退回通用 worker-failed
+            notes.push((e && e.code && UPSTREAM_ERROR_NOTES[e.code]) || 'worker-failed')
+            worker = null
           }
-        } catch (e) {
           if (isAborted()) return abortedResult()
-          // Worker 明确返回了失败原因码就映射成稳定原因码,否则退回通用 worker-failed
-          notes.push((e && e.code && UPSTREAM_ERROR_NOTES[e.code]) || 'worker-failed')
-          worker = null
-        }
-        if (isAborted()) return abortedResult()
-        if (worker && worker.usable) {
-          if (!best || worker.parsed.epochRef > best.parsed.epochRef) {
-            if (best) notes.push('local-snapshot-stale')
-            best = worker
+          if (worker && worker.usable) {
+            saveBackoff({ at: 0, fails: 0 })
+            if (!best || worker.parsed.epochRef > best.parsed.epochRef) {
+              if (best) notes.push('local-snapshot-stale')
+              best = worker
+            } else {
+              notes.push('worker-older-than-local')
+            }
           } else {
-            notes.push('worker-older-than-local')
+            // 来源失败:只记备注 + 进入退避,绝不把整模块打成降级(数据年龄自己会说话)
+            saveBackoff({ at: now(), fails: backoff.fails + 1 })
           }
         }
       } else {
@@ -293,6 +355,10 @@ export function createTleLoader({
         }
         if (sig.upstreamError && UPSTREAM_ERROR_NOTES[sig.upstreamError]) {
           notes.push(UPSTREAM_ERROR_NOTES[sig.upstreamError])
+        }
+        // 备用上游(站点构建快照等)必须如实标注,不能顶着主源的名字
+        if (sig.upstreamName && sig.upstreamName !== 'celestrak') {
+          notes.push(sig.upstreamName === 'snapshot' ? 'worker-source-snapshot' : 'worker-source-alt')
         }
         if (sig.cache === 'HIT') notes.push('worker-cache-hit')
       }
@@ -326,14 +392,14 @@ export function createTleLoader({
     }
   }
 
-  function start(cbs = new Set()) {
+  function start(cbs = new Set(), force = false) {
     const emitLocal = (partial) => {
       for (const cb of cbs) {
         // 回调异常不得影响加载本身
         try { cb(partial) } catch { /* ignore */ }
       }
     }
-    const p = run({ emitLocal }).then((r) => {
+    const p = run({ emitLocal, force }).then((r) => {
       if (r.ok && !r.aborted) {
         last = r
         lastFetch = now()
@@ -369,7 +435,7 @@ export function createTleLoader({
         followUp = inflight
           .then(() => {
             followUp = null
-            return disposed ? abortedResult() : start(cbs)
+            return disposed ? abortedResult() : start(cbs, true)
           })
           .catch((e) => {
             followUp = null
@@ -384,7 +450,7 @@ export function createTleLoader({
     if (!force && last && now() - lastFetch < policy.REFRESH_MS) return { ...last, fromCache: true }
     const cbs = new Set()
     if (onLocal) cbs.add(onLocal)
-    return start(cbs)
+    return start(cbs, force)
   }
 
   function dispose() {

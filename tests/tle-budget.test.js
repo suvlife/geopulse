@@ -1,7 +1,8 @@
-// 超时预算契约:前端等待上限必须覆盖 Worker 的最坏合法时延(超时×尝试 + 重试间隔),
+// 超时预算契约:前端等待上限必须覆盖 Worker 的最坏合法时延
+// (主源超时×尝试 + 重试间隔,再加上 /tle 备用源的预算),
 // 否则前端会在 Worker 仍在合法重试时提前 abort,把"上游变慢"误判成 worker-failed。
 import { describe, it, expect } from 'vitest'
-import { UPSTREAM } from '../worker/worker.js'
+import { UPSTREAM, TLE_FALLBACK_PLAN, tleWorstCaseMs, upstreamWorstCaseMs } from '../worker/worker.js'
 import { TLE_POLICY, workerUpstreamBudgetMs } from '../src/hooks/tleStats.js'
 import { createTleLoader } from '../src/hooks/tleLoader.js'
 import { parseTLE } from '../src/hooks/useSatellites.js'
@@ -12,8 +13,9 @@ const worstCase = (plan) => plan.timeoutMs * plan.attempts + plan.retryDelayMs *
 describe('Worker / 前端 超时预算契约', () => {
   it('/tle:前端等待上限 > Worker 最坏时延,且有界(不得无限等待)', () => {
     const plan = UPSTREAM['/tle']
-    const worst = worstCase(plan)
-    expect(worst).toBe(60500) // 30000 × 2 + 500
+    const worst = tleWorstCaseMs()
+    expect(worst).toBe(75500) // 主源 30000 × 2 + 500,备用源 15000 × 1
+    expect(worst).toBe(worstCase(plan) + worstCase(TLE_FALLBACK_PLAN))
     expect(TLE_POLICY.WORKER_TIMEOUT_MS).toBeGreaterThan(worst)
     // 余量有界:最多再等 30s,避免前端无限等待
     expect(TLE_POLICY.WORKER_TIMEOUT_MS).toBeLessThanOrEqual(worst + 30000)
@@ -25,6 +27,12 @@ describe('Worker / 前端 超时预算契约', () => {
     expect(TLE_POLICY.WORKER_UPSTREAM_TIMEOUT_MS).toBe(plan.timeoutMs)
     expect(TLE_POLICY.WORKER_UPSTREAM_ATTEMPTS).toBe(plan.attempts)
     expect(TLE_POLICY.WORKER_UPSTREAM_RETRY_DELAY_MS).toBe(plan.retryDelayMs)
+    expect(TLE_POLICY.WORKER_FALLBACK_TIMEOUT_MS).toBe(TLE_FALLBACK_PLAN.timeoutMs)
+    expect(TLE_POLICY.WORKER_FALLBACK_ATTEMPTS).toBe(TLE_FALLBACK_PLAN.attempts)
+    expect(TLE_POLICY.WORKER_FALLBACK_RETRY_DELAY_MS).toBe(TLE_FALLBACK_PLAN.retryDelayMs)
+    // 备用源必须比主源"便宜"得多,否则会把整条链路的最坏时延拖到不可接受
+    expect(upstreamWorstCaseMs(TLE_FALLBACK_PLAN)).toBeLessThan(upstreamWorstCaseMs(plan))
+    expect(TLE_FALLBACK_PLAN.attempts).toBe(1)
   })
 
   it('/satcat:同样必须覆盖 Worker 最坏时延', () => {
@@ -60,6 +68,7 @@ describe('Worker / 前端 超时预算契约', () => {
     expect(r.source).toBe('worker')
     const workerCall = calls.find((c) => c.url === 'https://api/tle')
     expect(workerCall.timeoutMs).toBe(TLE_POLICY.WORKER_TIMEOUT_MS)
-    expect(workerCall.timeoutMs).toBeGreaterThan(worstCase(UPSTREAM['/tle']))
+    // 必须覆盖"主源 + 备用源"的整条链路,而不是只覆盖主源
+    expect(workerCall.timeoutMs).toBeGreaterThan(tleWorstCaseMs())
   })
 })
