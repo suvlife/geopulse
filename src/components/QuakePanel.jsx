@@ -46,7 +46,12 @@ export default function QuakePanel({
   // 内容组:还没有任何数据时区分加载中 / 加载失败 / 实时;徽标文案统一来自 copy.js
   const contentState = loading && !total ? 'loading' : error && !total ? 'failed' : 'live'
   const badgeText = badge(COPY.quake.source, COPY.quake.badge[contentState])
-  const panelStatus = { ...st, badge: badgeText, badgeClass: contentState === 'live' ? 'badge live' : contentState === 'failed' ? 'badge error' : 'badge demo' }
+  const panelStatus = {
+    ...st,
+    badge: badgeText,
+    badgeClass: contentState === 'live' ? 'badge live' : contentState === 'failed' ? 'badge error' : 'badge demo',
+    badgeTone: contentState === 'live' ? 'live' : contentState === 'failed' ? 'error' : 'muted',
+  }
 
   const rows = quakes.slice(0, LIST_LIMIT)
   const countText = resultCountCopy({ shown: quakes.length, total: quakes.length, unit: '条', limit: LIST_LIMIT })
@@ -151,10 +156,13 @@ export default function QuakePanel({
               >×</button>
             )}
           </div>
-          <div className="detail-meta">
-            {fmtTime(selected.time)} · 深度 {selected.depth.toFixed(0)} km
-            {selected.tsunami && <span className="tsunami"> ⚠️ 位于海啸预警区</span>}
+          <div className="flight-detail-grid">
+            <div><i>时间</i><span className="gp-num">{fmtTime(selected.time)}</span></div>
+            <div><i>深度</i><span className="gp-num">{selected.depth.toFixed(0)}</span> km</div>
           </div>
+          {selected.tsunami && (
+            <div className="detail-meta"><span className="tsunami">⚠️ 位于海啸预警区</span></div>
+          )}
           <a href={selected.url} target="_blank" rel="noreferrer" className="detail-link">USGS 详情 ↗</a>
         </div>
       ) : (
@@ -182,9 +190,17 @@ export default function QuakePanel({
             </div>
           </RowButton>
         ))}
-        {loading && !total && <div className="empty">{COPY.quake.loading}</div>}
+        {loading && !total && (
+          <div className="empty gp-empty" data-state="loading">
+            <span className="gp-empty-art" aria-hidden="true" />
+            {COPY.quake.loading}
+          </div>
+        )}
         {!loading && !quakes.length && (
-          <div className="empty">{total ? COPY.quake.empty.noMatch : COPY.quake.empty.list}</div>
+          <div className="empty gp-empty" data-state="empty">
+            <span className="gp-empty-art" aria-hidden="true" />
+            {total ? COPY.quake.empty.noMatch : COPY.quake.empty.list}
+          </div>
         )}
       </div>
     </PanelFrame>

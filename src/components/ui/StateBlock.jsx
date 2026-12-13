@@ -10,14 +10,18 @@ export default function StateBlock({ status, onRetry }) {
   const cls = tone === 'error' ? 'error-tip gp-state gp-state-error' : `gp-state gp-state-${tone}`
 
   return (
-    <div className={cls} role={alert ? 'alert' : undefined} data-status={code}>
-      <p className="gp-state-title">{headline}</p>
-      {detail && <p className="gp-state-detail">{detail}</p>}
-      {onRetry && RETRYABLE.has(code) && (
-        <button type="button" className="gp-state-action gp-btn-reset gp-focusable" onClick={onRetry}>
-          重试
-        </button>
-      )}
+    <div className={cls} role={alert ? 'alert' : undefined} data-status={code} data-tone={tone}>
+      {/* 图标槽位：error / warn / live 靠形状区分，不只靠颜色与左边框 */}
+      <span className="gp-state-icon" aria-hidden="true" />
+      <div className="gp-state-text">
+        <p className="gp-state-title">{headline}</p>
+        {detail && <p className="gp-state-detail">{detail}</p>}
+        {onRetry && RETRYABLE.has(code) && (
+          <button type="button" className="gp-state-action gp-btn-reset gp-focusable" onClick={onRetry}>
+            重试
+          </button>
+        )}
+      </div>
     </div>
   )
 }

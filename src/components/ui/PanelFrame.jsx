@@ -40,6 +40,9 @@ export default function PanelFrame({
   const copy = panelToggleCopy(open, shortTitle)
   // 只有"首次加载"才标 busy：轮询刷新若也标 busy 会让读屏反复播报
   const busy = status?.code === 'loading'
+  // 徽标色调走 data-tone（live / demo / warn / error / muted），样式不再读类名组合；
+  // 面板没给 badgeTone 时退回状态契约自带的 tone。
+  const badgeTone = status?.badge ? (status.badgeTone || status.tone || 'muted') : undefined
   // 视觉专家已在 styles.css 提供 .panel.is-stale / .panel.is-degraded 语义类
   const isStale = status?.code === 'stale-error' || status?.code === 'stale-delay'
     || status?.code === 'snapshot' || status?.code === 'snapshot-updating'
@@ -119,9 +122,12 @@ export default function PanelFrame({
       aria-busy={busy || undefined}
       data-mode={mode}
       data-status={status?.code || undefined}
+      data-tone={badgeTone}
       data-live={status?.live === true ? 'true' : status?.live === false ? 'false' : undefined}
       onKeyDown={handleKeyDown}
     >
+      {/* 移动端抽屉把手：纯装饰，不占流（收起态的固定高度与可点区域都不变） */}
+      <span className="gp-sheet-handle" aria-hidden="true" />
       <div className="panel-title gp-panel-head">
         <h2 className="gp-panel-heading" id={titleId} tabIndex={-1}>{title}</h2>
         {status?.badge && <span className={status.badgeClass}>{status.badge}</span>}

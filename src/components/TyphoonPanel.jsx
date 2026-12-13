@@ -45,7 +45,12 @@ export default function TyphoonPanel({
   // 内容组:数据状态 → 徽标文案(实时 / 已停编 / 演示数据 / 加载中),统一来自 copy.js
   const contentState = source === 'live' ? 'live' : source === 'history' ? 'history' : source === 'sample' ? 'demo' : 'loading'
   const badgeText = badge(COPY.typhoon.source, COPY.typhoon.badge[contentState])
-  const panelStatus = { ...st, badge: badgeText, badgeClass: contentState === 'live' ? 'badge live' : 'badge demo' }
+  const panelStatus = {
+    ...st,
+    badge: badgeText,
+    badgeClass: contentState === 'live' ? 'badge live' : 'badge demo',
+    badgeTone: contentState === 'live' ? 'live' : contentState === 'history' ? 'warn' : contentState === 'demo' ? 'demo' : 'muted',
+  }
 
   const impacts = useMemo(() => {
     if (!typhoon) return []
@@ -67,7 +72,12 @@ export default function TyphoonPanel({
         onRetry={onRetry}
         revealKey={revealKey}
       >
-        {contentState === 'loading' && <div className="empty">{COPY.typhoon.loading}</div>}
+        {contentState === 'loading' && (
+          <div className="empty gp-empty" data-state="loading">
+            <span className="gp-empty-art" aria-hidden="true" />
+            {COPY.typhoon.loading}
+          </div>
+        )}
         {st.code !== 'loading' && st.code !== 'error' && (
           <p className="gp-hint">当前没有可展示的台风路径，可稍后刷新。</p>
         )}
@@ -199,11 +209,16 @@ export default function TyphoonPanel({
 
       <h3 className="section-title">🏙 城市波及倒计时 <span className="section-sub">距路径 320km 内</span></h3>
       <div className="impact-list">
-        {impacts.length === 0 && <div className="empty">{COPY.typhoon.empty.impacts}</div>}
+        {impacts.length === 0 && (
+          <div className="empty gp-empty" data-state="empty">
+            <span className="gp-empty-art" aria-hidden="true" />
+            {COPY.typhoon.empty.impacts}
+          </div>
+        )}
         {impacts.map(({ city, hit }) => (
           <div key={city.name} className="impact-row">
             <span className="impact-city">{city.name}</span>
-            <span className="impact-dist">最近 {hit.dist.toFixed(0)} km</span>
+            <span className="impact-dist">最近 <span className="gp-num">{hit.dist.toFixed(0)}</span> km</span>
             <span className={hit.time - now <= 0 ? 'impact-eta hit' : 'impact-eta'}>
               {fmtCountdown(hit.time - now)}
             </span>
