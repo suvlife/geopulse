@@ -6,7 +6,8 @@ import { windQuadPolygon } from '../utils/geo.js'
 const dashExt = new PathStyleExtension({ dash: true })
 
 // 静态图层：风圈、路径、预报线、当前位置核心与标注
-export function buildTyphoonLayers({ typhoon, timeIdx, agencies, onClickPoint }) {
+// onClickPoint：点选已观测路径点；onClickForecast：点选机构预报点（只居中 + 播报，面板没有逐点详情）
+export function buildTyphoonLayers({ typhoon, timeIdx, agencies, onClickPoint, onClickForecast = null }) {
   if (!typhoon) return []
   const layers = []
   const visible = typhoon.track.slice(0, timeIdx + 1)
@@ -90,6 +91,7 @@ export function buildTyphoonLayers({ typhoon, timeIdx, agencies, onClickPoint })
           stroked: true,
           getLineColor: [10, 14, 26, 180],
           lineWidthMinPixels: 1,
+          onClick: onClickForecast || undefined,
         })
       )
     }

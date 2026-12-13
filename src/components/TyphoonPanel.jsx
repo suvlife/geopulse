@@ -21,6 +21,7 @@ export default function TyphoonPanel({
   timeIdx, setTimeIdx, playing, setPlaying, speed, setSpeed,
   agencies, setAgencies, source, error, now,
   updatedAt = null, status = null, open = true, onToggle = null, onRetry = null,
+  revealKey = null,
 }) {
   // 双保险:即便上层传入的下标越界(切换台风瞬间),也不让整页崩溃
   const idx = typhoon ? Math.min(Math.max(timeIdx, 0), typhoon.track.length - 1) : 0
@@ -64,6 +65,7 @@ export default function TyphoonPanel({
         open={open}
         onToggle={onToggle}
         onRetry={onRetry}
+        revealKey={revealKey}
       >
         {contentState === 'loading' && <div className="empty">{COPY.typhoon.loading}</div>}
         {st.code !== 'loading' && st.code !== 'error' && (
@@ -83,6 +85,7 @@ export default function TyphoonPanel({
       open={open}
       onToggle={onToggle}
       onRetry={onRetry}
+      revealKey={revealKey}
     >
       {error && (
         <div className={source === 'sample' ? 'notice-tip' : 'error-tip'}>
@@ -112,7 +115,8 @@ export default function TyphoonPanel({
         </span>
       </div>
 
-      <div className="stat-grid">
+      {/* 点选路径点后，台风面板里「当前观测点」的读数就是要展示的详情 */}
+      <div className="stat-grid" data-gp-detail>
         <div className="stat-card">
           <div className="stat-value">{current.wind}<span className="unit"> m/s</span></div>
           <div className="stat-label">中心风速</div>

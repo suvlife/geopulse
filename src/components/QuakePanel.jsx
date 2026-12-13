@@ -22,6 +22,7 @@ const LIST_LIMIT = 100
 export default function QuakePanel({
   quakes, total = quakes.length, params, setParams, selected, onSelect, loading, error, now,
   updatedAt = null, status = null, open = true, onToggle = null, onRetry = null, onClear = null,
+  revealKey = null,
 }) {
   const stats = useMemo(() => {
     if (!quakes.length) return { max: null, m5: 0, latest: null }
@@ -68,6 +69,7 @@ export default function QuakePanel({
       onToggle={onToggle}
       onRetry={onRetry}
       onEscape={clearSelection}
+      revealKey={revealKey}
     >
       {error && (
         <div className="error-tip">
@@ -134,7 +136,7 @@ export default function QuakePanel({
       </div>
 
       {selected ? (
-        <div className="detail-card" role="group" aria-label="选中的地震详情">
+        <div className="detail-card" data-gp-detail role="group" aria-label="选中的地震详情">
           <div className="detail-head">
             <span className="mag-badge" style={{ background: `rgb(${magColor(selected.mag).join(',')})` }}>
               M{selected.mag.toFixed(1)}
