@@ -139,6 +139,71 @@ describe('statusCopy', () => {
     expect(err.detail).toContain('尚未获取到任何数据')
   })
 
+  it('ERROR / STALE_ERROR 用可读等待说明消费 retryAfterS，不裸露英文头名，原因不重复', () => {
+    const failed = statusCopy(STATUS.ERROR, { module: 'typhoon', error: '服务暂时不可用（HTTP 503）', retryAfterS: 1800 })
+    expect(failed.alert).toBe(true)
+    expect(failed.headline).toBe('请求失败：服务暂时不可用（HTTP 503）')
+    expect(failed.detail).toContain('上游要求等待约 30 分钟后再试')
+    expect(failed.detail).not.toContain('HTTP 503')
+    expect(`${failed.headline}${failed.detail}`.split('服务暂时不可用（HTTP 503）').length - 1).toBe(1)
+    expect(`${failed.headline}${failed.detail}`).not.toMatch(/Retry-After|X-Cache/i)
+
+    const stale = statusCopy(STATUS.STALE_ERROR, {
+      module: 'typhoon', error: '服务暂时不可用（HTTP 503）', updatedAt: NOW - 120e3, now: NOW, retryAfterS: 45,
+    })
+    expect(stale.alert).toBe(true)
+    expect(stale.headline).toBe('刷新失败：服务暂时不可用（HTTP 503）')
+    expect(stale.detail).toContain('不是实时数据')
+    expect(stale.detail).toContain('上游要求等待约 45 秒后再试')
+    expect(`${stale.headline}${stale.detail}`.split('服务暂时不可用（HTTP 503）').length - 1).toBe(1)
+    expect(`${stale.headline}${stale.detail}`).not.toMatch(/Retry-After|X-Cache/i)
+  })
+
+  it('DEGRADED（首次台风失败切演示数据）同样展示可读等待，原因不重复', () => {
+    const degraded = statusCopy(STATUS.DEGRADED, {
+      module: 'typhoon', error: '服务暂时不可用（HTTP 503）', retryAfterS: 1800,
+    })
+    expect(degraded.badge).toBe('演示数据')
+    expect(degraded.detail).toContain('已切换为演示数据')
+    expect(degraded.detail).toContain('上游要求等待约 30 分钟后再试')
+    expect(`${degraded.headline}${degraded.detail}`.split('服务暂时不可用（HTTP 503）').length - 1).toBe(1)
+    expect(`${degraded.headline}${degraded.detail}`).not.toMatch(/Retry-After|X-Cache/i)
+  })
+
+  it('无效 retryAfterS 不产生等待说明', () => {
+    for (const bad of [null, undefined, 0, -5, '', 'abc']) {
+      const c = statusCopy(STATUS.ERROR, { module: 'typhoon', error: 'HTTP 503', retryAfterS: bad })
+      expect(c.detail, String(bad)).not.toContain('上游要求等待')
+      expect(c.detail).not.toMatch(/NaN|undefined|null/)
+    }
+  })
+
+  it('SNAPSHOT / SNAPSHOT_UPDATING 有 error 时显示失败原因与等待，保持非实时语义', () => {
+    const snap = statusCopy(STATUS.SNAPSHOT, {
+      module: 'typhoon', error: '服务暂时不可用（HTTP 503）', retryAfterS: 1800,
+    })
+    expect(snap.badge).toBe('历史快照')
+    expect(snap.headline).toContain('非实时')
+    expect(snap.detail).toContain('不是实时数据')
+    expect(snap.detail).toContain('刷新失败：服务暂时不可用（HTTP 503）')
+    expect(snap.detail).toContain('上游要求等待约 30 分钟后再试')
+    expect(`${snap.headline}${snap.detail}`.split('服务暂时不可用（HTTP 503）').length - 1).toBe(1)
+    expect(`${snap.headline}${snap.detail}`).not.toMatch(/Retry-After|X-Cache/i)
+
+    const updating = statusCopy(STATUS.SNAPSHOT_UPDATING, {
+      module: 'typhoon', error: '服务暂时不可用（HTTP 503）', retryAfterS: 45,
+    })
+    expect(updating.badge).toBe('历史快照')
+    expect(updating.detail).toContain('不是实时数据')
+    expect(updating.detail).toContain('上次刷新失败：服务暂时不可用（HTTP 503）')
+    expect(updating.detail).toContain('上游要求等待约 45 秒后再试')
+    expect(`${updating.headline}${updating.detail}`.split('服务暂时不可用（HTTP 503）').length - 1).toBe(1)
+
+    const noError = statusCopy(STATUS.SNAPSHOT, { module: 'typhoon' })
+    expect(noError.detail).not.toContain('刷新失败')
+    expect(statusCopy(STATUS.SNAPSHOT_UPDATING, { module: 'typhoon' }).detail).not.toContain('失败')
+  })
+
   it('tolerates missing context', () => {
     expect(() => statusCopy(STATUS.READY)).not.toThrow()
     expect(() => statusCopy(undefined)).not.toThrow()

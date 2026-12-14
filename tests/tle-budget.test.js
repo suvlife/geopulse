@@ -2,7 +2,7 @@
 // (主源超时×尝试 + 重试间隔,再加上 /tle 备用源的预算),
 // 否则前端会在 Worker 仍在合法重试时提前 abort,把"上游变慢"误判成 worker-failed。
 import { describe, it, expect } from 'vitest'
-import { UPSTREAM, TLE_FALLBACK_PLAN, tleWorstCaseMs, upstreamWorstCaseMs } from '../worker/worker.js'
+import { UPSTREAM, TLE_FALLBACK_PLAN, SATCAT_FALLBACK_PLAN, tleWorstCaseMs, satcatWorstCaseMs, upstreamWorstCaseMs } from '../worker/worker.js'
 import { TLE_POLICY, workerUpstreamBudgetMs } from '../src/hooks/tleStats.js'
 import { createTleLoader } from '../src/hooks/tleLoader.js'
 import { parseTLE } from '../src/hooks/useSatellites.js'
@@ -35,10 +35,13 @@ describe('Worker / 前端 超时预算契约', () => {
     expect(TLE_FALLBACK_PLAN.attempts).toBe(1)
   })
 
-  it('/satcat:同样必须覆盖 Worker 最坏时延', () => {
+  it('/satcat:同样必须覆盖 Worker 最坏时延(主源 + 快照兜底)', () => {
     const plan = UPSTREAM['/satcat']
-    const worst = worstCase(plan)
-    expect(TLE_POLICY.SATCAT_TIMEOUT_MS).toBeGreaterThan(worst)
+    const worst = satcatWorstCaseMs()
+    // 主源 30000 × 2 + 500,快照兜底 12000 × 1 = 72500
+    expect(worst).toBe(72500)
+    expect(worst).toBe(worstCase(plan) + worstCase(SATCAT_FALLBACK_PLAN))
+    expect(TLE_POLICY.SATCAT_TIMEOUT_MS).toBeGreaterThan(satcatWorstCaseMs())
     expect(TLE_POLICY.SATCAT_TIMEOUT_MS).toBeLessThanOrEqual(worst + 30000)
     expect(TLE_POLICY.SATCAT_TIMEOUT_MS).toBe(TLE_POLICY.WORKER_TIMEOUT_MS)
   })

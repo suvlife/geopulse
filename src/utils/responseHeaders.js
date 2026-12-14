@@ -4,6 +4,7 @@
 // 这里不重复名单，只负责把收到的值解析成稳定的前端信号，供 TLE / 航班 / 台风共用：
 //   Retry-After  秒数或 HTTP 日期 → 建议等待秒数
 //   X-Cache      HIT / MISS / STALE（大小写不敏感）
+//   X-Cache-Age  秒 → 毫秒（边缘副本已存放时长；缺失/非法必须是 null，不能伪造 0）
 //   X-Stale      '1' / true
 //   X-Stale-Age  秒 → 毫秒（头缺失必须是 null，不能变成“刚存下的副本”）
 //   X-Source     上游来源标识（primary / fallback / adsb.lol / …）
@@ -49,6 +50,8 @@ export function readWorkerHeaders(headers, { now = Date.now() } = {}) {
   const stale = staleRaw === '1' || staleRaw === 1 || staleRaw === true || cache === 'STALE'
   const ageRaw = headerGet(headers, 'X-Stale-Age')
   const ageSec = ageRaw == null || ageRaw === '' ? NaN : Number(ageRaw)
+  const cacheAgeRaw = headerGet(headers, 'X-Cache-Age')
+  const cacheAgeSec = cacheAgeRaw == null || String(cacheAgeRaw).trim() === '' ? NaN : Number(cacheAgeRaw)
   const sourceRaw = headerGet(headers, 'X-Source')
   const upstreamRaw = headerGet(headers, 'X-Upstream-Name')
   const upstreamErrorRaw = headerGet(headers, 'X-Upstream-Error')
@@ -56,6 +59,7 @@ export function readWorkerHeaders(headers, { now = Date.now() } = {}) {
     cache,
     stale,
     staleAgeMs: Number.isFinite(ageSec) ? Math.max(0, ageSec) * 1000 : null,
+    cacheAgeMs: Number.isFinite(cacheAgeSec) && cacheAgeSec >= 0 ? cacheAgeSec * 1000 : null,
     source: sourceRaw == null || String(sourceRaw).trim() === '' ? null : String(sourceRaw).trim(),
     upstreamName: upstreamRaw == null ? null : String(upstreamRaw).trim().toLowerCase(),
     upstreamError: upstreamErrorRaw == null ? null : String(upstreamErrorRaw).trim(),

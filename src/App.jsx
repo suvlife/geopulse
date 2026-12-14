@@ -347,7 +347,10 @@ export default function App() {
         loading: ty.source === 'loading', refreshing: ty.refreshing, error: ty.error,
         count: ty.typhoons.length, updatedAt: ty.updatedAt, now, staleMs: STALE_MS.typhoon,
         stale: ty.stale, degraded: ty.degraded, demo: ty.source === 'sample', snapshot: ty.source === 'history',
-      }), { module: 'typhoon', error: ty.error ? errorReason(ty.error) : null, updatedAt: ty.updatedAt, now }),
+      }), {
+        module: 'typhoon', error: ty.error ? errorReason(ty.error) : null,
+        updatedAt: ty.updatedAt, now, retryAfterS: ty.retryAfterS,
+      }),
       quake: statusCopy(resolveDataStatus({
         loading: eq.loading, refreshing: eq.refreshing, error: eq.error,
         // 计数用未过滤的原始总数：筛选后为空不代表数据源为空
@@ -377,7 +380,7 @@ export default function App() {
     }
   }, [
     now,
-    ty.source, ty.error, ty.typhoons.length, ty.updatedAt, ty.refreshing, ty.stale, ty.degraded,
+    ty.source, ty.error, ty.typhoons.length, ty.updatedAt, ty.refreshing, ty.stale, ty.degraded, ty.retryAfterS,
     eq.loading, eq.error, eq.updatedAt, eq.refreshing, eq.stale, eq.degraded, eq.quakes,
     fl.loading, fl.error, fl.updatedAt, fl.refreshing, fl.stale, fl.degraded, fl.flights.length,
     satStatus,
@@ -1042,6 +1045,8 @@ export default function App() {
       tleAge={sat.tleAge}
       tleWarn={sat.tleWarn}
       tleExpired={sat.tleExpired}
+      satcatError={sat.satcatError}
+      satcatRetryAfterS={sat.satcatRetryAfterS}
       status={statuses.satellite}
       open={panelOpen}
       onToggle={togglePanel}
@@ -1073,7 +1078,7 @@ export default function App() {
   ) : isShip ? (
     <ShipPanel
       ships={ship.ships} selected={selectedShip} onSelect={onSelectShip} onClear={onClearShip}
-      mode={ship.mode} error={ship.error} source={ship.source} updatedAt={ship.updatedAt}
+      mode={ship.mode} error={ship.error} updatedAt={ship.updatedAt}
       colorBy={shipColorBy} setColorBy={setShipColorBy}
       visibleTypes={visibleTypes} setVisibleTypes={setVisibleTypes}
       visibleCountries={visibleCountries} setVisibleCountries={setVisibleCountries}
@@ -1092,6 +1097,7 @@ export default function App() {
       playing={playing} setPlaying={setPlaying} speed={speed} setSpeed={setSpeed}
       agencies={agencies} setAgencies={setAgencies}
       source={ty.source} origin={typhoonOrigin} error={ty.error} now={now} updatedAt={ty.updatedAt}
+      retryAfterS={ty.retryAfterS}
       status={statuses.typhoon}
       open={panelOpen}
       onToggle={togglePanel}

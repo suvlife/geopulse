@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, useCallback } from 'react'
 import { windToCat } from '../utils/scales.js'
 import { buildSampleTyphoon } from '../data/sampleTyphoon.js'
-import { FRONTEND_TIMEOUTS } from './timeouts.js'
+import { FRONTEND_TIMEOUTS, isRetryDeferred, retryAfterUntil } from './timeouts.js'
 import { readWorkerHeaders } from '../utils/responseHeaders.js'
 
 // istrongcloud 年度文件(active.json 已下线);直连优先,Worker 代理兜底
@@ -21,6 +21,7 @@ function listUrls(year = new Date().getFullYear()) {
 export async function fetchList(signal, meta = null) {
   const y = new Date().getFullYear()
   let lastErr
+  let retryAfterS = null
   for (const year of [y, y - 1]) {
     try {
       const yearMeta = meta ? {} : null
@@ -34,10 +35,19 @@ export async function fetchList(signal, meta = null) {
       }
     } catch (e) {
       if (signal?.aborted) throw e
+      if (Number.isFinite(Number(e?.retryAfterS)) && Number(e.retryAfterS) > 0) {
+        retryAfterS = Math.max(retryAfterS ?? 0, Number(e.retryAfterS))
+      }
       lastErr = e
     }
   }
-  throw lastErr || new Error('empty-list')
+  const err = lastErr || new Error('empty-list')
+  if (retryAfterS != null) {
+    const own = Number(err?.retryAfterS)
+    err.retryAfterS = Number.isFinite(own) && own > 0
+      ? Math.max(own, retryAfterS) : retryAfterS
+  }
+  throw err
 }
 
 const detailUrls = (id) => [
@@ -62,8 +72,9 @@ function abortAfter(signal, ms) {
   return AbortSignal.any ? AbortSignal.any([signal, timeout]) : signal
 }
 
-async function fetchFirst(urls, signal, timeout = FRONTEND_TIMEOUTS.typhoonList, meta = null) {
+export async function fetchFirst(urls, signal, timeout = FRONTEND_TIMEOUTS.typhoonList, meta = null) {
   let lastErr
+  let retryAfterS = null
   for (const u of urls) {
     try {
       const r = await fetch(u, { signal: abortAfter(signal, timeout) })
@@ -79,10 +90,20 @@ async function fetchFirst(urls, signal, timeout = FRONTEND_TIMEOUTS.typhoonList,
       return data
     } catch (e) {
       if (signal?.aborted) throw e
+      // 逐源回退时任一源给出的 Retry-After 都要保留(取最大等待),不能被子源失败覆盖丢失
+      if (Number.isFinite(Number(e?.retryAfterS)) && Number(e.retryAfterS) > 0) {
+        retryAfterS = Math.max(retryAfterS ?? 0, Number(e.retryAfterS))
+      }
       lastErr = e
     }
   }
-  throw lastErr || new Error('all sources failed')
+  const err = lastErr || new Error('all sources failed')
+  if (retryAfterS != null) {
+    const own = Number(err?.retryAfterS)
+    err.retryAfterS = Number.isFinite(own) && own > 0
+      ? Math.max(own, retryAfterS) : retryAfterS
+  }
+  throw err
 }
 
 export function parseTime(s) {
@@ -199,11 +220,25 @@ export function useTyphoons(enabled = true) {
     updatedAt: null,
     // Worker 响应头契约:X-Source(primary/fallback) / X-Cache / X-Stale
     origin: null,
+    // Retry-After(秒):仅作为可读等待说明与自动轮询门控,不伪造 0
+    retryAfterS: null,
   })
   const seqRef = useRef(0)
   const ctrlRef = useRef(null)
+  const retryUntilRef = useRef(0)
 
-  const load = useCallback(async () => {
+  // 把 Retry-After 写入门控窗口;返回规范化后的秒数(无效/缺失 -> null)
+  const applyRetryAfter = (seconds) => {
+    const s = seconds == null || seconds === '' ? NaN : Number(seconds)
+    const normalized = Number.isFinite(s) && s > 0 ? s : null
+    retryUntilRef.current = retryAfterUntil(Date.now(), normalized) ?? 0
+    return normalized
+  }
+
+  const load = useCallback(async (options = {}) => {
+    const manual = Boolean(options?.manual)
+    // 自动轮询 / visibility 恢复在 Retry-After 等待窗口内不发上游请求;手动刷新可尝试
+    if (!manual && isRetryDeferred(Date.now(), retryUntilRef.current)) return
     const seq = ++seqRef.current
     ctrlRef.current?.abort()
     const ctrl = new AbortController()
@@ -231,12 +266,26 @@ export function useTyphoons(enabled = true) {
             // Worker 详情最坏 9s;12s 预算避免在合法回源完成前 abort(A-11)
             const raw = await fetchFirst(detailUrls(t.tfbh ?? t.ident), ctrl.signal, FRONTEND_TIMEOUTS.typhoonDetail, meta)
             return { typhoon: normalize(raw), meta }
-          } catch { return { typhoon: null, meta } }
+          } catch (e) {
+            // 详情失败路径同样保留 Retry-After(A-38),不能因 catch 吞掉
+            if (Number.isFinite(Number(e?.retryAfterS)) && Number(e.retryAfterS) > 0) {
+              meta.retryAfterS = Number(e.retryAfterS)
+            }
+            return { typhoon: null, meta }
+          }
         })
       )
       if (seq !== seqRef.current) return
       const typhoons = detailResults.map((r) => r.typhoon).filter(Boolean)
-      if (!typhoons.length) throw new Error('no-detail')
+      const retryCandidates = [listMeta.retryAfterS, ...detailResults.map((r) => r.meta?.retryAfterS)]
+        .filter((v) => Number.isFinite(Number(v)) && Number(v) > 0)
+        .map(Number)
+      const retryAfterS = retryCandidates.length ? Math.max(...retryCandidates) : null
+      if (!typhoons.length) {
+        const err = new Error('no-detail')
+        if (retryAfterS != null) err.retryAfterS = retryAfterS
+        throw err
+      }
       const detailMeta = detailResults.map((r) => r.meta).find((m) => m && (m.via || m.source || m.cache)) || {}
       // 列表成功来源优先(direct/worker+primary/fallback);详情头只补充缓存信号
       const origin = {
@@ -247,19 +296,25 @@ export function useTyphoons(enabled = true) {
         staleAgeMs: listMeta.staleAgeMs ?? detailMeta.staleAgeMs ?? null,
         year: listMeta.year ?? null,
       }
-      setState({ typhoons, source: current.length ? 'live' : 'history', error: null, updatedAt: Date.now(), origin })
+      const normalizedRetry = applyRetryAfter(retryAfterS)
+      setState({
+        typhoons, source: current.length ? 'live' : 'history', error: null,
+        updatedAt: Date.now(), origin, retryAfterS: normalizedRetry,
+      })
     } catch (e) {
       if (seq !== seqRef.current || e.name === 'AbortError') return
+      const retryAfterS = applyRetryAfter(e?.retryAfterS)
       // 定时刷新失败时保留上一份真实数据(只有首次失败才降级演示数据)
       setState((s) => {
         if (s.typhoons.length && s.source !== 'sample') {
-          return { ...s, error: e.message }
+          return { ...s, error: e.message, retryAfterS }
         }
         return {
           typhoons: [buildSampleTyphoon()],
           source: 'sample',
           error: e.message,
           updatedAt: Date.now(),
+          retryAfterS,
         }
       })
     }
@@ -287,5 +342,8 @@ export function useTyphoons(enabled = true) {
     }
   }, [enabled, load])
 
-  return { ...state, refresh: load }
+  // 手动刷新绕过 Retry-After 门控(用户明确要求立即重试)
+  const refresh = useCallback(() => load({ manual: true }), [load])
+
+  return { ...state, refresh }
 }

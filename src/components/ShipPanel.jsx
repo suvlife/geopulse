@@ -120,7 +120,6 @@ export default function ShipPanel({
       mode="ship"
       title="船舶追踪"
       icon="🚢"
-      source={source}
       status={panelStatus}
       open={open}
       onToggle={onToggle}
@@ -210,7 +209,7 @@ export default function ShipPanel({
       {mode === 'demo' && (
         <>
           <h3 className="section-title">
-            ⏱ 模拟速度
+            <span aria-hidden="true">⏱</span> 模拟速度
             <span className="section-sub clock">
               {simTimeRef?.current ? new Date(simTimeRef.current.time).toISOString().slice(0, 19).replace('T', ' ') + 'Z' : ''}
             </span>
@@ -222,7 +221,7 @@ export default function ShipPanel({
               value={simSpeed}
               onChange={(s) => setSimSpeed(s)}
             />
-            <button type="button" className="speed-btn gp-focusable" aria-label="把模拟时间回到当前真实时间" onClick={resetSim}>⏮ 现在</button>
+            <button type="button" className="speed-btn gp-focusable" aria-label="把模拟时间回到当前真实时间" onClick={resetSim}><span aria-hidden="true">⏮</span> 现在</button>
           </div>
         </>
       )}
@@ -289,13 +288,13 @@ export default function ShipPanel({
             </div>
           </RowButton>
         ))}
-        {pending && (
+        {pending && !error && (
           <div className="empty gp-empty" data-state="loading">
             <span className="gp-empty-art" aria-hidden="true" />
             {COPY.ship.loading}
           </div>
         )}
-        {!pending && !filtered.length && (
+        {!pending && !filtered.length && (!error || ships.length > 0) && (
           <div className="empty gp-empty" data-state="empty">
             <span className="gp-empty-art" aria-hidden="true" />
             {hasFilter ? COPY.ship.empty.noMatch : COPY.ship.empty.list}
@@ -304,7 +303,7 @@ export default function ShipPanel({
       </div>
 
       <footer className="foot-note">
-        {COPY.ship.footnote(source)}
+        {COPY.ship.footnote(mode)}
       </footer>
     </PanelFrame>
   )

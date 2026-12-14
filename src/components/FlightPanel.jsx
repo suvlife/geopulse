@@ -166,7 +166,7 @@ export default function FlightPanel({
             <div className="detail-meta">正在查询航线与照片…</div>
           )}
 
-          {sel.emergency && <div className="error-tip" style={{ marginTop: 8 }}>⚠️ {COPY.flight.emergency.label}：{emergencyLabel(sel.emergency)}</div>}
+          {sel.emergency && <div className="error-tip" style={{ marginTop: 8 }}><span aria-hidden="true">⚠️</span> {COPY.flight.emergency.label}：{emergencyLabel(sel.emergency)}</div>}
           <div className="flight-detail-grid">
             <div><i>高度</i><span className="gp-num">{sel.onGround ? '地面' : sel.altM != null ? `${sel.altM} m` : '—'}</span></div>
             <div><i>地速</i><span className="gp-num">{sel.speedKmh != null ? `${sel.speedKmh} km/h` : '—'}</span></div>
@@ -206,13 +206,13 @@ export default function FlightPanel({
             </div>
           </RowButton>
         ))}
-        {pending && !flights.length && (
+        {pending && !flights.length && !error && (
           <div className="empty gp-empty" data-state="loading">
             <span className="gp-empty-art" aria-hidden="true" />
             {COPY.flight.loading}
           </div>
         )}
-        {!pending && !filtered.length && (
+        {!pending && !filtered.length && (!error || flights.length > 0) && (
           <div className="empty gp-empty" data-state="empty">
             <span className="gp-empty-art" aria-hidden="true" />
             {q ? COPY.flight.empty.noMatch : COPY.flight.empty.list}

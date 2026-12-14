@@ -17,3 +17,22 @@ export const FRONTEND_TIMEOUTS = Object.freeze({
   tle: TLE_POLICY.WORKER_TIMEOUT_MS,
   satcat: TLE_POLICY.SATCAT_TIMEOUT_MS,
 })
+
+// ── Retry-After 等待窗口门控（A-38）────────────────────────────────────
+// 上游明确要求等待时，自动轮询 / visibility 恢复在窗口内不得继续打上游；
+// 手动刷新由调用方显式绕过（manual=true）。纯函数便于单测。
+export function retryAfterUntil(now, retryAfterS) {
+  const s = retryAfterS == null || retryAfterS === '' ? NaN : Number(retryAfterS)
+  if (!Number.isFinite(s) || s <= 0) return null
+  const n = Number(now)
+  if (!Number.isFinite(n)) return null
+  return n + s * 1000
+}
+
+/** 当前是否仍在 Retry-After 等待窗口内（true = 应推迟自动请求）。 */
+export function isRetryDeferred(now, retryUntil) {
+  if (retryUntil == null || retryUntil === '') return false
+  const until = Number(retryUntil)
+  const n = Number(now)
+  return Number.isFinite(n) && Number.isFinite(until) && n < until
+}

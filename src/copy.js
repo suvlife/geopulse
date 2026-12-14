@@ -35,7 +35,7 @@ export const COPY = {
     basemapLoading: '底图加载中…',
     // 卫星地球是按需懒加载的独立 chunk,加载/失败文案同样集中在 copy.js
     globeLoading: '卫星地球加载中…',
-    globeLoadFailed: '🛰 卫星地球加载失败',
+    globeLoadFailed: '卫星地球加载失败',
     globeRetry: '重新加载卫星地球',
     // 使用指南面板同样是按需懒加载的独立 chunk
     helpLoading: '使用指南加载中…',
@@ -125,6 +125,10 @@ export const COPY = {
     },
     // 顶栏时间对卫星显示的是 TLE 纪元(星历时间),不是拉取时间
     timeLabel: '星历时间',
+    // SATCAT 档案加载失败:详情区必须给出原因与可读等待,不能静默
+    satcat: {
+      failed: (reason, wait) => `卫星档案加载失败：${reason}${wait ? `；上游要求等待约 ${wait}后再试` : ''}。`,
+    },
     footnote: '数据源：CelesTrak NORAD GP（TLE，每 2h 刷新 / 构建快照；上游不可用时回退站点快照，顶部显示星历时间）+ SATCAT 档案 · SGP4 本地推算，卫星逐帧连续运动 · 时间可加速至 1000× · 3D 地球可拖拽 / 缩放 / 旋转，点任意卫星查看照片与档案',
   },
 
@@ -148,7 +152,11 @@ export const COPY = {
       demo: '演示数据（基于真实航道模拟）',
       connecting: '正在连接 AIS 实时流（经 Worker）',
     },
-    footnote: (source) => `数据源：${source} · 实时流经 Worker 单例代理 aisstream（Key 存服务端），连续重连失败时自动回退到演示数据 · 国籍按 MMSI MID 识别 · 点击船舶查看完整档案`,
+    // 来源只在面板徽标呈现(aisstream · 状态);footer 不再重复来源、不提 aisstream 与「实时流」。
+    // 连接中不出现「演示数据」措辞，避免被误读为当前已在演示模式。
+    footnote: (mode) => (mode === 'connecting'
+      ? '船舶数据经 Worker 单例代理转发（Key 存服务端） · 国籍按 MMSI MID 识别 · 点击船舶查看完整档案'
+      : '船舶数据经 Worker 单例代理转发（Key 存服务端），连续重连失败时自动回退到演示数据 · 国籍按 MMSI MID 识别 · 点击船舶查看完整档案'),
   },
 }
 

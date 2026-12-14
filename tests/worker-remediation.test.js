@@ -972,6 +972,122 @@ describe('A-31 Worker /flights 经 waitUntil 转发单例 TrailHub', () => {
   })
 })
 
+describe('A-01 /flights X-Cache-Age 服务端缓存年龄', () => {
+  const flightBody = {
+    ac: [
+      { hex: 'abc123', flight: 'CA123', lat: 31, lon: 121, alt_baro: 30000, gs: 400, track: 90, seen_pos: 1, dst: 5 },
+    ],
+    source: 'adsb.lol',
+  }
+  const cacheKeyFor = (u) => `https://cache.geopulse.internal/v3?u=${encodeURIComponent(u)}`
+
+  it('MISS 响应 X-Cache-Age: 0,写入缓存的副本保存 X-Stored-At', async () => {
+    vi.useFakeTimers()
+    try {
+      const t0 = 1_800_000_000_000
+      vi.setSystemTime(t0)
+      const cache = makeCache()
+      stubFetch(async () => new Response(JSON.stringify(flightBody), {
+        status: 200, headers: { 'content-type': 'application/json' },
+      }))
+      const { res } = await callWorker('/flights?lat=31&lon=121&dist=250', { cache, env: {} })
+      expect(res.status).toBe(200)
+      expect(res.headers.get('X-Cache')).toBe('MISS')
+      expect(res.headers.get('X-Cache-Age')).toBe('0')
+      expect(res.headers.get('Access-Control-Expose-Headers')).toContain('X-Cache-Age')
+      const body = await res.json()
+      expect(body.now).toBe(t0)
+      const key = cacheKeyFor('https://api.adsb.lol/v2/point/31/121/250')
+      const cached = cache.store.get(key)
+      expect(cached).toBeTruthy()
+      expect(cached.headers.get('X-Stored-At')).toBe(String(t0))
+      expect(cached.headers.get('X-Source')).toBe('adsb.lol')
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('HIT 按 X-Stored-At 与 Worker 服务端时钟计算年龄,且不破坏响应体与既有头', async () => {
+    vi.useFakeTimers()
+    try {
+      const t0 = 1_800_000_000_000
+      vi.setSystemTime(t0)
+      const cache = makeCache()
+      stubFetch(async () => new Response(JSON.stringify(flightBody), {
+        status: 200, headers: { 'content-type': 'application/json' },
+      }))
+      const first = await callWorker('/flights?lat=31&lon=121&dist=250', { cache, env: {} })
+      expect(first.res.headers.get('X-Cache')).toBe('MISS')
+      const firstBody = await first.res.json()
+
+      // 180s 后命中边缘缓存:服务端日期已推进,响应体保持原抓取时刻
+      vi.setSystemTime(t0 + 180_000)
+      const calls = stubFetch(async () => { throw new Error('HIT must not refetch') })
+      const { res } = await callWorker('/flights?lat=31&lon=121&dist=250', { cache, env: {} })
+      expect(calls).toHaveLength(0)
+      expect(res.status).toBe(200)
+      expect(res.headers.get('X-Cache')).toBe('HIT')
+      expect(res.headers.get('X-Cache-Age')).toBe('180')
+      expect(res.headers.get('Cache-Control')).toBe('public, max-age=30')
+      expect(res.headers.get('X-Source')).toBe('adsb.lol')
+      expect(res.headers.get('Access-Control-Expose-Headers')).toContain('X-Cache-Age')
+      const body = await res.json()
+      expect(body).toEqual(firstBody)
+      expect(body.now).toBe(t0)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('HIT 旧缓存缺 X-Stored-At 时回退 body.now;两者都缺则为 0 并保留原响应体', async () => {
+    vi.useFakeTimers()
+    try {
+      const now = 1_800_000_000_000
+      vi.setSystemTime(now)
+      const cache = makeCache()
+      const key = cacheKeyFor('https://api.adsb.lol/v2/point/33/123/250')
+      const legacyBody = {
+        ac: [{ hex: 'abc123', lat: 33, lon: 123 }],
+        source: 'adsb.fi',
+        now: now - 180_000,
+      }
+      cache.store.set(key, new Response(JSON.stringify(legacyBody), {
+        status: 200,
+        headers: {
+          'Content-Type': 'application/json',
+          'Cache-Control': 'public, max-age=180',
+          'X-Source': 'adsb.fi',
+        },
+      }))
+      const calls = stubFetch(async () => { throw new Error('HIT must not refetch') })
+      const { res } = await callWorker('/flights?lat=33&lon=123&dist=250', { cache, env: {} })
+      expect(calls).toHaveLength(0)
+      expect(res.status).toBe(200)
+      expect(res.headers.get('X-Cache')).toBe('HIT')
+      expect(res.headers.get('X-Cache-Age')).toBe('180')
+      expect(res.headers.get('Cache-Control')).toBe('public, max-age=30')
+      expect(res.headers.get('X-Source')).toBe('adsb.fi')
+      expect(await res.json()).toEqual(legacyBody)
+
+      // 更旧的缓存副本连 body.now 也没有:年龄回退为 0,响应体照常返回
+      const cache2 = makeCache()
+      const key2 = cacheKeyFor('https://api.adsb.lol/v2/point/34/124/250')
+      const noNowBody = { ac: [], source: 'none' }
+      cache2.store.set(key2, new Response(JSON.stringify(noNowBody), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json', 'Cache-Control': 'public, max-age=30' },
+      }))
+      const { res: res2 } = await callWorker('/flights?lat=34&lon=124&dist=250', { cache: cache2, env: {} })
+      expect(res2.status).toBe(200)
+      expect(res2.headers.get('X-Cache')).toBe('HIT')
+      expect(res2.headers.get('X-Cache-Age')).toBe('0')
+      expect(await res2.json()).toEqual(noNowBody)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+})
+
 describe('A-31 wrangler 部署契约', () => {
   const toml = readFileSync(new URL('../worker/wrangler.toml', import.meta.url), 'utf8')
   it('声明 TRAIL_HUB 绑定与 v2 new_sqlite_classes,保留 v1 AISHub 与 TRAILS KV', () => {
@@ -1225,12 +1341,13 @@ describe('A-38 Worker CORS / Retry-After 契约与 A-11 Budget 导出', () => {
   it('CORS Expose-Headers 暴露 Retry-After 与全部 X-* 契约头;OPTIONS 带同名单', async () => {
     const { res } = await callWorker('/', { cache: makeCache() })
     const exposed = res.headers.get('Access-Control-Expose-Headers') || ''
-    for (const h of ['X-Cache', 'X-Source', 'X-Stale', 'X-Stale-Age', 'X-Upstream-Error', 'X-Upstream-Name', 'Retry-After']) {
+    for (const h of ['X-Cache', 'X-Cache-Age', 'X-Source', 'X-Stale', 'X-Stale-Age', 'X-Upstream-Error', 'X-Upstream-Name', 'Retry-After']) {
       expect(exposed.split(',').map((s) => s.trim())).toContain(h)
     }
     const opt = await callWorker('/', { method: 'OPTIONS', cache: makeCache() })
     expect(opt.res.status).toBe(200)
     expect(opt.res.headers.get('Access-Control-Expose-Headers')).toBe(exposed)
+    expect(opt.res.headers.get('Access-Control-Expose-Headers')).toContain('X-Cache-Age')
   })
 
   it('503 去重响应带 Retry-After: 1800 且可通过 CORS 读取', async () => {

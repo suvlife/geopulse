@@ -7,7 +7,7 @@ import SearchField from './ui/SearchField.jsx'
 import SegmentedControl from './ui/SegmentedControl.jsx'
 import ToggleChip from './ui/ToggleChip.jsx'
 import {
-  resultCountCopy, tleStatusCopy, panelBadge,
+  resultCountCopy, tleStatusCopy, panelBadge, retryAfterText,
 } from '../utils/interaction.js'
 import { COPY, errorReason } from '../copy.js'
 
@@ -26,6 +26,7 @@ export default function SatellitePanel({
   speed, setTimeSpeed, resetTime, simTimeRef,
   showFootprint, setShowFootprint,
   loading, progress, error, updatedAt, tleAge, tleWarn, tleExpired,
+  satcatError = null, satcatRetryAfterS = null,
   status = null, open = true, onToggle = null, onRetry = null, onClear = null,
   revealKey = null,
 }) {
@@ -163,13 +164,18 @@ export default function SatellitePanel({
       </div>
 
       <h3 className="section-title">
-        ⏱ 时间控制
+        <span aria-hidden="true">⏱</span> 时间控制
         <span className="section-sub clock" aria-label={`模拟时间 ${clock}`}>{clock}</span>
       </h3>
       <div className="control-row">
         <SegmentedControl
           label="时间流速"
-          options={SPEED_OPTIONS.map((s) => ({ key: s, label: s === 0 ? '⏸' : `${s}×` }))}
+          options={SPEED_OPTIONS.map((s) => ({
+            key: s,
+            label: s === 0
+              ? <><span aria-hidden="true">⏸</span><span className="gp-sr-only">暂停</span></>
+              : `${s}×`,
+          }))}
           value={speed}
           onChange={(s) => setTimeSpeed(s)}
         />
@@ -178,7 +184,7 @@ export default function SatellitePanel({
           className="speed-btn gp-focusable"
           aria-label="把模拟时间回到当前真实时间"
           onClick={resetTime}
-        >⏮ 现在</button>
+        ><span aria-hidden="true">⏮</span> 现在</button>
       </div>
 
       <h3 className="section-title">星座分组</h3>
@@ -201,8 +207,9 @@ export default function SatellitePanel({
       <div className="control-row wrap" style={{ marginTop: 10 }}>
         <ToggleChip
           active={showFootprint}
+          label="选中显示覆盖圈"
           onClick={() => setShowFootprint(!showFootprint)}
-        >🔵 选中显示覆盖圈</ToggleChip>
+        ><span aria-hidden="true">🔵</span> 选中显示覆盖圈</ToggleChip>
       </div>
 
       <SearchField
@@ -255,7 +262,7 @@ export default function SatellitePanel({
 
           {cat && (
             <div className="satcat-box">
-              <h3 className="section-title" style={{ margin: '10px 0 6px' }}>📋 档案（SATCAT）</h3>
+              <h3 className="section-title" style={{ margin: '10px 0 6px' }}><span aria-hidden="true">📋</span> 档案（SATCAT）</h3>
               <div className="flight-detail-grid">
                 {cat.owner && <div><i>所属</i><span className="gp-num">{cat.owner}</span></div>}
                 {cat.launch && <div><i>发射日期</i><span className="gp-num">{cat.launch}</span></div>}
@@ -264,6 +271,14 @@ export default function SatellitePanel({
                 {cat.apogee && <div><i>远地点</i><span className="gp-num">{cat.apogee.toFixed(0)}</span> km</div>}
                 {cat.perigee && <div><i>近地点</i><span className="gp-num">{cat.perigee.toFixed(0)}</span> km</div>}
               </div>
+            </div>
+          )}
+          {!cat && satcatError && (
+            <div className="satcat-box" role="status">
+              <h3 className="section-title" style={{ margin: '10px 0 6px' }}><span aria-hidden="true">📋</span> 档案（SATCAT）</h3>
+              <p className="detail-meta">
+                {COPY.satellite.satcat.failed(errorReason(satcatError), retryAfterText(satcatRetryAfterS))}
+              </p>
             </div>
           )}
 

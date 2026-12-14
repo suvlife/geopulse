@@ -28,6 +28,7 @@ export default function TyphoonPanel({
   timeIdx, setTimeIdx, playing, setPlaying, speed, setSpeed,
   agencies, setAgencies, source, origin = null, error, now,
   updatedAt = null, status = null, open = true, onToggle = null, onRetry = null,
+  retryAfterS = null,
   revealKey = null,
 }) {
   // 双保险:即便上层传入的下标越界(切换台风瞬间),也不让整页崩溃
@@ -46,7 +47,7 @@ export default function TyphoonPanel({
       demo: source === 'sample',
       snapshot: source === 'history',
     }),
-    { module: 'typhoon', error: error ? errorReason(error) : null, updatedAt, now },
+    { module: 'typhoon', error: error ? errorReason(error) : null, updatedAt, now, retryAfterS },
   )
   // 徽标统一由 status.code 派生（实时 / 已停编 / 演示数据 / 加载中 / 非实时）
   const panelStatus = panelBadge(st, { words: TY_BADGE_WORDS })
@@ -140,7 +141,7 @@ export default function TyphoonPanel({
         </div>
       </div>
 
-      <h3 className="section-title">⏱ 路径回放 <span className="section-sub">{fmtTime(current.time)}</span></h3>
+      <h3 className="section-title"><span aria-hidden="true">⏱</span> 路径回放 <span className="section-sub">{fmtTime(current.time)}</span></h3>
       <div className="playback">
         <button
           type="button"
@@ -152,7 +153,7 @@ export default function TyphoonPanel({
             setPlaying(!playing)
           }}
         >
-          {playing ? '⏸' : '▶'}
+          {playing ? <span aria-hidden="true">⏸</span> : <span aria-hidden="true">▶</span>}
         </button>
         <input
           type="range" min="0" max={typhoon.track.length - 1} value={idx}
@@ -175,7 +176,7 @@ export default function TyphoonPanel({
           aria-label="回到最新位置并显示预报"
           onClick={() => { setPlaying(false); setTimeIdx(typhoon.track.length - 1) }}
         >
-          ⏭ 回到最新位置（显示预报）
+          <span aria-hidden="true">⏭</span> 回到最新位置（显示预报）
         </button>
       )}
       {!isLatest && (
@@ -184,7 +185,7 @@ export default function TyphoonPanel({
 
       {isLatest && (
         <>
-          <h3 className="section-title">🛰 预报机构对比</h3>
+          <h3 className="section-title"><span aria-hidden="true">🛰</span> 预报机构对比</h3>
           <div className="agency-row">
             {Object.keys(typhoon.forecasts).map((a) => (
               <ToggleChip
@@ -202,7 +203,7 @@ export default function TyphoonPanel({
         </>
       )}
 
-      <h3 className="section-title">🏙 城市波及倒计时 <span className="section-sub">距路径 320km 内</span></h3>
+      <h3 className="section-title"><span aria-hidden="true">🏙</span> 城市波及倒计时 <span className="section-sub">距路径 320km 内</span></h3>
       <div className="impact-list">
         {impacts.length === 0 && (
           <div className="empty gp-empty" data-state="empty">
@@ -221,10 +222,10 @@ export default function TyphoonPanel({
         ))}
       </div>
 
-      <h3 className="section-title">🧰 应急指南</h3>
+      <h3 className="section-title"><span aria-hidden="true">🧰</span> 应急指南</h3>
       {GUIDES.map((g) => (
         <details key={g.title} className="guide">
-          <summary>{g.icon} {g.title}</summary>
+          <summary><span aria-hidden="true">{g.icon}</span> {g.title}</summary>
           <ul>{g.tips.map((t) => <li key={t}>{t}</li>)}</ul>
         </details>
       ))}

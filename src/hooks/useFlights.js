@@ -29,6 +29,24 @@ export function sourceLabel(header, bodySource) {
   return raw && raw !== 'none' ? raw : null
 }
 
+// A-01 / RED-01:统一计算航班时间口径。
+// - fetchedAt: 服务端抓取时刻(data.now)优先;缺失/非法才回退本机时钟。
+//   本机时钟可能比真实时间慢(serverNow > localNow),绝不能钳到 localNow。
+// - cacheAgeMs: Worker 的 X-Cache-Age(秒→毫秒)是缓存停留的唯一可信来源;
+//   头缺失/非法时才回退到 localNow - fetchedAt(不产生负年龄)。
+export function resolveFlightTiming(dataNow, localNow, headerCacheAgeMs = null) {
+  const rawNow = dataNow == null || dataNow === '' ? NaN : Number(dataNow)
+  const serverNow = Number.isFinite(rawNow) ? rawNow : NaN
+  const local = Number.isFinite(Number(localNow)) ? Number(localNow) : 0
+  const fetchedAt = Number.isFinite(serverNow) ? serverNow : local
+  const headerAge = headerCacheAgeMs != null && headerCacheAgeMs !== ''
+    && Number.isFinite(Number(headerCacheAgeMs))
+    ? Math.max(0, Number(headerCacheAgeMs))
+    : null
+  const cacheAgeMs = headerAge != null ? headerAge : Math.max(0, local - fetchedAt)
+  return { fetchedAt, cacheAgeMs }
+}
+
 // adsb.lol / adsb.fi 均为 readsb 格式。
 // cacheAgeMs:Worker 边缘缓存 HIT 时,响应体里的 data.now 是服务端抓取时刻,
 // 本地 Date.now() 可能已过去 180s;位置年龄必须把这段缓存停留算进去(A-01)。
@@ -75,7 +93,7 @@ function signalWithTimeout(ctrl, ms) {
 export function useFlights(center, enabled) {
   const [state, setState] = useState({
     flights: [], loading: false, error: null, updatedAt: null, source: null,
-    cache: null, stale: false, staleAgeMs: null, retryAfterS: null, trailsVersion: 0,
+    cache: null, stale: false, staleAgeMs: null, trailsVersion: 0,
   })
   const trailsRef = useRef(new Map()) // hex → [{coord, altM, time}]
   const centerRef = useRef(center)
@@ -100,17 +118,12 @@ export function useFlights(center, enabled) {
       if (seq !== seqRef.current) return
       if (data?.error) throw new Error(data.error)
 
-      // 以响应体 data.now 为服务端抓取时刻(缺失/null 才回退本地时钟):
-      // 180s 边缘缓存 HIT 时,本地 Date.now() 会比真实抓取晚最多 3 分钟。
-      // Number(null) 会变成 0,必须显式排除 null/空串。
-      const rawNow = data?.now
-      const serverNow = rawNow == null || rawNow === '' ? NaN : Number(rawNow)
-      const localNow = Date.now()
-      // 服务端时钟超前时钳到本机当前时间,避免出现未来抓取时刻与负年龄
-      const fetchedAt = Number.isFinite(serverNow) ? Math.min(serverNow, localNow) : localNow
-      const cacheAgeMs = Math.max(0, localNow - fetchedAt)
-      const flights = normalize(data, fetchedAt, cacheAgeMs)
+      // 先读响应头:X-Cache-Age 是 Worker 服务端时钟算出的缓存停留秒数,
+      // 本机时钟偏慢时仍能准确丢弃过期位置(RED-01 / A-01)。
       const signals = readWorkerHeaders(r.headers)
+      const localNow = Date.now()
+      const { fetchedAt, cacheAgeMs } = resolveFlightTiming(data?.now, localNow, signals.cacheAgeMs)
+      const flights = normalize(data, fetchedAt, cacheAgeMs)
       const source = sourceLabel(signals.source, data?.source)
 
       // 轨迹累积:每次轮询追加新位置,选中的飞机即可画出历史航路
@@ -135,11 +148,11 @@ export function useFlights(center, enabled) {
         error: null,
         updatedAt: fetchedAt,
         source,
-        // Worker 响应头契约:X-Cache / X-Stale / X-Stale-Age / Retry-After
+        // Worker 响应头契约:X-Cache / X-Stale / X-Stale-Age
+        // (/flights 不产生 Retry-After,不读取/保存假的重试等待信号)
         cache: signals.cache,
         stale: signals.stale,
         staleAgeMs: signals.staleAgeMs,
-        retryAfterS: signals.retryAfterS,
         trailsVersion: s.trailsVersion + 1,
       }))
     } catch (e) {

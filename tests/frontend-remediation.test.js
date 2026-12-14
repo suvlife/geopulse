@@ -1,15 +1,16 @@
 // 前端修复项回归：纯逻辑 / 图层 / 路由 / 契约守卫。
 // 运行时不依赖浏览器；无法在 node 中驱动的 effect 与 DOM 行为用 SSR 测试
 //（frontend-remediation-dom.test.jsx）或源码接线守卫锁定，不把静态守卫当作浏览器通过。
-import { describe, it, expect } from 'vitest'
+import { describe, it, expect, vi } from 'vitest'
 import { readFileSync, mkdtempSync, cpSync, writeFileSync, rmSync } from 'node:fs'
 import { spawnSync } from 'node:child_process'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-import { normalize } from '../src/hooks/useFlights.js'
-import { FRONTEND_TIMEOUTS } from '../src/hooks/timeouts.js'
+import { normalize, resolveFlightTiming } from '../src/hooks/useFlights.js'
+import { FRONTEND_TIMEOUTS, isRetryDeferred, retryAfterUntil } from '../src/hooks/timeouts.js'
+import { fetchList, fetchFirst } from '../src/hooks/useTyphoons.js'
 import {
   UPSTREAM, flightsWorstCaseMs, typhoonListWorstCaseMs, typhoonDetailWorstCaseMs,
   satcatWorstCaseMs, tleWorstCaseMs,
@@ -121,13 +122,43 @@ describe('A-01 航班缓存年龄', () => {
     expect(f.posAgeS).toBe(90)
   })
 
-  it('useFlights 消费 data.now 并钳到本机当前时间，再把 cacheAgeMs 传给 normalize', () => {
+  it('resolveFlightTiming：本机时钟慢 600s 时用 data.now + X-Cache-Age，seen_pos=30s 因 210s>180s 被丢弃', () => {
+    const realNow = 1_700_000_000_000
+    const localNow = realNow - 600_000 // 本机时钟慢 10 分钟
+    const dataNow = realNow - 180_000 // 服务端抓取于 180s 前，serverNow > localNow
+    expect(dataNow).toBeGreaterThan(localNow)
+    const { fetchedAt, cacheAgeMs } = resolveFlightTiming(dataNow, localNow, 180_000)
+    expect(fetchedAt).toBe(dataNow) // 不再 Math.min 钳到 localNow
+    expect(cacheAgeMs).toBe(180_000)
+    expect(normalize({ ac: [ac(30)] }, fetchedAt, cacheAgeMs)).toHaveLength(0)
+    // 恰好 180s 边界仍保留（0 + 180 = 180）
+    expect(normalize({ ac: [ac(0)] }, fetchedAt, cacheAgeMs)).toHaveLength(1)
+  })
+
+  it('resolveFlightTiming：正常时钟 / 响应头缺失回退本地时钟差值，不产生负年龄', () => {
+    const localNow = 1_700_000_010_000
+    expect(resolveFlightTiming(localNow - 10_000, localNow, 180_000))
+      .toEqual({ fetchedAt: localNow - 10_000, cacheAgeMs: 180_000 })
+    expect(resolveFlightTiming(localNow - 10_000, localNow, null))
+      .toEqual({ fetchedAt: localNow - 10_000, cacheAgeMs: 10_000 })
+    expect(resolveFlightTiming(null, localNow, null))
+      .toEqual({ fetchedAt: localNow, cacheAgeMs: 0 })
+    expect(resolveFlightTiming(localNow + 5_000, localNow, null).cacheAgeMs).toBe(0)
+    // 非法头回退本地差值；负数按 0 处理
+    expect(resolveFlightTiming(localNow - 10_000, localNow, 'oops').cacheAgeMs).toBe(10_000)
+    expect(resolveFlightTiming(localNow - 10_000, localNow, -500).cacheAgeMs).toBe(0)
+  })
+
+  it('useFlights 在 normalize 前读取响应头并消费 X-Cache-Age，不残留未消费的 Retry-After', () => {
     const src = read('src/hooks/useFlights.js')
-    expect(src).toContain('const rawNow = data?.now')
-    expect(src).toMatch(/rawNow == null \|\| rawNow === '' \? NaN : Number\(rawNow\)/)
-    expect(src).toMatch(/const fetchedAt = Number\.isFinite\(serverNow\) \? Math\.min\(serverNow, localNow\) : localNow/)
-    expect(src).toMatch(/const cacheAgeMs = Math\.max\(0, localNow - fetchedAt\)/)
-    expect(src).toMatch(/normalize\(data, fetchedAt, cacheAgeMs\)/)
+    expect(src).not.toMatch(/Math\.min\(serverNow, localNow\)/)
+    const headersAt = src.indexOf('const signals = readWorkerHeaders(r.headers)')
+    const normalizeAt = src.indexOf('normalize(data, fetchedAt, cacheAgeMs)')
+    expect(headersAt).toBeGreaterThan(-1)
+    expect(normalizeAt).toBeGreaterThan(headersAt)
+    expect(src).toMatch(/resolveFlightTiming\(data\?\.now, localNow, signals\.cacheAgeMs\)/)
+    expect(src).not.toMatch(/signals\.retryAfterS/)
+    expect(src).not.toMatch(/retryAfterS:/)
   })
 })
 
@@ -841,6 +872,7 @@ describe('A-38 响应头解析与文案消费', () => {
   it('readWorkerHeaders：大小写不敏感、缺失不伪造 0、stale 可由 X-Cache 推断', () => {
     const h = readWorkerHeaders({
       'x-cache': 'stale',
+      'x-cache-age': '12',
       'x-stale': '1',
       'x-source': 'primary',
       'x-upstream-name': 'Celestrak',
@@ -848,16 +880,25 @@ describe('A-38 响应头解析与文案消费', () => {
       'retry-after': '1800',
     }, { now: NOW })
     expect(h).toEqual({
-      cache: 'STALE', stale: true, staleAgeMs: null, source: 'primary',
+      cache: 'STALE', stale: true, staleAgeMs: null, cacheAgeMs: 12000, source: 'primary',
       upstreamName: 'celestrak', upstreamError: 'UPSTREAM_TIMEOUT', retryAfterS: 1800,
     })
     const hit = readWorkerHeaders({ get: (k) => (k.toLowerCase() === 'x-cache' ? 'HIT' : k.toLowerCase() === 'x-stale-age' ? '45' : null) }, { now: NOW })
     expect(hit.cache).toBe('HIT')
     expect(hit.stale).toBe(false)
     expect(hit.staleAgeMs).toBe(45000)
+    expect(hit.cacheAgeMs).toBeNull()
     expect(hit.retryAfterS).toBeNull()
+    // X-Cache-Age：'0' 是合法 0；缺失/空/非法/负数必须是 null（不伪造 0）
+    expect(readWorkerHeaders({ 'X-Cache-Age': '0' }).cacheAgeMs).toBe(0)
+    for (const bad of ['', 'oops', '-3', null, undefined]) {
+      expect(readWorkerHeaders({ 'X-Cache-Age': bad }).cacheAgeMs, String(bad)).toBeNull()
+    }
     const empty = readWorkerHeaders(null, { now: NOW })
-    expect(empty).toEqual({ cache: null, stale: false, staleAgeMs: null, source: null, upstreamName: null, upstreamError: null, retryAfterS: null })
+    expect(empty).toEqual({
+      cache: null, stale: false, staleAgeMs: null, cacheAgeMs: null, source: null,
+      upstreamName: null, upstreamError: null, retryAfterS: null,
+    })
   })
 
   it('flightSourceText / typhoonOriginText / retryAfterText 输出中文可读说明', () => {
@@ -902,23 +943,112 @@ describe('A-38 响应头解析与文案消费', () => {
     expect(snapshot.sourceLabel).not.toContain('本次回源')
   })
 
-  it('各 hook 消费 readWorkerHeaders / Retry-After / X-Cache，useSatellites 仅在 force 时 no-store', () => {
-    const flights = read('src/hooks/useFlights.js')
-    expect(flights).toMatch(/readWorkerHeaders\(r\.headers\)/)
-    expect(flights).toMatch(/retryAfterS: signals\.retryAfterS/)
-    expect(flights).toMatch(/cache: signals\.cache/)
+  it('Retry-After 门控纯函数：窗口内停止自动加载，窗口后恢复；缺失/非法不拖延', () => {
+    const until = retryAfterUntil(NOW, 1800)
+    expect(until).toBe(NOW + 1_800_000)
+    // 自动加载门控（!isRetryDeferred）：窗口内为 false，到点后恢复 true
+    const autoLoadAllowed = (now) => !isRetryDeferred(now, until)
+    expect(isRetryDeferred(NOW, until)).toBe(true)
+    expect(isRetryDeferred(NOW + 1_799_999, until)).toBe(true)
+    expect(isRetryDeferred(NOW + 1_800_000, until)).toBe(false)
+    expect(autoLoadAllowed(NOW)).toBe(false)
+    expect(autoLoadAllowed(NOW + 1_799_999)).toBe(false)
+    expect(autoLoadAllowed(NOW + 1_800_000)).toBe(true)
+    expect(autoLoadAllowed(NOW + 5_000_000)).toBe(true)
+    expect(retryAfterUntil(NOW, null)).toBeNull()
+    expect(retryAfterUntil(NOW, 0)).toBeNull()
+    expect(retryAfterUntil(NOW, 'bad')).toBeNull()
+    expect(isRetryDeferred(NOW, null)).toBe(false)
+    expect(isRetryDeferred(NOW, 0)).toBe(false)
+  })
+
+  it('fetchList 错误保留 Retry-After 秒数（含跨年回退后的最终错误）', async () => {
+    const headers = { get: (k) => (String(k).toLowerCase() === 'retry-after' ? '1800' : null) }
+    const fetchStub = vi.fn(async () => ({ ok: false, status: 503, headers, json: async () => ({}) }))
+    vi.stubGlobal('fetch', fetchStub)
+    try {
+      let caught = null
+      try { await fetchList() } catch (e) { caught = e }
+      expect(caught).toBeTruthy()
+      expect(caught.retryAfterS).toBe(1800)
+      expect(fetchStub.mock.calls.length).toBeGreaterThanOrEqual(2)
+    } finally {
+      vi.unstubAllGlobals()
+    }
+    // 逐源回退时，只有首个 URL 返回 Retry-After，后续错误没有该头也不能丢
+    let call = 0
+    const firstOnly = vi.fn(async () => {
+      call += 1
+      return {
+        ok: false, status: 503,
+        headers: { get: (k) => (call === 1 && String(k).toLowerCase() === 'retry-after' ? '1800' : null) },
+        json: async () => ({}),
+      }
+    })
+    vi.stubGlobal('fetch', firstOnly)
+    try {
+      let caught = null
+      try { await fetchList() } catch (e) { caught = e }
+      expect(caught).toBeTruthy()
+      expect(caught.retryAfterS).toBe(1800)
+      expect(firstOnly.mock.calls.length).toBeGreaterThanOrEqual(2)
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('详情源 fetchFirst 错误保留 Retry-After 秒数（逐源回退不丢首个源的等待头）', async () => {
+    let call = 0
+    const detailFetch = vi.fn(async () => {
+      call += 1
+      return {
+        ok: false, status: 503,
+        headers: { get: (k) => (call === 1 && String(k).toLowerCase() === 'retry-after' ? '1800' : null) },
+        json: async () => ({}),
+      }
+    })
+    vi.stubGlobal('fetch', detailFetch)
+    try {
+      let caught = null
+      try { await fetchFirst(['https://a.invalid/detail', 'https://b.invalid/detail']) } catch (e) { caught = e }
+      expect(caught).toBeTruthy()
+      expect(caught.retryAfterS).toBe(1800)
+      expect(detailFetch.mock.calls.length).toBe(2)
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('useTyphoons / useSatellites 自动加载经过 Retry-After 门控（手动刷新可绕过），X-Cache 契约保留', () => {
+    // 与上面的门控行为断言配合：这里只检查 hook 真的把门控接进自动加载路径
     const typhoons = read('src/hooks/useTyphoons.js')
-    expect(typhoons).toMatch(/readWorkerHeaders\(r\.headers\)/)
+    expect(typhoons).toMatch(/if \(!manual && isRetryDeferred\(Date\.now\(\), retryUntilRef\.current\)\) return/)
+    expect(typhoons).toMatch(/load\(\{ manual: true \}\)/)
+    expect(typhoons).toMatch(/meta\.retryAfterS = Number\(e\.retryAfterS\)/)
+    expect(typhoons).toMatch(/retryAfterS: null/)
+    expect(typhoons).toMatch(/retryAfterS: normalizedRetry/)
     expect(typhoons).toMatch(/err\.retryAfterS = readWorkerHeaders\(r\.headers\)\.retryAfterS/)
-    expect(typhoons).toMatch(/nextTleRetryAfterS|setTleRetryAfterS|retryAfterS/)
+    expect(typhoons).toMatch(/readWorkerHeaders\(r\.headers\)/)
     const sats = read('src/hooks/useSatellites.js')
+    // 等待窗口内不立即请求，但按剩余时间排期到点自动重试（本会话不放弃）
+    expect(sats).toMatch(/const waitMs = cache\.satcatRetryAt > 0 \? cache\.satcatRetryAt - Date\.now\(\) : 0/)
+    expect(sats).toMatch(/if \(waitMs > 0\) \{[\s\S]*?scheduleRetry\(waitMs\)/)
+    expect(sats).toMatch(/const retryAt = retryAfterUntil\(Date\.now\(\), retryAfterS\) \?\? 0/)
+    expect(sats).toMatch(/cache\.satcatRetryAt = retryAt/)
+    expect(sats).toMatch(/if \(retryAt > 0\) scheduleRetry\(retryAt - Date\.now\(\)\)/)
+    expect(sats).toMatch(/retryTimer = setTimeout\(run,/)
+    expect(sats).toMatch(/satcatError, satcatRetryAfterS/)
     expect(sats).toMatch(/err\.retryAfterS = readWorkerHeaders\(r\.headers\)\.retryAfterS/)
     expect(sats).toMatch(/fetch\(url, cache \? \{ signal: sig, cache \} : \{ signal: sig \}\)/)
+    const flights = read('src/hooks/useFlights.js')
+    expect(flights).toMatch(/readWorkerHeaders\(r\.headers\)/)
+    expect(flights).toMatch(/cache: signals\.cache/)
+    expect(flights).not.toMatch(/retryAfterS/)
     const loaderSrc = read('src/hooks/tleLoader.js')
     expect(loaderSrc).toMatch(/force \? NO_STORE : null/g)
-    expect(sats).toContain("tleWorkerCache")
-    expect(sats).toContain("tleWorkerStaleAgeMs")
-    expect(sats).toContain("tleRetryAfterS")
+    expect(sats).toContain('tleWorkerCache')
+    expect(sats).toContain('tleWorkerStaleAgeMs')
+    expect(sats).toContain('tleRetryAfterS')
   })
 
   it('TLE loader 收到 Retry-After 会进入至少该时长的退避，并随结果上报', async () => {

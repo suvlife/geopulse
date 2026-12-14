@@ -53,7 +53,7 @@ export class GlobeErrorBoundary extends Component {
           title={COPY.common.globeRetry}
           onClick={() => this.props.onRetry?.()}
         >
-          ⟳ 重新加载
+          <span aria-hidden="true">⟳</span> 重新加载
         </button>
       </div>
     )

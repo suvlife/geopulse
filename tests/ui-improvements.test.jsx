@@ -583,23 +583,25 @@ describe('R2-04 船舶国籍筛选与统计', () => {
     }
   })
 
-  it('船舶来源三态：connecting 绝不写「演示数据」，demo 仍是演示数据', () => {
-    expect(typeof COPY.ship.sourceNote.connecting, 'sourceNote.connecting').toBe('string')
-    expect(COPY.ship.sourceNote.connecting).toContain('AIS')
-    expect(COPY.ship.sourceNote.connecting).not.toContain('演示')
+  it('船舶来源只在徽标：connecting 徽标为连接中且不出现演示数据，demo 仍是演示数据', () => {
     const connecting = renderShip({
       ships: [], mode: 'connecting', source: COPY.ship.sourceNote.connecting,
       status: statusFor('ship', STATUS.LOADING),
     })
+    expect(connecting).toContain('aisstream · 连接中…')
     const connectingFoot = connecting.match(/<footer[^>]*>([\s\S]*?)<\/footer>/)?.[1] || ''
-    expect(textOfHtml(connectingFoot)).toContain(COPY.ship.sourceNote.connecting)
-    expect(connectingFoot).not.toContain(COPY.ship.sourceNote.demo)
+    expect(textOfHtml(connectingFoot)).toBe(COPY.ship.footnote('connecting'))
+    expect(connecting).not.toContain('演示数据')
+    expect(connecting).not.toContain(COPY.ship.sourceNote.connecting)
+    expect(connecting).not.toContain('aisstream.io')
+    expect(textOfHtml(connectingFoot)).not.toContain('实时流')
     const demo = renderShip({
       mode: 'demo', source: COPY.ship.sourceNote.demo,
       status: statusFor('ship', STATUS.DEGRADED, { error: '连续多次重连失败' }),
     })
+    expect(demo).toContain('演示数据')
     const demoFoot = demo.match(/<footer[^>]*>([\s\S]*?)<\/footer>/)?.[1] || ''
-    expect(textOfHtml(demoFoot)).toContain(COPY.ship.sourceNote.demo)
+    expect(textOfHtml(demoFoot)).toBe(COPY.ship.footnote('demo'))
   })
 })
 

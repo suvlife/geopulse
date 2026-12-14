@@ -224,11 +224,17 @@ export function retryAfterText(seconds) {
  * 铁律：除 ready/refreshing 外，绝不出现"实时"字样。
  */
 export function statusCopy(status, ctx = {}) {
-  const { error = null, updatedAt = null, now = Date.now(), module: mod = null, detail: detailOverride = null } = ctx || {}
+  const {
+    error = null, updatedAt = null, now = Date.now(), module: mod = null,
+    detail: detailOverride = null, retryAfterS = null,
+  } = ctx || {}
   const code = TONES[status] ? status : 'unknown'
   const tone = TONES[code] || 'muted'
   const when = timeText(updatedAt)
   const errText = error ? `：${error}` : ''
+  // 上游要求等待时给出可读时长;绝不裸露 Retry-After / X-Cache 等英文头名
+  const waitText = retryAfterText(retryAfterS)
+  const waitNote = waitText ? `上游要求等待约 ${waitText}后再试。` : ''
 
   let badge = '状态未知'
   let headline = '数据状态未知'
@@ -259,13 +265,13 @@ export function statusCopy(status, ctx = {}) {
     case STATUS.ERROR:
       badge = '加载失败'
       headline = `请求失败${errText}`
-      detail = '尚未获取到任何数据。可点击"重试"，系统也会自动重试。'
+      detail = `尚未获取到任何数据。可点击"重试"，系统也会自动重试。${waitNote}`
       alert = true
       break
     case STATUS.STALE_ERROR:
       badge = '数据未更新'
       headline = `刷新失败${errText}`
-      detail = `当前显示的是${when ? ` ${when} 的` : ''}旧数据，不是实时数据。`
+      detail = `当前显示的是${when ? ` ${when} 的` : ''}旧数据，不是实时数据。${waitNote}`
       alert = true
       break
     case STATUS.STALE_DELAY:
@@ -276,17 +282,22 @@ export function statusCopy(status, ctx = {}) {
     case STATUS.DEGRADED:
       badge = '演示数据'
       headline = '当前为演示数据（非实时）'
-      detail = `数据源不可用${errText}，已切换为演示数据；系统会自动重连。`
+      detail = `数据源不可用${errText}，已切换为演示数据；系统会自动重连。${waitNote}`
       break
     case STATUS.SNAPSHOT:
       badge = '历史快照'
       headline = '历史快照（非实时）'
-      detail = detailOverride || '当前展示的是历史记录，不是实时数据。'
+      // 历史快照的后台刷新失败不得静默:原因写进 detail,同时保留“非实时”事实
+      detail = detailOverride || (error
+        ? `当前展示的是历史记录，不是实时数据；刷新失败：${error}。${waitNote}`
+        : '当前展示的是历史记录，不是实时数据。')
       break
     case STATUS.SNAPSHOT_UPDATING:
       badge = '历史快照'
       headline = '历史快照（非实时）· 正在尝试获取更新数据…'
-      detail = '当前显示的是已有快照，不是实时数据；正在后台尝试获取更新。'
+      detail = error
+        ? `当前显示的是已有快照，不是实时数据；正在后台尝试获取更新，上次刷新失败：${error}。${waitNote}`
+        : '当前显示的是已有快照，不是实时数据；正在后台尝试获取更新。'
       break
     default:
       break

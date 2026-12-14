@@ -66,8 +66,11 @@ const DYNAMIC = [
   COPY.ship.error.reconnecting({ seconds: 3, attempt: 2, noData: false }),
   COPY.ship.error.reconnecting({ seconds: 3, attempt: 2, noData: true }),
   COPY.ship.degraded.demo(REASON),
-  COPY.ship.footnote(COPY.ship.sourceNote.live),
-  COPY.ship.footnote(COPY.ship.sourceNote.demo),
+  COPY.ship.footnote('connecting'),
+  COPY.ship.footnote('demo'),
+  COPY.ship.footnote('live'),
+  COPY.satellite.satcat.failed(REASON, '30 分钟'),
+  COPY.satellite.satcat.failed(REASON, null),
 ]
 const ALL_COPY = [...staticStrings(COPY), ...DYNAMIC]
 
@@ -500,7 +503,11 @@ describe('面板渲染', () => {
     const connecting = render(ShipPanel, { ...base })
     expect(connecting).toContain('正在连接 AIS 实时流…')
     expect(connecting).toContain('aisstream · 连接中…')
-    expect(connecting).toContain(COPY.ship.sourceNote.connecting)
+    // 来源只在徽标出现；footer 不再重复连接来源说明，也不出现演示数据措辞
+    expect(connecting).toContain(COPY.ship.footnote('connecting'))
+    expect(connecting).not.toContain(COPY.ship.sourceNote.connecting)
+    expect(connecting).not.toContain('aisstream.io')
+    expect(connecting).not.toContain('演示数据')
     expect(connecting).not.toContain(COPY.ship.sourceNote.demo)
     const demoSentence = COPY.ship.degraded.demo(COPY.ship.degraded.reasons.retries)
     const demo = render(ShipPanel, {
@@ -512,6 +519,11 @@ describe('面板渲染', () => {
     expect(demo.split(demoSentence).length - 1).toBe(1)
     expect(demo).not.toContain('class="notice-tip"')
     expect(demo).toContain('演示数据')
+    expect(demo).toContain(COPY.ship.footnote('demo'))
+    expect(demo).not.toContain('aisstream.io')
+    const demoFoot = demo.match(/<footer[^>]*>([\s\S]*?)<\/footer>/)?.[1] || ''
+    expect(demoFoot).not.toContain('实时流')
+    expect(demoFoot).not.toContain('aisstream')
     const retrySentence = COPY.ship.error.reconnecting({ seconds: 3, attempt: 2, noData: true })
     const retry = render(ShipPanel, { ...base, error: retrySentence })
     // R2-02：错误由 StateBlock 统一出口呈现，面板不再额外渲染重复的 error-tip。

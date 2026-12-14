@@ -127,8 +127,9 @@ export default function QuakePanel({
         />
         <ToggleChip
           active={params.heatmap}
+          label="热力图"
           onClick={() => setParams((p) => ({ ...p, heatmap: !p.heatmap }))}
-        >🔥 热力图</ToggleChip>
+        ><span aria-hidden="true">🔥</span> 热力图</ToggleChip>
       </div>
 
       {selected ? (
@@ -152,7 +153,7 @@ export default function QuakePanel({
             <div><i>深度</i><span className="gp-num">{selected.depth.toFixed(0)}</span> km</div>
           </div>
           {selected.tsunami && (
-            <div className="detail-meta"><span className="tsunami">⚠️ 位于海啸预警区</span></div>
+            <div className="detail-meta"><span className="tsunami"><span aria-hidden="true">⚠️</span> 位于海啸预警区</span></div>
           )}
           <a href={selected.url} target="_blank" rel="noreferrer" className="detail-link">USGS 详情 ↗</a>
         </div>
@@ -181,13 +182,13 @@ export default function QuakePanel({
             </div>
           </RowButton>
         ))}
-        {loading && !total && (
+        {loading && !total && !error && (
           <div className="empty gp-empty" data-state="loading">
             <span className="gp-empty-art" aria-hidden="true" />
             {COPY.quake.loading}
           </div>
         )}
-        {!loading && !quakes.length && (
+        {!loading && !quakes.length && (!error || total > 0) && (
           <div className="empty gp-empty" data-state="empty">
             <span className="gp-empty-art" aria-hidden="true" />
             {total ? COPY.quake.empty.noMatch : COPY.quake.empty.list}

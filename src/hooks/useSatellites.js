@@ -3,6 +3,7 @@ import { twoline2satrec, propagate, gstime, eciToGeodetic, degreesLat, degreesLo
 import { TLE_POLICY, tleEpochMs, summarizeEpochs, isSevereFuture } from './tleStats.js'
 import { createTleLoader, shouldPoll, createLoadTracker } from './tleLoader.js'
 import { createTleRunFlow } from './tleRunFlow.js'
+import { isRetryDeferred, retryAfterUntil } from './timeouts.js'
 import { readWorkerHeaders } from '../utils/responseHeaders.js'
 import { unwrapLongitude } from '../utils/geo.js'
 
@@ -157,13 +158,25 @@ async function fetchText(url, { timeoutMs = 60000, signal, cache = null } = {}) 
 
 async function fetchFirstText(urls, signal, timeoutMs = TLE_POLICY.SATCAT_TIMEOUT_MS) {
   let lastErr
+  let retryAfterS = null
   for (const u of urls) {
     try {
       const r = await fetchText(u, { timeoutMs, signal })
       return r.text
-    } catch (e) { lastErr = e }
+    } catch (e) {
+      if (Number.isFinite(Number(e?.retryAfterS)) && Number(e.retryAfterS) > 0) {
+        retryAfterS = Math.max(retryAfterS ?? 0, Number(e.retryAfterS))
+      }
+      lastErr = e
+    }
   }
-  throw lastErr || new Error('all sources failed')
+  const err = lastErr || new Error('all sources failed')
+  if (retryAfterS != null) {
+    const own = Number(err?.retryAfterS)
+    err.retryAfterS = Number.isFinite(own) && own > 0
+      ? Math.max(own, retryAfterS) : retryAfterS
+  }
+  throw err
 }
 
 export function useSatellites(enabled) {
@@ -189,6 +202,9 @@ export function useSatellites(enabled) {
   const [tleWorkerCache, setTleWorkerCache] = useState(null)
   const [tleWorkerStaleAgeMs, setTleWorkerStaleAgeMs] = useState(null)
   const [tleRetryAfterS, setTleRetryAfterS] = useState(null)
+  // SATCAT 档案加载失败与 Retry-After:失败时详情区展示原因+等待,不静默
+  const [satcatError, setSatcatError] = useState(null)
+  const [satcatRetryAfterS, setSatcatRetryAfterS] = useState(null)
   const [visibleGroups, setVisibleGroups] = useState({
     starlink: true, oneweb: true, stations: true, gps: true,
     beidou: true, glonass: true, galileo: true, iridium: true,
@@ -197,7 +213,7 @@ export function useSatellites(enabled) {
   const [speed, setSpeed] = useState(1)
 
   const dataRef = useRef({
-    recs: [], lastFetch: 0, satcat: null,
+    recs: [], lastFetch: 0, satcat: null, satcatRetryAt: 0,
     prevFrame: null, prevTime: 0, currFrame: null, currTime: 0, propSimTime: 0,
   })
   const positionsRef = useRef([])
@@ -348,31 +364,58 @@ export function useSatellites(enabled) {
     if (!enabled) return
     const cache = dataRef.current
     if (cache.satcat || cache._satcatLoading) return
-    cache._satcatLoading = true
     const ctrl = new AbortController()
     let idleHandle = null
     let timer = null
+    let retryTimer = null
+    let disposed = false
+    const scheduleRetry = (delayMs) => {
+      if (!Number.isFinite(delayMs)) return
+      retryTimer = setTimeout(run, Math.max(0, Math.min(delayMs, 2_147_483_000)))
+    }
     const run = async () => {
+      cache._satcatLoading = true
       try {
         const m = parseSatcat(await fetchFirstText(SATCAT_URLS, ctrl.signal))
-        if (!aliveRef.current) return
+        if (disposed || !aliveRef.current) return
         cache.satcat = m
+        cache.satcatRetryAt = 0
         setSatinfo(m)
-      } catch {
-        if (aliveRef.current) cache._satcatLoading = false
+        setSatcatError(null)
+        setSatcatRetryAfterS(null)
+      } catch (e) {
+        cache._satcatLoading = false
+        if (disposed || !aliveRef.current || ctrl.signal.aborted) return
+        const rawRetry = e?.retryAfterS == null || e.retryAfterS === '' ? NaN : Number(e.retryAfterS)
+        const retryAfterS = Number.isFinite(rawRetry) && rawRetry > 0 ? rawRetry : null
+        const retryAt = retryAfterUntil(Date.now(), retryAfterS) ?? 0
+        cache.satcatRetryAt = retryAt
+        setSatcatError(e?.message != null ? e.message : String(e))
+        setSatcatRetryAfterS(retryAfterS)
+        // A-38:按上游 Retry-After 到点自动重试一次(再次失败会重新排期);不静默放弃本会话
+        if (retryAt > 0) scheduleRetry(retryAt - Date.now())
       }
     }
-    if (typeof window !== 'undefined' && window.requestIdleCallback) {
+    // 等待窗口内切回/重新启用不立即请求,但按剩余时间排期到点重试
+    const waitMs = cache.satcatRetryAt > 0 ? cache.satcatRetryAt - Date.now() : 0
+    if (waitMs > 0) {
+      cache._satcatLoading = true
+      scheduleRetry(waitMs)
+    } else if (typeof window !== 'undefined' && window.requestIdleCallback) {
+      cache._satcatLoading = true
       idleHandle = window.requestIdleCallback(run, { timeout: 8000 })
     } else {
+      cache._satcatLoading = true
       timer = setTimeout(run, 4000)
     }
     return () => {
+      disposed = true
       ctrl.abort()
       if (idleHandle != null && typeof window !== 'undefined' && window.cancelIdleCallback) {
         window.cancelIdleCallback(idleHandle)
       }
       if (timer) clearTimeout(timer)
+      if (retryTimer) clearTimeout(retryTimer)
       cache._satcatLoading = false
     }
   }, [enabled])
@@ -517,6 +560,8 @@ export function useSatellites(enabled) {
     tleStatus, tleSource, tleDegradedReasons, tleSourceNotes, tleMeta, tleDropped, tleRefreshError,
     // Worker 响应头契约:X-Cache(HIT/MISS/STALE)、stale 副本年龄(毫秒)与 Retry-After(秒)
     tleWorkerCache, tleWorkerStaleAgeMs, tleRetryAfterS,
+    // SATCAT 档案失败信号:详情区展示原因与等待窗口
+    satcatError, satcatRetryAfterS,
     visibleGroups, setVisibleGroups,
     speed, setTimeSpeed, resetTime,
     simTimeRef: simRef, positionsRef, frameRef,

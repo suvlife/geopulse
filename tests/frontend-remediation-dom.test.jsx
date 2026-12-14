@@ -10,6 +10,7 @@ import TyphoonPanel from '../src/components/TyphoonPanel.jsx'
 import FlightPanel from '../src/components/FlightPanel.jsx'
 import SatellitePanel from '../src/components/SatellitePanel.jsx'
 import ShipPanel from '../src/components/ShipPanel.jsx'
+import { GlobeErrorBoundary } from '../src/components/SatelliteGlobeLazy.jsx'
 import { ErrorFallback } from '../src/main.jsx'
 import { statusCopy, STATUS, tleStatusCopy } from '../src/utils/interaction.js'
 import { COPY } from '../src/copy.js'
@@ -24,6 +25,22 @@ const attr = (tag, name) => {
   const m = tag.match(new RegExp(`\\b${name}="([^"]*)"`))
   return m ? m[1] : null
 }
+
+const textOfHtml = (s) => s
+  .replace(/<[^>]+>/g, '')
+  .replace(/&lt;/g, '<')
+  .replace(/&gt;/g, '>')
+  .replace(/&quot;/g, '"')
+  .replace(/&#39;/g, "'")
+  .replace(/&amp;/g, '&')
+  .replace(/\s+/g, ' ')
+  .trim()
+
+// 去掉 aria-hidden 装饰元素后的可访问文本
+const stripAriaHidden = (s) =>
+  s.replace(/<span[^>]*aria-hidden="true"[^>]*>[\s\S]*?<\/span>/g, '')
+
+const EMOJI = /\p{Extended_Pictographic}/u
 
 const titleBadgeOf = (html) => {
   const m = html.match(/<span class="(badge[^"]*)">([^<]*)<\/span>/)
@@ -306,6 +323,268 @@ describe('A-40 Legend 图例状态与第二编码说明', () => {
     const quakeDepth = renderToStaticMarkup(<Legend mode="quake" colorBy="depth" heatmap={false} />)
     expect(quakeDepth).toContain('震源深度')
     expect(quakeDepth).toContain('白色外圈 = 震源深度 ≥70 km')
+  })
+})
+
+// ── RED-03 / R2-02 错误 + 空态不得同时出现（StateBlock 是唯一错误出口）──
+describe('RED-03 错误无数据不渲染空态（SSR）', () => {
+  it('QuakePanel：错误且无数据时只有 role=alert，不出现「暂无地震数据」/noMatch', () => {
+    const html = renderQuake({ quakes: [], total: 0, error: new Error('USGS 503') })
+    expect(html).toContain('role="alert"')
+    expect(html).toContain('请求失败：服务暂时不可用（HTTP 503）')
+    expect(html).toContain('USGS · 加载失败')
+    expect(html).not.toContain(COPY.quake.empty.list)
+    expect(html).not.toContain(COPY.quake.empty.noMatch)
+  })
+
+  it('QuakePanel：有旧数据但筛选为空（error 同时存在）仍显示 noMatch', () => {
+    const html = renderQuake({
+      quakes: [], total: 12, error: new Error('USGS 503'),
+      params: { range: 'day', minMag: 4, colorBy: 'mag', heatmap: false },
+    })
+    expect(html).toContain(COPY.quake.empty.noMatch)
+    expect(html).not.toContain(COPY.quake.empty.list)
+    expect(html).toContain('role="alert"')
+    expect(html).toContain('USGS · 非实时')
+  })
+
+  it('FlightPanel：错误且无数据时不出现「当前区域暂无航班数据」', () => {
+    const html = renderFlight({ flights: [], updatedAt: null, error: new Error('HTTP 502') })
+    expect(html).toContain('role="alert"')
+    expect(html).toContain('请求失败：服务暂时不可用（HTTP 502）')
+    expect(html).not.toContain(COPY.flight.empty.list)
+    expect(html).not.toContain(COPY.flight.empty.noMatch)
+    expect(html).toContain('adsb.lol · 加载失败')
+  })
+
+  it('ShipPanel：错误且无船舶时（含 connecting 模式）不出现「暂无船舶数据」', () => {
+    for (const mode of ['live', 'connecting']) {
+      const html = renderShip({ ships: [], mode, error: 'AIS 代理连接失败' })
+      expect(html, mode).toContain('role="alert"')
+      expect(html, mode).toContain('请求失败：AIS 代理连接失败')
+      expect(html, mode).not.toContain(COPY.ship.empty.list)
+      expect(html, mode).not.toContain(COPY.ship.empty.noMatch)
+      expect(html, mode).toContain('aisstream · 加载失败')
+    }
+  })
+
+  it('ShipPanel：有旧船但筛选为空时仍显示 noMatch', () => {
+    const html = renderShip({
+      ships: [ship], visibleTypes: { container: false }, error: 'AIS 代理连接失败',
+    })
+    expect(html).toContain(COPY.ship.empty.noMatch)
+    expect(html).not.toContain(COPY.ship.empty.list)
+    expect(html).toContain('role="alert"')
+  })
+})
+
+// ── RED-02 Retry-After 消费与历史快照失败不静默（SSR）──────────────────
+describe('RED-02 Retry-After 与 SATCAT 失败可见（SSR）', () => {
+  it('TyphoonPanel：history 后台刷新失败显示本地化原因 + 等待，原因只出现一次且不裸露英文头名', () => {
+    const html = renderTyphoon({ source: 'history', error: new Error('HTTP 503'), retryAfterS: 1800 })
+    expect(html).toContain('历史快照')
+    expect(html).toContain('不是实时')
+    expect(html).toContain('服务暂时不可用（HTTP 503）')
+    expect(html).toContain('上游要求等待约 30 分钟后再试')
+    expect(html.split('服务暂时不可用（HTTP 503）').length - 1).toBe(1)
+    expect(html).not.toMatch(/Retry-After|X-Cache/i)
+  })
+
+  it('TyphoonPanel：ERROR / STALE_ERROR 的等待说明可见且原因不重复', () => {
+    const failed = renderTyphoon({
+      typhoons: [], typhoon: null, error: new Error('HTTP 503'), retryAfterS: 45,
+    })
+    expect(failed).toContain('role="alert"')
+    expect(failed).toContain('请求失败：服务暂时不可用（HTTP 503）')
+    expect(failed).toContain('上游要求等待约 45 秒后再试')
+    expect(failed.split('服务暂时不可用（HTTP 503）').length - 1).toBe(1)
+
+    const stale = renderTyphoon({ error: new Error('HTTP 503'), retryAfterS: 1800, updatedAt: NOW - 3600e3 })
+    expect(stale).toContain('role="alert"')
+    expect(stale).toContain('刷新失败：服务暂时不可用（HTTP 503）')
+    expect(stale).toContain('不是实时数据')
+    expect(stale).toContain('上游要求等待约 30 分钟后再试')
+    expect(stale.split('服务暂时不可用（HTTP 503）').length - 1).toBe(1)
+  })
+
+  it('TyphoonPanel：首次失败降级演示数据时仍显示等待说明与本地化原因', () => {
+    const html = renderTyphoon({
+      source: 'sample', error: new Error('HTTP 503'), retryAfterS: 1800,
+    })
+    expect(html).toContain('演示数据')
+    expect(html).toContain('服务暂时不可用（HTTP 503）')
+    expect(html).toContain('上游要求等待约 30 分钟后再试')
+    expect(html.split('服务暂时不可用（HTTP 503）').length - 1).toBe(1)
+    expect(html).not.toMatch(/Retry-After|X-Cache/i)
+  })
+
+  it('SatellitePanel：选中卫星无档案且 satcat 失败时显示原因与可读等待，不静默', () => {
+    const html = renderSat({
+      selected: sat, satinfo: null, satcatError: 'HTTP 503', satcatRetryAfterS: 1800,
+    })
+    expect(html).toContain('卫星档案加载失败')
+    expect(html).toContain('服务暂时不可用（HTTP 503）')
+    expect(html).toContain('上游要求等待约 30 分钟后再试')
+    expect(html.split('服务暂时不可用（HTTP 503）').length - 1).toBe(1)
+    expect(html).not.toMatch(/Retry-After|X-Cache/i)
+  })
+
+  it('SatellitePanel：档案已有数据时不显示失败提示（成功清空错误）', () => {
+    const satinfo = new Map([[sat.norad, { owner: 'NASA', launch: '1998-11-20' }]])
+    const html = renderSat({
+      selected: sat, satinfo, satcatError: 'HTTP 503', satcatRetryAfterS: 1800,
+    })
+    expect(html).not.toContain('卫星档案加载失败')
+    expect(html).toContain('NASA')
+  })
+})
+
+// ── F-02 / A-40 装饰 emoji 不进入 h3 / 按钮可访问名称（SSR）────────────
+describe('F-02 装饰 emoji 移出可访问名称（SSR）', () => {
+  const satinfo = new Map([[sat.norad, { owner: 'NASA' }]])
+
+  it('各面板所有 h3 的可访问文本不含装饰 emoji', () => {
+    const cases = [
+      ['typhoon', renderTyphoon()],
+      ['satellite', renderSat({ selected: sat, satinfo })],
+      ['ship', renderShip({ mode: 'demo' })],
+      ['quake', renderQuake()],
+      ['flight', renderFlight()],
+    ]
+    for (const [name, html] of cases) {
+      const h3s = [...html.matchAll(/<h3\b[^>]*>([\s\S]*?)<\/h3>/g)]
+      expect(h3s.length, `${name} h3`).toBeGreaterThan(0)
+      for (const [, inner] of h3s) {
+        const accessible = textOfHtml(stripAriaHidden(inner))
+        expect(accessible, `${name} h3: ${accessible}`).not.toMatch(EMOJI)
+      }
+    }
+    // 具体查找目标：台风四个 h3、卫星时间/档案、船舶模拟速度
+    const ty = renderTyphoon()
+    const satHtml = renderSat({ selected: sat, satinfo })
+    const shipHtml = renderShip({ mode: 'demo' })
+    for (const [html, titles] of [
+      [ty, ['路径回放', '预报机构对比', '城市波及倒计时', '应急指南']],
+      [satHtml, ['时间控制', '档案（SATCAT）']],
+      [shipHtml, ['模拟速度']],
+    ]) {
+      const text = [...html.matchAll(/<h3\b[^>]*>([\s\S]*?)<\/h3>/g)]
+        .map((m) => textOfHtml(stripAriaHidden(m[1]))).join('|')
+      for (const title of titles) expect(text).toContain(title)
+    }
+  })
+
+  it('各面板按钮的可访问名称（aria-label 或去装饰后的文本）不含 emoji', () => {
+    const satinfo = new Map([[sat.norad, { owner: 'NASA' }]])
+    const cases = [
+      ['typhoon', renderTyphoon()],
+      ['satellite', renderSat({ selected: sat, satinfo })],
+      ['ship', renderShip({ mode: 'demo' })],
+      ['quake', renderQuake({ selected: { ...quake, tsunami: true } })],
+      ['flight', renderFlight({ flights: [{ ...flight, emergency: 'general' }], selected: flight.hex })],
+    ]
+    for (const [name, html] of cases) {
+      const buttons = [...html.matchAll(/<button\b([^>]*)>([\s\S]*?)<\/button>/g)]
+      expect(buttons.length, `${name} buttons`).toBeGreaterThan(0)
+      for (const [, attrs, inner] of buttons) {
+        const aria = attrs.match(/\baria-label="([^"]*)"/)
+        const accessible = aria ? aria[1] : textOfHtml(stripAriaHidden(inner))
+        expect(accessible, `${name} button: ${accessible}`).not.toMatch(EMOJI)
+      }
+    }
+  })
+
+  it('ToggleChip 热力图 / 覆盖圈传纯中文 label，emoji 包在 aria-hidden', () => {
+    const quakeHtml = renderQuake()
+    const heat = [...quakeHtml.matchAll(/<button\b([^>]*)>([\s\S]*?)<\/button>/g)]
+      .find((m) => /aria-label="热力图"/.test(m[1]))
+    expect(heat, '热力图 ToggleChip').toBeTruthy()
+    expect(heat[1]).toContain('aria-pressed=')
+    expect(heat[2]).toMatch(/<span[^>]*aria-hidden="true"[^>]*>🔥<\/span>/)
+    expect(textOfHtml(stripAriaHidden(heat[2]))).toBe('热力图')
+
+    const satHtml = renderSat({ selected: sat, satinfo })
+    const footprint = [...satHtml.matchAll(/<button\b([^>]*)>([\s\S]*?)<\/button>/g)]
+      .find((m) => /aria-label="选中显示覆盖圈"/.test(m[1]))
+    expect(footprint, '覆盖圈 ToggleChip').toBeTruthy()
+    expect(footprint[2]).toMatch(/<span[^>]*aria-hidden="true"[^>]*>🔵<\/span>/)
+    expect(textOfHtml(stripAriaHidden(footprint[2]))).toBe('选中显示覆盖圈')
+  })
+
+  it('QuakePanel / FlightPanel 的 ⚠️ 提示符号 aria-hidden，不进入可访问文本', () => {
+    const quakeHtml = renderQuake({ selected: { ...quake, tsunami: true } })
+    expect(quakeHtml).toMatch(/<span aria-hidden="true">⚠️<\/span> 位于海啸预警区/)
+    const quakeText = textOfHtml(stripAriaHidden(quakeHtml))
+    expect(quakeText).toContain('位于海啸预警区')
+    expect(quakeText).not.toContain('⚠️')
+
+    const flightHtml = renderFlight({
+      flights: [{ ...flight, emergency: 'general' }], selected: flight.hex,
+    })
+    expect(flightHtml).toMatch(/<span aria-hidden="true">⚠️<\/span> 紧急状态/)
+    const flightText = textOfHtml(stripAriaHidden(flightHtml))
+    expect(flightText).toContain('紧急状态')
+    expect(flightText).not.toContain('⚠️')
+  })
+
+  it('SatelliteGlobeLazy 失败提示为纯文字（globeLoadFailed 已去掉装饰 emoji）', () => {
+    expect(COPY.common.globeLoadFailed).not.toMatch(EMOJI)
+    const boundary = new GlobeErrorBoundary({})
+    boundary.state = { error: new Error('chunk load failed') }
+    const html = renderToStaticMarkup(boundary.render())
+    expect(html).toContain('卫星地球加载失败')
+    expect(html).not.toContain('🛰')
+  })
+})
+
+// ── F-03 / R2-08 船舶来源只在徽标、footer 诚实（SSR）──────────────────
+describe('F-03 船舶来源与空态/连接中/实时三态（SSR）', () => {
+  const LIVE = statusCopy(STATUS.READY, { module: 'ship', updatedAt: NOW, now: NOW })
+
+  it('实时：来源只在徽标出现一次，无 PanelFrame 来源行，footer 不提 aisstream / 实时流', () => {
+    const html = renderShip({
+      mode: 'live', ships: [ship], source: COPY.ship.sourceNote.live, status: LIVE,
+    })
+    expect(html).toContain('aisstream · 实时')
+    expect(html).not.toContain(COPY.ship.sourceNote.live)
+    expect(html).not.toContain('aisstream.io')
+    expect(html).not.toContain('实时流')
+    expect(html).not.toMatch(/<span class="gp-source[^"]*"/)
+    expect(html).toContain('船舶数据经 Worker 单例代理转发（Key 存服务端）')
+    expect(html).toContain('国籍按 MMSI MID 识别')
+  })
+
+  it('空态：徽标为 aisstream · 暂无数据，页面不出现“实时”措辞或 aisstream.io 来源说明', () => {
+    const status = statusCopy(STATUS.EMPTY, { module: 'ship', now: NOW })
+    const html = renderShip({
+      mode: 'live', ships: [], source: COPY.ship.sourceNote.live, status,
+    })
+    expect(html).toContain('aisstream · 暂无数据')
+    expect(html).toContain(COPY.ship.empty.list)
+    expect(html).not.toContain('实时')
+    expect(html).not.toContain('aisstream.io')
+    expect(html).not.toContain('实时流')
+  })
+
+  it('连接中：徽标为 aisstream · 连接中…，不出现演示数据', () => {
+    const status = statusCopy(STATUS.LOADING, { module: 'ship', now: NOW })
+    const html = renderShip({
+      mode: 'connecting', ships: [], source: COPY.ship.sourceNote.connecting, status,
+    })
+    expect(html).toContain('aisstream · 连接中…')
+    expect(html).not.toContain('演示数据')
+    expect(html).not.toContain(COPY.ship.sourceNote.demo)
+    expect(html).not.toContain('aisstream.io')
+  })
+
+  it('加载失败：徽标 aisstream · 加载失败，不出现 aisstream.io 实时（经 Worker）或实时流', () => {
+    const html = renderShip({
+      mode: 'live', ships: [], error: 'AIS 代理连接失败', source: COPY.ship.sourceNote.live,
+    })
+    expect(html).toContain('aisstream · 加载失败')
+    expect(html).not.toContain(COPY.ship.sourceNote.live)
+    expect(html).not.toContain('aisstream.io')
+    expect(html).not.toContain('实时流')
   })
 })
 

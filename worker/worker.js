@@ -16,7 +16,7 @@ const CORS = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Methods': 'GET, OPTIONS',
   // Retry-After 必须在 CORS 白名单里,否则跨域前端读不到 503 去重响应的退避秒数(A-38)
-  'Access-Control-Expose-Headers': 'X-Cache, X-Source, X-Stale, X-Stale-Age, X-Upstream-Error, X-Upstream-Name, Retry-After',
+  'Access-Control-Expose-Headers': 'X-Cache, X-Cache-Age, X-Source, X-Stale, X-Stale-Age, X-Upstream-Error, X-Upstream-Name, Retry-After',
   'Access-Control-Max-Age': '86400',
 }
 
@@ -314,7 +314,7 @@ async function cachedProxy(upstreamUrl, ttl, ctx, opts = {}) {
 }
 
 // /tle 备用源:站点构建快照(CI 每 6 小时从 CelesTrak 重建,随静态站分发)。
-// 实测 2026-12-13:200 / 2.65 MB / 15,767 条 3LE(含名称行)/ 约 0.7s,
+// 实测 2026-12-13:200 / 2.65 MB / 15,773 条 3LE(含名称行)/ 约 0.7s,
 // 与 CelesTrak gp.php 的格式完全一致,前端无需任何适配。
 // 可用 env.TLE_SNAPSHOT_ORIGIN 覆盖(自建部署时指向自己的静态站)。
 export const DEFAULT_TLE_SNAPSHOT_ORIGIN = 'https://geopulse.guofeng.me'
@@ -406,8 +406,24 @@ async function handleFlights(url, env, ctx) {
   const cacheKey = cacheKeyFor(primary)
   const hit = await cache.match(cacheKey)
   if (hit) {
-    const out = new Response(hit.body, hit)
+    // A-01:缓存年龄必须由 Worker 服务端时钟计算,不能依赖前端本地时钟
+    let storedAt = Number(hit.headers.get('X-Stored-At'))
+    let fallbackBody = null
+    if (!Number.isFinite(storedAt) || storedAt <= 0) {
+      // 旧缓存副本没有 X-Stored-At:回退解析响应体 JSON 里的 now
+      try {
+        fallbackBody = await hit.clone().text()
+        storedAt = Number(JSON.parse(fallbackBody)?.now)
+      } catch {
+        storedAt = NaN
+      }
+    }
+    const cacheAgeS = Number.isFinite(storedAt) && storedAt > 0
+      ? Math.max(0, Math.round((Date.now() - storedAt) / 1000))
+      : 0
+    const out = new Response(fallbackBody ?? hit.body, hit)
     out.headers.set('X-Cache', 'HIT')
+    out.headers.set('X-Cache-Age', String(cacheAgeS))
     out.headers.set('Cache-Control', 'public, max-age=30') // 边缘 180s,浏览器只缓存 30s
     Object.entries(CORS).forEach(([k, v]) => out.headers.set(k, v))
     return out
@@ -443,6 +459,7 @@ async function handleFlights(url, env, ctx) {
       'X-Content-Type-Options': 'nosniff',
       ...CORS,
       'X-Cache': 'MISS',
+      'X-Cache-Age': '0',
       'X-Source': result.source || 'none',
     },
   })
@@ -456,6 +473,7 @@ async function handleFlights(url, env, ctx) {
       'Content-Type': 'application/json',
       'Cache-Control': `public, max-age=${edgeTtl}`,
       'X-Source': result.source || 'none',
+      'X-Stored-At': String(now),
     },
   })
   ctx.waitUntil(cache.put(cacheKey, cached))
