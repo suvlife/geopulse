@@ -430,6 +430,67 @@ describe('A-10 AIS 帧分类与 DO 错误帧状态机', () => {
     expect(client.sent).toHaveLength(1)
   })
 
+  it('嵌套 error 帧(Message[type].error / 缺 MessageType)归为 error 并提取原因,不计 invalid', async () => {
+    const nestedKnown = JSON.stringify({
+      MessageType: 'PositionReport',
+      Message: { PositionReport: { error: `Invalid APIKey ${SECRET}` } },
+    })
+    expect(classifyAisFrame(nestedKnown)).toEqual({ kind: 'error', category: 'auth' })
+    expect(JSON.stringify(classifyAisFrame(nestedKnown))).not.toContain(SECRET)
+
+    const nestedNoType = JSON.stringify({
+      Message: { PositionReport: { error: 'rate limit exceeded' } },
+    })
+    expect(classifyAisFrame(nestedNoType)).toEqual({ kind: 'error', category: 'rate_limit' })
+
+    const nestedObject = JSON.stringify({
+      MessageType: 'PositionReport',
+      Message: { PositionReport: { error: { code: 'ETIMEDOUT' } } },
+    })
+    expect(classifyAisFrame(nestedObject)).toEqual({ kind: 'error', category: 'timeout' })
+
+    // 含合法 UserID/坐标但同时含嵌套 error 的消息也必须是 error(auth),不能当 valid
+    const nestedWithFields = JSON.stringify({
+      MessageType: 'PositionReport',
+      Message: {
+        PositionReport: {
+          UserID: 412345678, Latitude: 31, Longitude: 121,
+          error: `Invalid APIKey ${SECRET}`,
+        },
+      },
+    })
+    expect(classifyAisFrame(nestedWithFields)).toEqual({ kind: 'error', category: 'auth' })
+
+    // 正常帧分类不受影响
+    expect(classifyAisFrame(posFrame())).toMatchObject({ kind: 'valid', messageType: 'PositionReport' })
+
+    // DO 计数:嵌套错误归 errorFrames,不计 invalidFrames,不广播、不刷新 lastMessageAt 并立即断开
+    globalThis.WebSocket = FakeWebSocket
+    const state = makeDOState()
+    const hub = new AISHub(state, { AIS_API_KEY: SECRET })
+    await state.blocked
+    const client = makeClient()
+    hub.clients.add(client)
+    hub.clientBox.set(client, null)
+    await hub.connectUpstream()
+    const ws = FakeWebSocket.instances.at(-1)
+    await ws.open()
+    await ws.message(posFrame())
+    expect(client.sent).toHaveLength(1)
+    const lastGood = hub.lastMessageAt
+    expect(lastGood).toBeGreaterThan(0)
+    await ws.message(nestedWithFields)
+    expect(client.sent).toHaveLength(1)
+    expect(hub.lastMessageAt).toBe(lastGood)
+    expect(hub.errorFrames).toBe(1)
+    expect(hub.invalidFrames).toBe(0)
+    expect(hub.lastError.category).toBe('auth')
+    expect(hub.upstream).toBeNull()
+    expect(ws.readyState).toBe(3)
+    expect(hub.retry).toBe(1)
+    expect(JSON.stringify(hub.lastError)).not.toContain(SECRET)
+  })
+
   it('结构损坏帧连续 3 条才断开;期间不广播、不刷新 lastMessageAt', async () => {
     globalThis.WebSocket = FakeWebSocket
     const state = makeDOState()
@@ -1827,6 +1888,128 @@ describe('航班回源修复:第二窗口并行重试主源与备源', () => {
     }
   })
 
+  it('字段级校验:异常字段元素被过滤,合法边界保留;MISS/HIT 缓存均无非法 squawk', async () => {
+    const cache = makeCache()
+    const validBoundary = {
+      hex: 'abc123', flight: '', r: '', t: '', lat: 90, lon: -180,
+      alt_baro: 'ground', gs: null, dst: null, baro_rate: null,
+      track: null, true_heading: null, calc_track: null, seen_pos: null,
+      squawk: '  ', emergency: 'general',
+    }
+    const validNumeric = {
+      hex: 'def456', flight: 'MU123', lat: -90, lon: 180,
+      alt_baro: 0, gs: 450, dst: 5.5, baro_rate: -1000, track: 90,
+      true_heading: 90, calc_track: 90, seen_pos: 0,
+      squawk: 1200, emergency: null,
+    }
+    const validOctal = {
+      hex: 'aaa111', lat: 0, lon: 0, squawk: '7700', emergency: '',
+    }
+    const base = { hex: 'bad000', lat: 31, lon: 121 }
+    const badElements = [
+      { ...base, hex: 'bad001', squawk: { toString: null } },
+      { ...base, hex: 'bad002', squawk: ['1200'] },
+      { ...base, hex: 'bad003', squawk: true },
+      { ...base, hex: 'bad004', squawk: '1238' }, // 8 不是八进制数字
+      { ...base, hex: 'bad005', squawk: '12345' }, // 超过 4 位
+      { ...base, hex: 'bad021', squawk: 1289 }, // 数字含 8/9,不是合法八进制 squawk
+      { ...base, hex: 'bad022', squawk: `${' '.repeat(20)}1200` }, // 原始长度异常
+      { ...base, hex: 'bad006', gs: '450' },
+      { ...base, hex: 'bad007', gs: {} },
+      { ...base, hex: 'bad008', dst: '5' },
+      { ...base, hex: 'bad009', baro_rate: null, seen_pos: '5' },
+      { ...base, hex: 'bad010', track: '90' },
+      { ...base, hex: 'bad011', true_heading: [] },
+      { ...base, hex: 'bad012', calc_track: true },
+      { ...base, hex: 'bad013', alt_baro: '30000' },
+      { ...base, hex: 'bad014', alt_baro: {} },
+      { ...base, hex: 'bad015', emergency: {} },
+      { ...base, hex: 'bad016', emergency: 123 },
+      { ...base, hex: 'bad017', emergency: 'x'.repeat(41) },
+      { ...base, hex: 'bad018', flight: 123 },
+      { ...base, hex: 'bad019', lat: '31' },
+      { ...base, hex: 'bad020', lon: Infinity },
+      // 1e999 经 JSON.parse 后成为 Infinity,验证有限数值约束
+      { ...base, hex: 'badinf', gs: '__INF__' },
+    ]
+    const rawBody = JSON.stringify({ ac: [validBoundary, ...badElements, validNumeric, validOctal] })
+      .replace('"__INF__"', '1e999')
+    const calls = stubFetch(async () => new Response(rawBody, {
+      status: 200, headers: { 'content-type': 'application/json' },
+    }))
+    const expected = [validBoundary, validNumeric, validOctal]
+    const first = await callWorker('/flights?lat=31&lon=121&dist=250', { cache, env: {} })
+    expect(first.res.status).toBe(200)
+    expect(first.res.headers.get('X-Source')).toBe('adsb.lol')
+    expect(calls).toHaveLength(1)
+    const body = await first.res.json()
+    expect(body.ac).toEqual(expected)
+    expect(JSON.stringify(body)).not.toContain('toString')
+    for (const a of body.ac) {
+      expect(a.hex).toBeTruthy()
+      expect(a.lat).toBeGreaterThanOrEqual(-90)
+      expect(a.lat).toBeLessThanOrEqual(90)
+    }
+    // MISS 写入的缓存副本同样只含合法元素(无非法 squawk)
+    const cached = cache.store.values().next().value
+    const cachedBody = await cached.clone().json()
+    expect(cachedBody.ac).toEqual(expected)
+    expect(JSON.stringify(cachedBody)).not.toContain('toString')
+
+    // 第二次命中缓存:不再回源,HIT 响应仍无非法元素
+    const calls2 = stubFetch(async () => { throw new Error('HIT must not refetch') })
+    const second = await callWorker('/flights?lat=31&lon=121&dist=250', { cache, env: {} })
+    expect(second.res.status).toBe(200)
+    expect(second.res.headers.get('X-Cache')).toBe('HIT')
+    expect(calls2).toHaveLength(0)
+    const hitBody = await second.res.json()
+    expect(hitBody.ac).toEqual(expected)
+    expect(JSON.stringify(hitBody)).not.toContain('toString')
+    expect(() => normalize(hitBody, hitBody.now)).not.toThrow()
+    expect(normalize(hitBody, hitBody.now)).toHaveLength(3)
+  })
+
+  it('HIT 已缓存非法元素时防御性过滤响应且不重写延长旧缓存 TTL,前端不再抛错', async () => {
+    const cache = makeCache()
+    const key = `https://cache.geopulse.internal/v3?u=${encodeURIComponent('https://api.adsb.lol/v2/point/31/121/250')}`
+    const t0 = 1_800_000_000_000
+    const valid = plane('abc123')
+    const legacyBody = {
+      ac: [
+        null,
+        { ...plane('bad001'), squawk: { toString: null } },
+        { ...plane('bad002'), gs: '450' },
+        valid,
+      ],
+      source: 'adsb.lol',
+      now: t0,
+    }
+    cache.store.set(key, new Response(JSON.stringify(legacyBody), {
+      status: 200,
+      headers: {
+        'Content-Type': 'application/json',
+        'Cache-Control': 'public, max-age=180',
+        'X-Source': 'adsb.lol',
+        'X-Stored-At': String(t0),
+      },
+    }))
+    const cachedBefore = cache.store.get(key)
+    const calls = stubFetch(async () => { throw new Error('HIT must not refetch') })
+    const { res } = await callWorker('/flights?lat=31&lon=121&dist=250', { cache, env: {} })
+    expect(calls).toHaveLength(0)
+    expect(res.status).toBe(200)
+    expect(res.headers.get('X-Cache')).toBe('HIT')
+    expect(res.headers.get('X-Source')).toBe('adsb.lol')
+    const body = await res.json()
+    expect(body.ac).toEqual([valid])
+    expect(body.source).toBe('adsb.lol')
+    expect(JSON.stringify(body)).not.toContain('toString')
+    expect(() => normalize(body, body.now)).not.toThrow()
+    expect(normalize(body, body.now)).toHaveLength(1)
+    // 仅过滤本次响应,不重新 put 缓存以免延长旧副本寿命
+    expect(cache.store.get(key)).toBe(cachedBefore)
+  })
+
   it('第二窗口主源重试全无效时等待备源结果,不被无效重试抢占', async () => {
     vi.useFakeTimers()
     try {
@@ -2239,5 +2422,123 @@ describe('AIS 上游 WebSocket open 超时', () => {
     } finally {
       vi.useRealTimers()
     }
+  })
+
+  it('无 Key 分支清理已有 upstream/openTimer/clientBox 与 pending alarm,不遗留连接', async () => {
+    vi.useFakeTimers()
+    try {
+      globalThis.WebSocket = FakeWebSocket
+      const state = makeDOState()
+      const hub = new AISHub(state, { AIS_API_KEY: SECRET })
+      await state.blocked
+      const client = makeClient()
+      hub.clients.add(client)
+      hub.clientBox.set(client, [0, 0, 10, 10])
+      await hub.connectUpstream()
+      const ws1 = FakeWebSocket.instances.at(-1)
+      expect(hub.upstream).toBe(ws1)
+      expect(vi.getTimerCount()).toBeGreaterThan(0)
+      hub.scheduleReconnect()
+      expect(state.alarms.length).toBeGreaterThan(0)
+
+      hub.env = {} // Key 缺失
+      await hub.connectUpstream()
+      await vi.advanceTimersByTimeAsync(0)
+      expect(client.closed).toEqual([[1011, 'server misconfigured']])
+      expect(hub.clients.size).toBe(0)
+      expect(hub.clientBox.size).toBe(0)
+      expect(hub.upstream).toBeNull()
+      expect(ws1.readyState).toBe(3)
+      expect(hub.connecting).toBe(false)
+      expect(hub.subscribed).toBe(false)
+      expect(vi.getTimerCount()).toBe(0)
+      expect(state.alarms).toHaveLength(0)
+      expect(FakeWebSocket.instances).toHaveLength(1)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('最后客户端离开取消 pending alarm;仍有其他客户端时保留重连 alarm', async () => {
+    vi.useFakeTimers()
+    try {
+      globalThis.WebSocket = FakeWebSocket
+      const state = makeDOState()
+      const hub = new AISHub(state, { AIS_API_KEY: SECRET })
+      await state.blocked
+      const c1 = makeClient()
+      const c2 = makeClient()
+      hub.clients.add(c1)
+      hub.clients.add(c2)
+      hub.clientBox.set(c1, null)
+      hub.clientBox.set(c2, null)
+      await hub.connectUpstream()
+      const ws = FakeWebSocket.instances.at(-1)
+      await ws.open()
+      ws.error() // teardown 排程退避 alarm
+      await vi.advanceTimersByTimeAsync(0)
+      expect(hub.upstream).toBeNull()
+      expect(hub.retry).toBe(1)
+      expect(state.alarms).toHaveLength(1)
+      const pendingRetryAt = hub.retryAt
+
+      // 还有客户端时:drop 一个客户端不得取消重连 alarm
+      hub.dropClient(c1)
+      await vi.advanceTimersByTimeAsync(0)
+      expect(hub.clients.size).toBe(1)
+      expect(state.alarms).toHaveLength(1)
+      expect(state.alarms[0]).toBe(pendingRetryAt)
+
+      // 最后客户端离开:取消无意义 alarm,且不排程新 alarm/timer
+      hub.dropClient(c2)
+      await vi.advanceTimersByTimeAsync(0)
+      expect(hub.clients.size).toBe(0)
+      expect(hub.clientBox.size).toBe(0)
+      expect(state.alarms).toHaveLength(0)
+      expect(vi.getTimerCount()).toBe(0)
+      expect(hub.upstream).toBeNull()
+
+      // 新客户端重新加入:保留原退避截止时间,不绕过退避,只恢复原 retryAt 的 alarm
+      const c3 = makeClient()
+      hub.clients.add(c3)
+      hub.clientBox.set(c3, null)
+      const instancesBefore = FakeWebSocket.instances.length
+      await hub.connectUpstream()
+      await vi.advanceTimersByTimeAsync(0)
+      expect(FakeWebSocket.instances).toHaveLength(instancesBefore)
+      expect(state.alarms).toEqual([pendingRetryAt])
+      expect(hub.upstream).toBeNull()
+      // alarm 到点后恢复正常重连
+      await hub.alarm()
+      const ws2 = FakeWebSocket.instances.at(-1)
+      expect(ws2).not.toBe(ws)
+      expect(hub.upstream).toBe(ws2)
+      await ws2.open()
+      expect(hub.subscribed).toBe(true)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('deleteAlarm 缺失/同步抛错/异步拒绝时 dropClient 仍异常安全', async () => {
+    const cases = [
+      undefined,
+      () => { throw new Error('sync deleteAlarm failure') },
+      () => Promise.reject(new Error('async deleteAlarm failure')),
+    ]
+    for (const impl of cases) {
+      const state = makeDOState()
+      if (impl === undefined) delete state.storage.deleteAlarm
+      else state.storage.deleteAlarm = impl
+      const hub = new AISHub(state, {})
+      await state.blocked
+      const client = makeClient()
+      hub.clients.add(client)
+      hub.clientBox.set(client, null)
+      expect(() => hub.dropClient(client)).not.toThrow()
+      expect(hub.clients.size).toBe(0)
+      expect(hub.clientBox.size).toBe(0)
+    }
+    await Promise.resolve()
   })
 })

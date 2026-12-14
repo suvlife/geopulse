@@ -75,14 +75,30 @@ export function classifyAisFrame(data) {
   if (Object.prototype.hasOwnProperty.call(j, 'error') && j.error != null) {
     return { kind: 'error', category: aisErrorCategory(j.error) }
   }
+  const msgObj = j.Message && typeof j.Message === 'object' && !Array.isArray(j.Message) ? j.Message : null
   const type = j.MessageType
-  if (typeof type !== 'string' || !/^[A-Za-z][A-Za-z0-9]{1,40}$/.test(type)) {
+  const typeValid = typeof type === 'string' && /^[A-Za-z][A-Za-z0-9]{1,40}$/.test(type)
+  const nestedError = (body) => body && typeof body === 'object' && !Array.isArray(body)
+    && Object.prototype.hasOwnProperty.call(body, 'error') && body.error != null
+  // 嵌套错误体(如 Message.PositionReport.error)与前端 body?.error 拒绝口径一致:
+  // 有 MessageType 时只看对应消息体;缺 MessageType 时才扫描已知类型,归类 error 并提取原因。
+  if (typeValid) {
+    const typed = msgObj ? msgObj[type] : null
+    if (nestedError(typed)) return { kind: 'error', category: aisErrorCategory(typed.error) }
+  } else if (msgObj) {
+    for (const known of AIS_MESSAGE_TYPES) {
+      const body = msgObj[known]
+      if (nestedError(body)) return { kind: 'error', category: aisErrorCategory(body.error) }
+    }
+  }
+  if (!typeValid) {
     // 上游把纯错误对象发过来(没有 MessageType):按错误帧立即断开,不等 3 条
     return { kind: 'error', category: 'upstream' }
   }
   if (!KNOWN_TYPE_SET.has(type)) return { kind: 'invalid', category: 'upstream' }
-  const body = j.Message && typeof j.Message === 'object' ? j.Message[type] : null
-  if (!body || typeof body !== 'object' || !Number.isFinite(body.UserID) || body.UserID <= 0) {
+  const body = msgObj ? msgObj[type] : null
+  if (!body || typeof body !== 'object' || Array.isArray(body)
+    || !Number.isFinite(body.UserID) || body.UserID <= 0) {
     return { kind: 'invalid', category: 'upstream' }
   }
   let pos = null
@@ -198,12 +214,18 @@ export class AISHub {
     }
   }
 
-  // 下游客户端断开/发送失败共用:摘除客户端;最后一个访客离开后关闭上游,
-  // 避免 DO 空转计费(下次连接重新建立),沿用旧行为不排程重连。
-  dropClient(client) {
-    this.clients.delete(client)
-    this.clientBox.delete(client)
-    if (this.clients.size) return
+  // 异常安全的 alarm 取消:DO storage 与测试桩都可能缺 deleteAlarm 或同步抛错。
+  cancelPendingAlarm() {
+    try {
+      const storage = this.state?.storage
+      if (storage && typeof storage.deleteAlarm === 'function') {
+        Promise.resolve(storage.deleteAlarm()).catch(() => {})
+      }
+    } catch { /* 取消失败不影响客户端摘除与连接关闭 */ }
+  }
+
+  // 无客户端/无 Key 时统一收尾:清 timer、摘引用、关上游、取消无意义 alarm,不排程重连。
+  closeUpstreamWhenIdle() {
     this.clearOpenTimer()
     this.connecting = false
     this.subscribed = false
@@ -212,6 +234,16 @@ export class AISHub {
       this.upstream = null
       try { ws.close() } catch {}
     }
+    this.cancelPendingAlarm()
+  }
+
+  // 下游客户端断开/发送失败/no-key 清理共用:摘除客户端;最后一个访客离开后关闭上游,
+  // 避免 DO 空转计费(下次连接重新建立),沿用旧行为不排程重连。
+  dropClient(client) {
+    this.clients.delete(client)
+    this.clientBox.delete(client)
+    if (this.clients.size) return
+    this.closeUpstreamWhenIdle()
   }
 
   // 主动摘除旧连接引用并立即排程,不依赖 close 回调最终到达(避免空转/延迟重连)。
@@ -234,8 +266,15 @@ export class AISHub {
 
   async connectUpstream() {
     if (!this.env.AIS_API_KEY) {
-      for (const c of this.clients) { try { c.close(1011, 'server misconfigured') } catch {} }
+      // 统一通过 dropClient 收尾:关闭并摘除所有客户端,清理可能残留的上游/定时器/alarm
+      const hadClients = this.clients.size > 0
+      for (const c of [...this.clients]) {
+        try { c.close(1011, 'server misconfigured') } catch {}
+        this.dropClient(c)
+      }
       this.clients.clear()
+      this.clientBox.clear()
+      if (!hadClients) this.closeUpstreamWhenIdle()
       return
     }
     if (this.upstream && this.upstream.readyState === 1) return
@@ -349,7 +388,7 @@ export class AISHub {
           this.retry = 0
           this.retryAt = 0
           this.saveStateSoon()
-          Promise.resolve(this.state.storage.deleteAlarm()).catch(() => {})
+          this.cancelPendingAlarm()
         }
         if (!this._loggedFirst) {
           this._loggedFirst = true

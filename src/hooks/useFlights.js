@@ -7,25 +7,41 @@ import { readWorkerHeaders } from '../utils/responseHeaders.js'
 const API = 'https://geopulse-api.guofeng.me'
 const POLL_MS = 60000 // Worker 边缘缓存 180s;前端 60s 轮询,兼顾时效与 adsb.lol 500 次/天配额
 
-const EMERG_SQUAWK = { 7500: 'unlawful', 7600: 'radio', 7700: 'general' }
+const EMERG_SQUAWK = new Map([['7500', 'unlawful'], ['7600', 'radio'], ['7700', 'general']])
 const REAL_EMERG = new Set(['general', 'unlawful', 'downed', 'nordo'])
 
+// 只接受 string / 有限 number 原始值再转文本:拒绝对象、数组、布尔等异常值,
+// 避免 {toString:null} 抛错或 [7700]/true 被 String 隐式转换误判。
+function primitiveText(v) {
+  if (typeof v === 'string') return v.trim()
+  if (typeof v === 'number' && Number.isFinite(v)) return String(v)
+  return ''
+}
+
+function finiteNumber(v) {
+  return typeof v === 'number' && Number.isFinite(v) ? v : null
+}
+
 export function emergencyOf(a) {
-  const sq = String(a.squawk ?? '').trim()
-  if (EMERG_SQUAWK[sq]) return EMERG_SQUAWK[sq]
+  if (!a || typeof a !== 'object') return null
+  const sq = primitiveText(a.squawk)
+  const emerg = EMERG_SQUAWK.get(sq)
+  if (emerg) return emerg
   // lifeguard / minfuel 是状态提示,不算紧急情况
-  return REAL_EMERG.has(a.emergency) ? a.emergency : null
+  return typeof a.emergency === 'string' && REAL_EMERG.has(a.emergency) ? a.emergency : null
 }
 
 function coordOf(lon, lat) {
-  const x = Number(lon), y = Number(lat)
-  return Number.isFinite(x) && Number.isFinite(y) && Math.abs(y) <= 90 ? [x, y] : null
+  const x = finiteNumber(lon), y = finiteNumber(lat)
+  return x != null && y != null && Math.abs(y) <= 90 ? [x, y] : null
 }
 
 // 来源标签:Worker 用 X-Source 响应头(缓存副本同样带)标明这一份数据真实来自哪个上游;
 // 两源都只返回空结果时上游给的是 none,不能当成来源名显示,此时返回 null 由面板回退到通用标签。
 export function sourceLabel(header, bodySource) {
-  const raw = String(header || bodySource || '').trim()
+  const headerText = typeof header === 'string' ? header.trim() : ''
+  const bodyText = typeof bodySource === 'string' ? bodySource.trim() : ''
+  const raw = headerText || bodyText
   return raw && raw !== 'none' ? raw : null
 }
 
@@ -35,14 +51,20 @@ export function sourceLabel(header, bodySource) {
 // - cacheAgeMs: Worker 的 X-Cache-Age(秒→毫秒)是缓存停留的唯一可信来源;
 //   头缺失/非法时才回退到 localNow - fetchedAt(不产生负年龄)。
 export function resolveFlightTiming(dataNow, localNow, headerCacheAgeMs = null) {
-  const rawNow = dataNow == null || dataNow === '' ? NaN : Number(dataNow)
-  const serverNow = Number.isFinite(rawNow) ? rawNow : NaN
-  const local = Number.isFinite(Number(localNow)) ? Number(localNow) : 0
+  const toFinite = (v) => {
+    if (typeof v === 'number') return Number.isFinite(v) ? v : NaN
+    if (typeof v === 'string' && v.trim() !== '') {
+      const n = Number(v)
+      return Number.isFinite(n) ? n : NaN
+    }
+    return NaN
+  }
+  const serverNow = toFinite(dataNow)
+  const localNum = toFinite(localNow)
+  const local = Number.isFinite(localNum) ? localNum : 0
   const fetchedAt = Number.isFinite(serverNow) ? serverNow : local
-  const headerAge = headerCacheAgeMs != null && headerCacheAgeMs !== ''
-    && Number.isFinite(Number(headerCacheAgeMs))
-    ? Math.max(0, Number(headerCacheAgeMs))
-    : null
+  const headerNum = toFinite(headerCacheAgeMs)
+  const headerAge = Number.isFinite(headerNum) ? Math.max(0, headerNum) : null
   const cacheAgeMs = headerAge != null ? headerAge : Math.max(0, local - fetchedAt)
   return { fetchedAt, cacheAgeMs }
 }
@@ -51,17 +73,33 @@ export function resolveFlightTiming(dataNow, localNow, headerCacheAgeMs = null) 
 // cacheAgeMs:Worker 边缘缓存 HIT 时,响应体里的 data.now 是服务端抓取时刻,
 // 本地 Date.now() 可能已过去 180s;位置年龄必须把这段缓存停留算进去(A-01)。
 export function normalize(d, fetchedAt, cacheAgeMs = 0) {
-  const cachedS = Number.isFinite(Number(cacheAgeMs)) ? Math.max(0, Number(cacheAgeMs)) / 1000 : 0
+  const rawCacheMs = finiteNumber(cacheAgeMs)
+  const cachedS = rawCacheMs != null ? Math.max(0, rawCacheMs) / 1000 : 0
+  const baseTime = finiteNumber(fetchedAt) ?? 0
   return (Array.isArray(d?.ac) ? d.ac : [])
-    // 防御 Worker 旧缓存/异常代理中的 null、非对象或越界元素,避免 normalize 抛错
-    .filter((a) => a && typeof a === 'object'
-      && a.lat != null && a.lon != null
-      && Math.abs(a.lat) <= 90 && Math.abs(a.lon) <= 180)
+    // 防御 Worker 旧缓存/异常代理中的 null、非对象、数组或越界元素,避免 normalize 抛错
+    .filter((a) => {
+      if (!a || typeof a !== 'object' || Array.isArray(a)) return false
+      const lat = finiteNumber(a.lat)
+      const lon = finiteNumber(a.lon)
+      return lat != null && lon != null && Math.abs(lat) <= 90 && Math.abs(lon) <= 180
+    })
     .map((a) => {
+      const lat = finiteNumber(a.lat)
+      const lon = finiteNumber(a.lon)
       const onGround = a.alt_baro === 'ground'
-      const altFt = typeof a.alt_baro === 'number' ? a.alt_baro : null
+      const altNum = finiteNumber(a.alt_baro)
+      const altFt = onGround ? null : altNum
+      const gs = finiteNumber(a.gs)
+      const baroRate = finiteNumber(a.baro_rate)
+      const dst = finiteNumber(a.dst)
+      const track = finiteNumber(a.track)
+        ?? finiteNumber(a.true_heading)
+        ?? finiteNumber(a.calc_track)
+        ?? null
       // seen_pos:距上一次位置更新的秒数,比“抓取时刻”更真实
-      const ageS = Number.isFinite(a.seen_pos) ? Math.max(0, a.seen_pos) : 0
+      const seenPos = finiteNumber(a.seen_pos)
+      const ageS = seenPos != null ? Math.max(0, seenPos) : 0
       // 保留精确值用于 180s 过滤(四舍五入会把 180.4s 的旧位置放进来)
       const effectiveAgeS = ageS + cachedS
       return {
@@ -71,18 +109,18 @@ export function normalize(d, fetchedAt, cacheAgeMs = 0) {
           || (typeof a.hex === 'string' ? a.hex.toUpperCase() : ''),
         reg: (typeof a.r === 'string' ? a.r : '').trim(),
         type: (typeof a.t === 'string' ? a.t : '').trim(),
-        coord: [a.lon, a.lat],
+        coord: [lon, lat],
         onGround,
-        altM: onGround ? null : altFt != null ? Math.round(altFt * 0.3048) : null,
+        altM: !onGround && altFt != null ? Math.round(altFt * 0.3048) : null,
         altFt,
-        speedKmh: a.gs != null ? Math.round(a.gs * 1.852) : null,
-        track: a.track ?? a.true_heading ?? a.calc_track ?? null,
-        vrateMs: a.baro_rate != null ? +(a.baro_rate * 0.00508).toFixed(1) : null,
-        squawk: a.squawk || '',
+        speedKmh: gs != null ? Math.round(gs * 1.852) : null,
+        track,
+        vrateMs: baroRate != null ? +(baroRate * 0.00508).toFixed(1) : null,
+        squawk: primitiveText(a.squawk),
         emergency: emergencyOf(a),
-        distKm: a.dst != null ? Math.round(a.dst * 1.852) : null,
+        distKm: dst != null ? Math.round(dst * 1.852) : null,
         // 时间戳与位置年龄使用同一口径(服务端抓取时刻 + 缓存停留),详情/轨迹不会互相矛盾
-        time: fetchedAt - ageS * 1000,
+        time: baseTime - ageS * 1000,
         posAgeS: effectiveAgeS,
       }
     })

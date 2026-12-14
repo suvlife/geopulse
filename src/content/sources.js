@@ -75,7 +75,7 @@ const SOURCE_LIST = [
     access: 'Worker 代理',
     realtime: 'poll',
     refresh: '前端每 60 秒轮询；Worker 边缘缓存 180 秒（空结果 30 秒）；服务端航迹在回源时顺带写入 KV，同一网格 10 分钟最多写一次，保留 6 小时',
-    fallback: '主源失败或返回空结果时由 Worker 改用 adsb.fi；两源都失败返回 502，前端保留上一份',
+    fallback: '主源超时/网络/5xx 后第二窗口并行重试主源 + adsb.fi，首个非空有效数组胜出；4xx/429 不重试主源但尝试备源；主源空数组尝试备源；两源都无有效数据时，均失败返回 502，有源成功但为空返回 200 空数组（来源标 none，前端空态不显示来源名），前端保留上一份',
     endpoints: [
       { via: 'worker', url: 'https://geopulse-api.guofeng.me/flights?lat={lat}&lon={lon}&dist=250', file: 'src/hooks/useFlights.js' },
       { via: 'worker', url: 'https://geopulse-api.guofeng.me/trail?icao24={icao24}&lat={lat}&lon={lon}', file: 'src/hooks/useFlights.js' },
@@ -99,8 +99,8 @@ const SOURCE_LIST = [
     modules: ['flight'],
     access: 'Worker 代理（备源）',
     realtime: 'poll',
-    refresh: '与主源共用同一个 Worker 请求：主源失败或返回空结果时改用备源，缓存与主源相同',
-    fallback: '备源也失败时返回 502，前端保留上一份航班',
+    refresh: '与主源共用同一个 Worker 请求：主源可重试失败后第二窗口并行重试主源 + adsb.fi，4xx/429、主源空数组或坏响应时尝试备源；缓存与主源相同',
+    fallback: '两源都无有效数据时：均失败返回 502；有源成功但为空返回 200 空结果并标来源 none（前端不显示来源名），前端保留上一份航班',
     endpoints: [
       { via: 'upstream', url: 'https://opendata.adsb.fi/api/v3/lat/{lat}/lon/{lon}/dist/{dist}', file: 'worker/worker.js' },
     ],

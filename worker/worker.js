@@ -394,8 +394,20 @@ export async function recordTrails(env, cell, planes, now) {
 
 const FLIGHT_UA = 'GeoPulse/1.0 (aircraft tracker; +https://geopulse.guofeng.me)'
 
-// 元素级校验:过滤 null/缺字段/坐标越界等异常元素,避免把非法项缓存 180s
-// 或让下游(前端 normalize / TrailHub)对非对象属性抛错。
+// 元素级校验:过滤 null/缺字段/坐标越界/字段异常形状等元素,避免把非法项缓存 180s
+// 或让下游(前端 normalize / TrailHub)对非对象/非预期原始类型属性抛错。
+const isAbsentOrFiniteNumber = (v) => v == null || (typeof v === 'number' && Number.isFinite(v))
+const isValidSquawk = (v) => {
+  if (v == null) return true
+  if (typeof v === 'number') {
+    if (!Number.isInteger(v) || v < 0) return false
+    return /^[0-7]{1,4}$/.test(String(v))
+  }
+  if (typeof v !== 'string' || v.length > 16) return false
+  const s = v.trim()
+  // 空串/纯空白(上游 strips)视为未知 squawk,放行;否则仅接受 0-7 的 1~4 位八进制码
+  return s === '' || /^[0-7]{1,4}$/.test(s)
+}
 const isValidFlightAircraft = (a) => {
   if (!a || typeof a !== 'object' || Array.isArray(a)) return false
   if (typeof a.hex !== 'string' || !a.hex.trim()) return false
@@ -403,6 +415,16 @@ const isValidFlightAircraft = (a) => {
   if (!Number.isFinite(a.lon) || Math.abs(a.lon) > 180) return false
   for (const key of ['flight', 'r', 't']) {
     if (a[key] != null && typeof a[key] !== 'string') return false
+  }
+  if (!isValidSquawk(a.squawk)) return false
+  for (const key of ['gs', 'dst', 'baro_rate', 'track', 'true_heading', 'calc_track', 'seen_pos']) {
+    if (!isAbsentOrFiniteNumber(a[key])) return false
+  }
+  if (a.alt_baro != null && a.alt_baro !== 'ground'
+    && !(typeof a.alt_baro === 'number' && Number.isFinite(a.alt_baro))) return false
+  if (a.emergency != null
+    && (typeof a.emergency !== 'string' || a.emergency.length > 40 || !/^[\x20-\x7E]*$/.test(a.emergency))) {
+    return false
   }
   return true
 }
@@ -557,23 +579,42 @@ async function handleFlights(url, env, ctx) {
   if (hit) {
     // A-01:缓存年龄必须由 Worker 服务端时钟计算,不能依赖前端本地时钟
     let storedAt = Number(hit.headers.get('X-Stored-At'))
-    let fallbackBody = null
-    if (!Number.isFinite(storedAt) || storedAt <= 0) {
-      // 旧缓存副本没有 X-Stored-At:回退解析响应体 JSON 里的 now
-      try {
-        fallbackBody = await hit.clone().text()
-        storedAt = Number(JSON.parse(fallbackBody)?.now)
-      } catch {
-        storedAt = NaN
+    let cachedText = null
+    try {
+      cachedText = await hit.clone().text()
+      if (!Number.isFinite(storedAt) || storedAt <= 0) {
+        // 旧缓存副本没有 X-Stored-At:回退解析响应体 JSON 里的 now
+        storedAt = Number(JSON.parse(cachedText)?.now)
       }
+    } catch {
+      if (!Number.isFinite(storedAt) || storedAt <= 0) storedAt = NaN
     }
     const cacheAgeS = Number.isFinite(storedAt) && storedAt > 0
       ? Math.max(0, Math.round((Date.now() - storedAt) / 1000))
       : 0
-    const out = new Response(fallbackBody ?? hit.body, hit)
+    let outBody = cachedText ?? hit.body
+    let sanitizedSource = null
+    // 旧版本可能已缓存非法元素:命中时防御性过滤响应体;不重新缓存以免延长旧副本 TTL
+    if (cachedText != null) {
+      try {
+        const data = JSON.parse(cachedText)
+        if (data && typeof data === 'object' && Array.isArray(data.ac)) {
+          const filtered = data.ac.filter(isValidFlightAircraft)
+          if (filtered.length !== data.ac.length) {
+            const src = filtered.length
+              ? (typeof data.source === 'string' && data.source ? data.source : 'none')
+              : 'none'
+            outBody = JSON.stringify({ ...data, ac: filtered, source: src })
+            sanitizedSource = src
+          }
+        }
+      } catch { /* 非 JSON 缓存原样返回 */ }
+    }
+    const out = new Response(outBody, hit)
     out.headers.set('X-Cache', 'HIT')
     out.headers.set('X-Cache-Age', String(cacheAgeS))
     out.headers.set('Cache-Control', 'public, max-age=30') // 边缘 180s,浏览器只缓存 30s
+    if (sanitizedSource != null) out.headers.set('X-Source', sanitizedSource)
     Object.entries(CORS).forEach(([k, v]) => out.headers.set(k, v))
     return out
   }

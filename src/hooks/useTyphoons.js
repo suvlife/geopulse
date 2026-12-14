@@ -23,43 +23,61 @@ export async function fetchList(signal, meta = null) {
   let lastErr
   let retryAfterS = null
   // 当年列表是否成功取得(即使是空数组):只有核实过当年列表,UI 才能断言“当前无活跃台风”;
-  // 当年请求失败/抛错、只回退到上一年度成功时必须保持 false。
+  // 当年请求失败/仅回退到上一年度时保持 false。成功响应头里的 Retry-After 也参与取最大值。
   let currentYearOk = false
   let fallbackCandidate = null
+  const noteRetryAfter = (v) => {
+    const n = Number(v)
+    if (Number.isFinite(n) && n > 0) retryAfterS = retryAfterS == null ? n : Math.max(retryAfterS, n)
+  }
+  const mergeRetryInto = (target) => {
+    if (!target) return
+    const own = Number(target.retryAfterS)
+    const best = Math.max(Number.isFinite(own) && own > 0 ? own : 0, retryAfterS ?? 0)
+    if (best > 0) target.retryAfterS = best
+  }
   for (const year of [y, y - 1]) {
     try {
-      const yearMeta = meta ? {} : null
+      // 始终收集来源信号,即使调用方不传 meta;调用方 meta 只在成功返回时写入
+      const yearMeta = {}
       const list = await fetchFirst(listUrls(year), signal, FRONTEND_TIMEOUTS.typhoonList, yearMeta)
+      noteRetryAfter(yearMeta.retryAfterS)
       const isArray = Array.isArray(list)
       const all = (isArray ? list : []).filter((t) => t.tfbh || t.ident)
-      const isCurrent = year === y
-      // Worker 已回退上一年度(X-Source: fallback)不能算当年核实成功
-      const fromFallback = isCurrent && yearMeta?.source === 'fallback'
+      // 任意年份的 Worker fallback 响应实际返回的是 year-1 的数据,不能记成请求年份。
+      const fromFallback = yearMeta.source === 'fallback'
+      const actualYear = fromFallback ? year - 1 : year
       // 当年核实成功:数组 + 非 fallback + 内容有效(空数组或至少一条含 tfbh/ident 的记录)
       const contentValid = isArray && (list.length === 0 || all.length > 0)
-      if (isCurrent && isArray && !fromFallback && contentValid) currentYearOk = true
-      if (all.length) {
-        if (fromFallback) {
-          // 当年 Worker 回退上一年度的结果先保留为候选,继续尝试真正上一年度;
-          // 不把它当当年结果,currentYearOk 保持 false,实际回退年记为 y - 1。
-          if (!fallbackCandidate) fallbackCandidate = { all, yearMeta }
-          continue
+      if (year === y && isArray && !fromFallback && contentValid) currentYearOk = true
+      if (fromFallback) {
+        // 保留最接近当前年份的候选(y-1 优先于 y-2),不得覆盖已有更近候选
+        if (all.length && (!fallbackCandidate || actualYear > fallbackCandidate.year)) {
+          fallbackCandidate = { all, yearMeta, year: actualYear }
         }
-        // X-Source(primary/fallback)与 X-Cache 随成功年份一起交给 UI,
-        // 让“回退到上一年度”这件事在来源说明里可观察。
-        if (meta && yearMeta) Object.assign(meta, yearMeta, { year, currentYearOk })
+        continue
+      }
+      if (all.length) {
+        if (meta) {
+          Object.assign(meta, yearMeta, { year: actualYear, currentYearOk })
+          mergeRetryInto(meta)
+        }
         return all
       }
     } catch (e) {
       if (signal?.aborted) throw e
-      if (Number.isFinite(Number(e?.retryAfterS)) && Number(e.retryAfterS) > 0) {
-        retryAfterS = Math.max(retryAfterS ?? 0, Number(e.retryAfterS))
-      }
+      noteRetryAfter(e?.retryAfterS)
       lastErr = e
     }
   }
   if (fallbackCandidate) {
-    if (meta) Object.assign(meta, fallbackCandidate.yearMeta, { year: y - 1, currentYearOk: false })
+    if (meta) {
+      Object.assign(meta, fallbackCandidate.yearMeta, {
+        year: fallbackCandidate.year,
+        currentYearOk,
+      })
+      mergeRetryInto(meta)
+    }
     return fallbackCandidate.all
   }
   const err = lastErr || new Error('empty-list')
@@ -121,7 +139,16 @@ export async function fetchFirst(urls, signal, timeout = FRONTEND_TIMEOUTS.typho
       }
       const data = await r.json()
       // DIRECT 是基地址,实际 URL 带 /${year}.json 或 /${id}.json,必须用 startsWith
-      if (meta) Object.assign(meta, { via: u.startsWith(DIRECT) ? 'direct' : 'worker' }, readWorkerHeaders(r.headers))
+      if (meta) {
+        Object.assign(meta, { via: u.startsWith(DIRECT) ? 'direct' : 'worker' }, readWorkerHeaders(r.headers))
+        // 成功响应若带 Retry-After,与此前失败源累计值取较大,不能因后续成功被覆盖丢失
+        const hdrRetry = Number(meta.retryAfterS)
+        const bestRetry = Math.max(
+          Number.isFinite(hdrRetry) && hdrRetry > 0 ? hdrRetry : 0,
+          retryAfterS ?? 0,
+        )
+        if (bestRetry > 0) meta.retryAfterS = bestRetry
+      }
       return data
     } catch (e) {
       if (signal?.aborted) throw e
@@ -247,6 +274,37 @@ function normalize(raw) {
   }
 }
 
+// 列表来源口径:只有“当年已验证 + 当前列表确有 is_current===1”才算 live;
+// 往年数据即使 is_current===1、或当年验证为空后回看往年,都只能是 history(非实时)。
+export function typhoonListState(listMeta, all, nowYear = new Date().getFullYear()) {
+  const current = all.filter((t) => t.is_current === 1)
+  const currentYearVerified = listMeta?.year === nowYear && listMeta?.currentYearOk === true
+  return {
+    current,
+    source: currentYearVerified && current.length ? 'live' : 'history',
+  }
+}
+
+// 刷新失败:已有真实数据时保留旧 state,但必须撤销“当前无活跃台风”的当年核实标记;
+// 只有首次失败/演示态才降级演示台风。
+export function typhoonErrorState(prev, message, retryAfterS) {
+  if (prev.typhoons.length && prev.source !== 'sample') {
+    return {
+      ...prev,
+      error: message,
+      retryAfterS,
+      origin: { ...(prev.origin || {}), currentYearOk: false },
+    }
+  }
+  return {
+    typhoons: [buildSampleTyphoon()],
+    source: 'sample',
+    error: message,
+    updatedAt: Date.now(),
+    retryAfterS,
+  }
+}
+
 export function useTyphoons(enabled = true) {
   const [state, setState] = useState({
     typhoons: [],
@@ -285,7 +343,7 @@ export function useTyphoons(enabled = true) {
       if (seq !== seqRef.current) return
 
       // 活跃台风优先;都结束了则按编号/结束时间取最近 2 个供回看
-      const current = all.filter((t) => t.is_current === 1)
+      const { current, source } = typhoonListState(listMeta, all)
       const sorted = [...all].sort((a, b) => {
         const ea = String(a.end_time || ''), eb = String(b.end_time || '')
         if (ea !== eb) return eb.localeCompare(ea)
@@ -326,25 +384,14 @@ export function useTyphoons(enabled = true) {
 
       const normalizedRetry = applyRetryAfter(retryAfterS)
       setState({
-        typhoons, source: current.length ? 'live' : 'history', error: null,
+        typhoons, source, error: null,
         updatedAt: Date.now(), origin, retryAfterS: normalizedRetry,
       })
     } catch (e) {
       if (seq !== seqRef.current || e.name === 'AbortError') return
       const retryAfterS = applyRetryAfter(e?.retryAfterS)
       // 定时刷新失败时保留上一份真实数据(只有首次失败才降级演示数据)
-      setState((s) => {
-        if (s.typhoons.length && s.source !== 'sample') {
-          return { ...s, error: e.message, retryAfterS }
-        }
-        return {
-          typhoons: [buildSampleTyphoon()],
-          source: 'sample',
-          error: e.message,
-          updatedAt: Date.now(),
-          retryAfterS,
-        }
-      })
+      setState((s) => typhoonErrorState(s, e.message, retryAfterS))
     }
   }, [])
 

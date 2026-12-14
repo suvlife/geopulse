@@ -99,7 +99,7 @@
 - **KV 航迹"搭便车"记录**:`/flights` 缓存未命中回源时顺手把区域内的飞机位置交给单例 `TrailHub` DO(绑定 `TRAIL_HUB`,实例名 `global-trails`),由 DO 用显式 Promise 队列串行执行 `get→merge→put`,不会阻塞 `/flights` 主响应(`ctx.waitUntil`)。DO 持久化**全局每日写入预算 800 次/天**(按 UTC 日重置;写前预扣,失败不返还;预算读写失败 fail-closed 暂停写入),仍保留每格 600s 节流(持久化,重启不绕过)、每格最多 150 架、每架 60 点、6h 过期与 KV TTL;空结果不写;无 `TRAIL_HUB` binding 时明确跳过并只打印一次诊断,不会无预算直写 KV。写入失败记录稳定类别/计数(不含机号等明细);KV 读仍有最多约 60s 的最终一致窗口
 - **Durable Object 迁移**:`worker/wrangler.toml` 保留 `v1`(`new_sqlite_classes = ["AISHub"]`),新增 `v2`(`new_sqlite_classes = ["TrailHub"]`);TRAILS KV 键名与旧航迹格式不变,旧数据继续可读
 - **AIS 错误帧状态机**:DO 只转发结构完整、坐标合法的 AIS 消息;上游 error 帧/未知类型/无效帧不广播、不刷新 `lastMessageAt`,计入 `consecutiveErrors` 并触发断开与指数退避(2s 起、每次翻倍、封顶 30s,经 alarm 调度并持久化);订阅成功不清零 retry,只有收到有效 AIS 消息才清零。前端同样只在通过校验的 AIS 帧上刷新 watchdog/重连计数
-- **多级降级**:地震无演示数据(失败保留上一份);台风浏览器直连 → Worker 代理(主年 → 上一年文件;当年核实无活跃台风时明确标注已停编回看);航班 Worker 代理(主源 adsb.lol 9s 超时/网络/5xx 时在第二窗口并行重试主源与 adsb.fi,4xx 不重试主源;主源为空时回退 adsb.fi),航线/航司浏览器直连 adsbdb → Worker 兜底,照片 Worker 代理;卫星本地快照 → Worker(`/tle`、`/satcat` 主源 → 站点构建快照 → 边缘 stale 副本);船舶 AIS 只有 WS 代理 → 400 艘演示数据,浏览器不直连上游;单点故障不白屏
+- **多级降级**:地震无演示数据(失败保留上一份);台风浏览器直连 → Worker 代理(主年 → 上一年文件;当年核实无活跃台风时明确标注已停编回看);航班 Worker 代理(主源 adsb.lol 9s 超时/网络/5xx 时在第二窗口并行重试主源与 adsb.fi,4xx/429 不重试主源但尝试备源;主源为空/坏响应时尝试 adsb.fi,两源都无有效数据时均失败返回 502 或空成功返回空数组),航线/航司浏览器直连 adsbdb → Worker 兜底,照片 Worker 代理;卫星本地快照 → Worker(`/tle`、`/satcat` 主源 → 站点构建快照 → 边缘 stale 副本);船舶 AIS 只有 WS 代理 → 400 艘演示数据,浏览器不直连上游;单点故障不白屏
 
 ## 数据源(全部免费;前端无需 API Key)
 

@@ -15,6 +15,8 @@ const STALE_MS = 30 * 60e3
 export const SHIP_CONNECT_TIMEOUT_MS = 10000
 const DECODER = new TextDecoder() // 每条消息复用,避免高频分配
 const POS_TYPES = new Set(['PositionReport', 'StandardClassBPositionReport', 'ExtendedClassBPositionReport'])
+// AIS UserID/MMSI 只接受有限正数原始值:拒绝 true/[123]/"123" 等可被隐式转成数字的异常值
+const isValidUserId = (v) => typeof v === 'number' && Number.isFinite(v) && v > 0
 const MAX_PENDING_STATIC = 3000
 
 // AIS 文本字段常用 '@' 填充,需要去掉
@@ -127,9 +129,12 @@ export function createShipStream({
     const armWatchdog = () => {
       clearTimeout(ctrl.msgTimer)
       ctrl.msgTimer = setTimeout(() => {
-        if (ctrl.stopped || ctrl.ws !== ws) return
+        if (ctrl.stopped || ctrl.ws !== ws || closeHandled) return
         noData = true // 关闭原因:30s 内没有收到上游消息
         try { ws.close() } catch {}
+        // 幂等兜底:close() 被挂起/未派发 close 事件时也立即收尾进入既有重连流程;
+        // 若真实 onclose 已/稍后到达,由 closeHandled 保证不会双重重连或重复定时器。
+        if (typeof ws.onclose === 'function') ws.onclose()
       }, 30000)
     }
     ws.onmessage = async (e) => {
@@ -157,7 +162,7 @@ export function createShipStream({
         if (!type || !body || typeof body !== 'object') return
         if (POS_TYPES.has(type)) {
           const pr = msg.Message?.[type]
-          if (!pr || !Number.isFinite(Number(pr.UserID)) || Number(pr.UserID) <= 0) return
+          if (!pr || !isValidUserId(pr.UserID)) return
           const meta = msg.MetaData || {}
           const mmsi = String(pr.UserID)
           // AIS 的“不可用”哨兵值(纬度 91 / 经度 181)以及 (0,0) 不能上图
@@ -198,7 +203,7 @@ export function createShipStream({
           if (!existing) shipsRef.current.set(mmsi, ship)
         } else if (type === 'ShipStaticData') {
           const sd = msg.Message?.ShipStaticData
-          if (!sd || !Number.isFinite(Number(sd.UserID)) || Number(sd.UserID) <= 0) return
+          if (!sd || !isValidUserId(sd.UserID)) return
           armWatchdog()
           markLive()
           const mmsi = String(sd.UserID)
@@ -217,7 +222,7 @@ export function createShipStream({
         } else if (type === 'StaticDataReport') {
           // Class B 静态信息分 A/B 两包:A 包船名,B 包呼号/船型/尺寸
           const sd = msg.Message?.StaticDataReport
-          if (!sd || !Number.isFinite(Number(sd.UserID)) || Number(sd.UserID) <= 0) return
+          if (!sd || !isValidUserId(sd.UserID)) return
           armWatchdog()
           markLive()
           const mmsi = String(sd.UserID)

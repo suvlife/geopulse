@@ -75,6 +75,32 @@ describe('登记的间隔与缓存常量真实存在于源码', () => {
   })
 })
 
+describe('航班双源降级说明与 Worker 当前实现一致', () => {
+  const lol = DATA_SOURCES.find((s) => s.id === 'adsb-lol')
+  const fi = DATA_SOURCES.find((s) => s.id === 'adsb-fi')
+
+  it('adsb.lol 覆盖可重试失败第二窗口并行、4xx/429、主源空数组、502 与空结果来源 none', () => {
+    expect(lol).toBeTruthy()
+    expect(lol.fallback).toContain('超时/网络/5xx')
+    expect(lol.fallback).toContain('第二窗口并行')
+    expect(lol.fallback).toContain('首个非空有效数组')
+    expect(lol.fallback).toContain('4xx/429')
+    expect(lol.fallback).toContain('空数组')
+    expect(lol.fallback).toContain('502')
+    expect(lol.fallback).toContain('none')
+  })
+
+  it('adsb.fi 说明与主源共用请求并在可重试失败后并行、空结果来源标 none', () => {
+    expect(fi).toBeTruthy()
+    expect(fi.refresh).toContain('第二窗口')
+    expect(fi.refresh).toContain('并行')
+    expect(fi.refresh).toContain('4xx/429')
+    expect(fi.refresh).toContain('空数组')
+    expect(fi.fallback).toContain('502')
+    expect(fi.fallback).toContain('none')
+  })
+})
+
 describe('调用地址的协议', () => {
   const endpoints = DATA_SOURCES.flatMap((s) => s.endpoints.map((e) => ({ id: s.id, ...e })))
 

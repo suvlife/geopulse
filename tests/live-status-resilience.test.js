@@ -3,12 +3,14 @@
 // 假浏览器 WebSocket + fake timers；不依赖真实网络。
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import worker, { UPSTREAM, flightsWorstCaseMs } from '../worker/worker.js'
-import { AISHub, AIS_OPEN_TIMEOUT_MS } from '../worker/AISHub.js'
+import { AISHub, AIS_OPEN_TIMEOUT_MS, classifyAisFrame } from '../worker/AISHub.js'
 import { createShipStream, SHIP_CONNECT_TIMEOUT_MS } from '../src/hooks/useShips.js'
-import { fetchList, buildTyphoonOrigin } from '../src/hooks/useTyphoons.js'
-import { normalize } from '../src/hooks/useFlights.js'
+import {
+  fetchList, buildTyphoonOrigin, typhoonListState, typhoonErrorState,
+} from '../src/hooks/useTyphoons.js'
+import { normalize, emergencyOf } from '../src/hooks/useFlights.js'
 import { statusCopy, STATUS, resolveDataStatus } from '../src/utils/interaction.js'
-import { FRONTEND_TIMEOUTS } from '../src/hooks/timeouts.js'
+import { FRONTEND_TIMEOUTS, isRetryDeferred, retryAfterUntil } from '../src/hooks/timeouts.js'
 import { shipRetryDelayMs, SHIP_RETRY_LIMIT } from '../src/hooks/shipBackoff.js'
 
 const SECRET = '{{SECRET_live_resilience_key}}'
@@ -478,6 +480,260 @@ describe('Worker /flights 韧性边界', () => {
     }
   })
 
+  it('字段级校验：各字段异常形状过滤、合法 readsb 边界保留；坏元素不污染同批有效元素；全无效触发备源', async () => {
+    const legalA = {
+      hex: 'BOUND01', lat: 0, lon: 0, flight: '', r: '', t: '',
+      alt_baro: 'ground', squawk: '7700', emergency: 'general',
+    }
+    const legalB = {
+      hex: 'BOUND02', lat: -90, lon: 180, flight: 'CA1', r: 'B-1', t: 'A320',
+      alt_baro: 0, squawk: '0700', gs: 0, dst: 0, baro_rate: 0, track: 0,
+      true_heading: 0, calc_track: 0, seen_pos: 0, emergency: 'unknown',
+    }
+    const legalC = { hex: 'BOUND03', lat: 31, lon: 121, squawk: 7700 }
+    const legalD = { hex: 'BOUND04', lat: 31, lon: 121, squawk: 700 }
+    const legalE = { hex: 'BOUND05', lat: 31, lon: 121, squawk: '' }
+    const legalF = { hex: 'BOUND06', lat: 31, lon: 121, squawk: '   ' }
+    const legalG = {
+      hex: 'BOUND07', lat: 31, lon: 121,
+      alt_baro: null, squawk: null, emergency: null, gs: null,
+    }
+    const legal = [legalA, legalB, legalC, legalD, legalE, legalF, legalG]
+
+    const bad = (field, value, i) => ({
+      hex: `BAD${String(i).padStart(3, '0')}`, lat: 31, lon: 121, [field]: value,
+    })
+    const anomalies = []
+    let n = 0
+    for (const field of ['gs', 'dst', 'baro_rate', 'track', 'true_heading', 'calc_track', 'seen_pos']) {
+      for (const value of [
+        { toString: null }, [], [1], true, false, NaN, Infinity, -Infinity, {}, '123', '1e400',
+      ]) anomalies.push(bad(field, value, n++))
+    }
+    for (const value of [
+      { toString: null }, [7700], true, false, NaN, Infinity, -Infinity,
+      -1, 1.5, 7700.5, 900, '7800', '7700x', '77777', '8888', 'constructor', '0x10', '7'.repeat(17),
+    ]) anomalies.push(bad('squawk', value, n++))
+    for (const value of [
+      { toString: null }, [1], true, false, 123, NaN, Infinity,
+      'x'.repeat(41), 'general\n', 'é', 'bad\u0000',
+    ]) anomalies.push(bad('emergency', value, n++))
+    for (const value of [
+      { toString: null }, [], [100], true, false, NaN, Infinity, -Infinity, {}, '30000', 'GROUND', 'ground ',
+    ]) anomalies.push(bad('alt_baro', value, n++))
+    anomalies.push(
+      { hex: 'BADSQ1', lat: 31, lon: 121, squawk: null, flight: { toString: null } },
+      { hex: 'BADHA1', lat: 31, lon: 121, r: [1], t: true },
+      { hex: '   ', lat: 31, lon: 121 },
+      { hex: ['bad'], lat: 31, lon: 121 },
+      { hex: 'BADLAT', lat: NaN, lon: 121 },
+      { hex: 'BADLON', lat: 31, lon: Infinity },
+    )
+
+    // 自定义 json 返回原始对象，保留 NaN / ±Infinity 形状（JSON 文本无法表示 NaN）
+    const cache = makeCache()
+    const calls = []
+    globalThis.fetch = async (input) => {
+      calls.push(String(input))
+      return { ok: true, status: 200, json: async () => ({ ac: [...anomalies, ...legal] }) }
+    }
+    const { res } = await callWorker('/flights?lat=31&lon=121&dist=250', { cache, env: {} })
+    expect(calls).toHaveLength(1)
+    expect(res.status).toBe(200)
+    expect(res.headers.get('X-Source')).toBe('adsb.lol')
+    const body = await res.json()
+    expect(body.ac).toEqual(legal)
+    expect(body.source).toBe('adsb.lol')
+    const cached = [...cache.store.values()][0]
+    expect((await cached.clone().json()).ac).toEqual(legal)
+    expect(normalize(body, body.now)).toHaveLength(legal.length)
+
+    // 真实 JSON 文本里的 1e400 解析为 Infinity：同样被 Worker 过滤
+    {
+      const raw = `{"ac":[${JSON.stringify(legalA)},` +
+        '{"hex":"INF1","lat":31,"lon":121,"gs":1e400},' +
+        '{"hex":"NINF1","lat":31,"lon":121,"alt_baro":-1e400},' +
+        '{"hex":"OBJ1","lat":31,"lon":121,"squawk":{"toString":null}},' +
+        '{"hex":"ARR1","lat":31,"lon":121,"emergency":[1]},' +
+        `${JSON.stringify(legalC)}]}`
+      const cache2 = makeCache()
+      const calls2 = []
+      globalThis.fetch = async (input) => {
+        calls2.push(String(input))
+        return new Response(raw, { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      const { res: res2 } = await callWorker('/flights?lat=31&lon=121&dist=250', { cache: cache2, env: {} })
+      expect(calls2).toHaveLength(1)
+      expect(res2.status).toBe(200)
+      const body2 = await res2.json()
+      expect(body2.ac).toEqual([legalA, legalC])
+      const cached2 = [...cache2.store.values()][0]
+      expect((await cached2.clone().json()).ac).toEqual([legalA, legalC])
+    }
+
+    // 主源全为异常字段元素时继续用备源，且缓存不含任何非法元素
+    {
+      const backupValid = { hex: 'GOODBK', lat: 31, lon: 121 }
+      const invalidOnly = [
+        { hex: 'X1', lat: 31, lon: 121, gs: true },
+        { hex: 'X2', lat: 31, lon: 121, alt_baro: Infinity },
+        { hex: 'X3', lat: 31, lon: 121, emergency: { toString: null } },
+        { hex: 'X4', lat: 31, lon: 121, squawk: [7700] },
+      ]
+      const cache3 = makeCache()
+      const calls3 = []
+      globalThis.fetch = async (input) => {
+        const url = String(input)
+        calls3.push(url)
+        if (url.includes('opendata.adsb.fi')) return flightsJson([backupValid])
+        return { ok: true, status: 200, json: async () => ({ ac: invalidOnly }) }
+      }
+      const { res: res3 } = await callWorker('/flights?lat=31&lon=121&dist=250', { cache: cache3, env: {} })
+      expect(calls3).toHaveLength(2)
+      expect(res3.status).toBe(200)
+      expect(res3.headers.get('X-Source')).toBe('adsb.fi')
+      const body3 = await res3.json()
+      expect(body3.ac).toEqual([backupValid])
+      const cached3 = [...cache3.store.values()][0]
+      expect((await cached3.clone().json()).ac).toEqual([backupValid])
+    }
+  })
+
+  it('缓存 HIT 清洗：历史缓存中的异常字段元素绝不返回；全无效收敛为空与 X-Source=none；年龄仍按服务端时间', async () => {
+    vi.useFakeTimers()
+    const t0 = 1_800_000_000_000
+    vi.setSystemTime(t0 + 45_000)
+    const primaryUrl = 'https://api.adsb.lol/v2/point/31/121/250'
+    const keyUrl = `https://cache.geopulse.internal/v3?u=${encodeURIComponent(primaryUrl)}`
+    const legalA = { hex: 'HIT01', lat: 31, lon: 121, alt_baro: 'ground', squawk: '7700', emergency: 'general' }
+    const legalB = { hex: 'HIT02', lat: 31, lon: 121, squawk: 7700 }
+
+    // 混合：旧缓存含 1e400→Infinity / 对象 / 数组 / 布尔等异常字段元素
+    {
+      const raw = `{"ac":[${JSON.stringify(legalA)},` +
+        '{"hex":"INF1","lat":31,"lon":121,"gs":1e400},' +
+        '{"hex":"OBJ1","lat":31,"lon":121,"track":{"toString":null}},' +
+        '{"hex":"ARR1","lat":31,"lon":121,"squawk":[7700]},' +
+        '{"hex":"BOOL1","lat":31,"lon":121,"emergency":true},' +
+        `${JSON.stringify(legalB)}],"source":"adsb.lol","now":${t0}}`
+      const cache = makeCache()
+      cache.store.set(keyUrl, new Response(raw, {
+        status: 200,
+        headers: { 'content-type': 'application/json', 'cache-control': 'public, max-age=180' },
+      }))
+      let fetchCalls = 0
+      globalThis.fetch = async () => { fetchCalls++; throw new Error('HIT must not fetch') }
+      const { res } = await callWorker('/flights?lat=31&lon=121&dist=250', { cache, env: {} })
+      expect(fetchCalls).toBe(0)
+      expect(res.status).toBe(200)
+      expect(res.headers.get('X-Cache')).toBe('HIT')
+      expect(res.headers.get('X-Cache-Age')).toBe('45')
+      expect(res.headers.get('X-Source')).toBe('adsb.lol')
+      expect(res.headers.get('Cache-Control')).toBe('public, max-age=30')
+      const body = await res.json()
+      expect(body).toMatchObject({ ac: [legalA, legalB], source: 'adsb.lol', now: t0 })
+      expect(() => normalize(body, t0, 45_000)).not.toThrow()
+      expect(normalize(body, t0, 45_000).map((f) => f.hex)).toEqual(['HIT01', 'HIT02'])
+    }
+
+    // 全无效：必须返回空数组，不把非法元素透传给前端
+    {
+      const raw = `{"ac":[` +
+        '{"hex":"INF2","lat":31,"lon":121,"gs":1e400},' +
+        '{"hex":"ARR2","lat":31,"lon":121,"squawk":[7700]},' +
+        `{"hex":"OBJ2","lat":31,"lon":121,"track":{"toString":null}}],"source":"adsb.fi","now":${t0}}`
+      const cache = makeCache()
+      cache.store.set(keyUrl, new Response(raw, {
+        status: 200,
+        headers: {
+          'content-type': 'application/json',
+          'cache-control': 'public, max-age=180',
+          'x-stored-at': String(t0),
+        },
+      }))
+      let fetchCalls = 0
+      globalThis.fetch = async () => { fetchCalls++; throw new Error('HIT must not fetch') }
+      const { res } = await callWorker('/flights?lat=31&lon=121&dist=250', { cache, env: {} })
+      expect(fetchCalls).toBe(0)
+      expect(res.status).toBe(200)
+      expect(res.headers.get('X-Cache')).toBe('HIT')
+      expect(res.headers.get('X-Cache-Age')).toBe('45')
+      expect(res.headers.get('X-Source')).toBe('none')
+      const body = await res.json()
+      expect(body).toEqual({ ac: [], source: 'none', now: t0 })
+      expect(normalize(body, t0, 45_000)).toEqual([])
+    }
+  })
+
+  it('前端 normalize / emergencyOf 字段异常不抛错并安全置空；数字与字符串紧急 squawk 均可识别', () => {
+    const anomalous = {
+      hex: 'SAFE01', lat: 31, lon: 121,
+      alt_baro: { toString: null }, gs: [400], baro_rate: true, dst: NaN,
+      track: Infinity, true_heading: { toString: null }, calc_track: '90',
+      seen_pos: [1], squawk: { toString: null }, emergency: { toString: null },
+      flight: { toString: null }, r: [], t: true,
+    }
+    let out
+    expect(() => {
+      out = normalize({
+        ac: [
+          anomalous, null, {}, [],
+          { lat: 91, lon: 0 }, { lat: 0, lon: 181 },
+          { lat: '31', lon: '121' },
+        ],
+      }, 1000)
+    }).not.toThrow()
+    expect(out).toHaveLength(1)
+    expect(out[0]).toMatchObject({
+      hex: 'SAFE01', callsign: 'SAFE01', reg: '', type: '',
+      coord: [121, 31], onGround: false, altM: null, altFt: null,
+      speedKmh: null, track: null, vrateMs: null, squawk: '',
+      emergency: null, distKm: null, time: 1000, posAgeS: 0,
+    })
+
+    let nonFinite
+    expect(() => {
+      nonFinite = normalize({
+        ac: [{
+          hex: 'SAFE02', lat: 31, lon: 121,
+          alt_baro: Infinity, gs: NaN, baro_rate: -Infinity, dst: Infinity,
+          track: NaN, true_heading: Infinity, calc_track: NaN,
+          seen_pos: NaN, squawk: 7700,
+        }],
+      }, 2000)
+    }).not.toThrow()
+    expect(nonFinite).toHaveLength(1)
+    expect(nonFinite[0]).toMatchObject({
+      altM: null, altFt: null, speedKmh: null, track: null,
+      vrateMs: null, distKm: null, time: 2000, posAgeS: 0,
+      squawk: '7700', emergency: 'general',
+    })
+
+    expect(emergencyOf({ squawk: 7700 })).toBe('general')
+    expect(emergencyOf({ squawk: '7500' })).toBe('unlawful')
+    expect(emergencyOf({ squawk: 7600 })).toBe('radio')
+    expect(emergencyOf({ squawk: '7700', emergency: 'lifeguard' })).toBe('general')
+    expect(emergencyOf({ squawk: '0700' })).toBeNull()
+    expect(emergencyOf({ emergency: 'general' })).toBe('general')
+    expect(emergencyOf({ squawk: true, emergency: ['general'] })).toBeNull()
+    expect(emergencyOf({ squawk: [7700] })).toBeNull()
+    expect(emergencyOf({ squawk: { toString: null } })).toBeNull()
+    expect(emergencyOf(null)).toBeNull()
+    expect(emergencyOf([])).toBeNull()
+  })
+
+  it('emergencyOf / normalize 不得把原型链属性名误当紧急代码', () => {
+    const keys = ['constructor', 'toString', '__proto__', 'hasOwnProperty']
+    const actual = Object.fromEntries(keys.map((k) => [k, emergencyOf({ squawk: k })]))
+    expect(actual).toEqual(Object.fromEntries(keys.map((k) => [k, null])))
+
+    const normalized = normalize({
+      ac: keys.map((k, i) => ({ hex: `PROTO${i}`, lat: 31, lon: 121, squawk: k })),
+    }, 3000)
+    expect(normalized).toHaveLength(keys.length)
+    expect(normalized.map((f) => f.emergency)).toEqual(keys.map(() => null))
+  })
+
   it('并发胜出中止 loser 不产生 unhandledRejection（fetch 与 body 两条中止路径、两边胜出）', async () => {
     const unhandled = []
     const onUnhandled = (reason) => { unhandled.push(reason) }
@@ -657,6 +913,16 @@ class FakeWebSocketPair {
     this[1] = server
     FakeWebSocketPair.latest = { client, server }
   }
+}
+
+const openAisPair = async (hub) => {
+  const req = new Request('https://ais.internal/ws', { headers: { Upgrade: 'websocket' } })
+  try {
+    await hub.fetch(req)
+  } catch {
+    // Node 的 Response 不允许 101；listeners 与 connectUpstream 已在构造 Response 之前建立
+  }
+  return FakeWebSocketPair.latest
 }
 
 const validAisFrame = (mmsi = 412345678) => JSON.stringify({
@@ -949,6 +1215,247 @@ describe('AISHub 上游握手 open 超时与生命周期', () => {
     expect(hub.retry).toBe(0)
   })
 
+  it('无 Key 且已有上游/多个客户端/clientBox/握手 timer/待执行 alarm：全部关闭清空并取消 alarm', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(1_800_000_000_000)
+    globalThis.WebSocket = FakeWS
+    const state = makeDOState()
+    const hub = new AISHub(state, {})
+    await state.blocked
+
+    const c1 = makeDOClient()
+    const c2 = makeDOClient()
+    c2.close = () => { throw new Error('client close boom') }
+    hub.clients.add(c1)
+    hub.clients.add(c2)
+    hub.clientBox.set(c1, [100, 20, 130, 40])
+    hub.clientBox.set(c2, null)
+    const lingering = new FakeWS('wss://stream.aisstream.io/v0/stream')
+    lingering.readyState = 1
+    hub.upstream = lingering
+    hub.connecting = true
+    hub.subscribed = true
+    hub.openTimer = setTimeout(() => {}, AIS_OPEN_TIMEOUT_MS)
+    hub.retryAt = Date.now() + 2000
+    await state.storage.setAlarm(hub.retryAt)
+    let deleteCalls = 0
+    const baseDelete = state.storage.deleteAlarm
+    state.storage.deleteAlarm = async () => {
+      deleteCalls++
+      await baseDelete()
+    }
+    const instancesBefore = FakeWS.instances.length
+
+    await hub.connectUpstream()
+    expect(c1.closed).toEqual([[1011, 'server misconfigured']])
+    expect(c2.closed).toEqual([]) // close 抛错被吞掉，不影响摘除/清理
+    expect(hub.clients.size).toBe(0)
+    expect(hub.clientBox.size).toBe(0)
+    expect(hub.upstream).toBeNull()
+    expect(lingering.closeCalls).toBe(1)
+    expect(hub.connecting).toBe(false)
+    expect(hub.subscribed).toBe(false)
+    expect(hub.openTimer).toBeNull()
+    expect(vi.getTimerCount()).toBe(0)
+    expect(deleteCalls).toBeGreaterThanOrEqual(1)
+    expect(state.alarms).toHaveLength(0)
+    expect(FakeWS.instances).toHaveLength(instancesBefore)
+    expect(hub.retry).toBe(0)
+
+    // 没有客户端但残留上游/视野映射/alarm 时同样收尾
+    const lingering2 = new FakeWS('wss://stream.aisstream.io/v0/stream')
+    lingering2.readyState = 1
+    hub.upstream = lingering2
+    hub.connecting = true
+    hub.clientBox.set('stale', null)
+    await state.storage.setAlarm(Date.now() + 5000)
+    await hub.connectUpstream()
+    expect(hub.upstream).toBeNull()
+    expect(lingering2.closeCalls).toBe(1)
+    expect(hub.clientBox.size).toBe(0)
+    expect(hub.connecting).toBe(false)
+    expect(state.alarms).toHaveLength(0)
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it('最后一个客户端离开：仍有其他客户端时保持上游与待执行 alarm；最后离开时关闭上游并取消 alarm，无空闲定时', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(1_800_000_000_000)
+    globalThis.WebSocket = FakeWS
+    globalThis.WebSocketPair = FakeWebSocketPair
+    const state = makeDOState()
+    const hub = new AISHub(state, { AIS_API_KEY: SECRET })
+    await state.blocked
+
+    const p1 = await openAisPair(hub)
+    const p2 = await openAisPair(hub)
+    await Promise.allSettled(state.pending)
+    const ws = hub.upstream
+    expect(ws).toBeTruthy()
+    expect(hub.clients.size).toBe(2)
+    expect(hub.connecting).toBe(true)
+    expect(vi.getTimerCount()).toBe(1) // 握手 timer
+
+    // 模拟已排程重连 alarm（例如上游错误后的退避）
+    hub.scheduleReconnect()
+    expect(state.alarms).toHaveLength(1)
+    const scheduledRetryAt = state.alarms[0]
+    let deleteCalls = 0
+    const baseDelete = state.storage.deleteAlarm
+    state.storage.deleteAlarm = async () => {
+      deleteCalls++
+      await baseDelete()
+    }
+
+    // 非最后一个客户端离开：只摘除自己，上游、握手 timer、alarm 保持
+    p1.server.emit('close')
+    expect(hub.clients.size).toBe(1)
+    expect(hub.clientBox.has(p1.server)).toBe(false)
+    expect(hub.clientBox.has(p2.server)).toBe(true)
+    expect(hub.upstream).toBe(ws)
+    expect(hub.connecting).toBe(true)
+    expect(vi.getTimerCount()).toBe(1)
+    expect(state.alarms).toEqual([scheduledRetryAt])
+    expect(deleteCalls).toBe(0)
+    expect(ws.closeCalls).toBe(0)
+
+    // 最后一个客户端离开：关闭上游、清理握手 timer、取消待执行 alarm，不排程重连
+    p2.server.emit('close')
+    expect(hub.clients.size).toBe(0)
+    expect(hub.clientBox.size).toBe(0)
+    expect(hub.upstream).toBeNull()
+    expect(hub.connecting).toBe(false)
+    expect(hub.subscribed).toBe(false)
+    expect(ws.closeCalls).toBe(1)
+    expect(vi.getTimerCount()).toBe(0)
+    expect(deleteCalls).toBe(1)
+    expect(state.alarms).toHaveLength(0)
+
+    // 空闲推进期间不得有隐藏 timer/alarm；旧上游迟到事件也不得重建
+    const instancesBefore = FakeWS.instances.length
+    emitWS(ws, 'error', {})
+    emitWS(ws, 'close', { code: 1006 })
+    vi.advanceTimersByTime(60_000)
+    await vi.advanceTimersByTimeAsync(0)
+    await Promise.allSettled(state.pending)
+    expect(FakeWS.instances).toHaveLength(instancesBefore)
+    expect(state.alarms).toHaveLength(0)
+    expect(vi.getTimerCount()).toBe(0)
+    expect(hub.upstream).toBeNull()
+  })
+
+  it('嵌套 Message[type].error 归类 error 帧：从严 UserID 校验；不广播、不刷新 lastMessageAt、立即断开且只排程一次', async () => {
+    const types = [
+      'PositionReport', 'StandardClassBPositionReport',
+      'ExtendedClassBPositionReport', 'ShipStaticData', 'StaticDataReport',
+    ]
+    const frameFor = (type, uid, error) => {
+      const body = {
+        UserID: uid,
+        ...(type.includes('PositionReport') ? { Latitude: 31, Longitude: 121 } : {}),
+      }
+      if (error !== undefined) body.error = error
+      return JSON.stringify({ MessageType: type, Message: { [type]: body } })
+    }
+    const nestedFrame = (type, uid = 412345679, error = 'rate limit') => frameFor(type, uid, error)
+    for (const type of types) {
+      expect(classifyAisFrame(nestedFrame(type)), type).toEqual({ kind: 'error', category: 'rate_limit' })
+    }
+    expect(classifyAisFrame(JSON.stringify({
+      Message: { ShipStaticData: { UserID: 412345678, error: 'Invalid APIKey' } },
+    }))).toEqual({ kind: 'error', category: 'auth' })
+    // 异常形状 UserID 在两类位置/静态帧都判非法；合法正数才 valid
+    for (const type of types) {
+      for (const uid of [true, [123], '123', 0, -1, null, {}, []]) {
+        expect(classifyAisFrame(frameFor(type, uid)), `${type} ${JSON.stringify(uid)}`).toMatchObject({ kind: 'invalid' })
+      }
+      expect(classifyAisFrame(frameFor(type, 412345678)).kind).toBe('valid')
+    }
+
+    vi.useFakeTimers()
+    const t0 = 1_800_000_000_000
+    vi.setSystemTime(t0)
+    globalThis.WebSocket = FakeWS
+    const state = makeDOState()
+    const hub = new AISHub(state, { AIS_API_KEY: SECRET })
+    await state.blocked
+    const client = makeDOClient()
+    hub.clients.add(client)
+    hub.clientBox.set(client, null)
+    await hub.connectUpstream()
+    const ws = FakeWS.instances.at(-1)
+    ws.open()
+
+    const good = validAisFrame(412345678)
+    await ws.message(good)
+    expect(hub.lastMessageAt).toBe(t0)
+    expect(client.sent).toEqual([good])
+    expect(hub.validMessages).toBe(1)
+
+    vi.advanceTimersByTime(5000)
+    const badNested = JSON.stringify({
+      MessageType: 'PositionReport',
+      Message: {
+        PositionReport: {
+          UserID: 412345679, Latitude: 31, Longitude: 121, error: 'Invalid APIKey',
+        },
+      },
+    })
+    await ws.message(badNested)
+    expect(client.sent).toEqual([good]) // 不下发
+    expect(hub.lastMessageAt).toBe(t0) // 不刷新
+    expect(hub.validMessages).toBe(1)
+    expect(hub.errorFrames).toBe(1)
+    expect(hub.lastError?.category).toBe('auth')
+    expect(hub.upstream).toBeNull()
+    expect(ws.closeArgs).toEqual([1011, 'upstream error'])
+    expect(ws.closeCalls).toBe(1)
+    expect(hub.retry).toBe(1)
+    expect(state.alarms).toHaveLength(1)
+    expect(vi.getTimerCount()).toBe(0)
+
+    // 迟到有效帧/关闭事件不得再扇出、刷新 lastMessageAt 或重复排程
+    await ws.message(validAisFrame(412345680))
+    emitWS(ws, 'close', { code: 1006 })
+    emitWS(ws, 'error', {})
+    expect(client.sent).toEqual([good])
+    expect(hub.lastMessageAt).toBe(t0)
+    expect(hub.validMessages).toBe(1)
+    expect(state.alarms).toHaveLength(1)
+    expect(hub.retry).toBe(1)
+
+    // UserID 非法形状同样：合法坐标/正数以外一律 invalid，不扇出、不刷新 lastMessageAt
+    {
+      FakeWS.instances = []
+      const state2 = makeDOState()
+      const hub2 = new AISHub(state2, { AIS_API_KEY: SECRET })
+      await state2.blocked
+      const client2 = makeDOClient()
+      hub2.clients.add(client2)
+      hub2.clientBox.set(client2, null)
+      await hub2.connectUpstream()
+      const ws2 = FakeWS.instances.at(-1)
+      ws2.open()
+      vi.setSystemTime(t0 + 10_000)
+      const good2 = validAisFrame(412345678)
+      await ws2.message(good2)
+      expect(hub2.lastMessageAt).toBe(t0 + 10_000)
+      vi.advanceTimersByTime(4000)
+      for (const uid of [true, [123], '123']) {
+        await ws2.message(JSON.stringify({
+          MessageType: 'PositionReport',
+          Message: { PositionReport: { UserID: uid, Latitude: 32, Longitude: 122 } },
+        }))
+      }
+      expect(client2.sent).toEqual([good2])
+      expect(hub2.lastMessageAt).toBe(t0 + 10_000)
+      expect(hub2.invalidFrames).toBe(3)
+      expect(hub2.validMessages).toBe(1)
+      expect(hub2.upstream).toBeNull() // 连续 3 条非法帧触发断开
+      expect(state2.alarms).toHaveLength(1)
+    }
+  })
+
   it('open 在 9999ms 到达：清理握手 timer；后续推进不再误断；旧连接迟到的 open 不清新连接 timer', async () => {
     vi.useFakeTimers()
     globalThis.WebSocket = FakeWS
@@ -985,7 +1492,7 @@ describe('AISHub 上游握手 open 超时与生命周期', () => {
 /* ═══════════════════════════════════════════════════════════════
  * 3. 前端 useShips createShipStream 状态机
  * ═══════════════════════════════════════════════════════════════ */
-const makeFakeBrowserWS = ({ syncClose = false } = {}) => {
+const makeFakeBrowserWS = ({ syncClose = false, closeBehavior = null } = {}) => {
   class FakeBrowserWS {
     static CONNECTING = 0
     static OPEN = 1
@@ -1006,9 +1513,12 @@ const makeFakeBrowserWS = ({ syncClose = false } = {}) => {
     send(data) { this.sent.push(data) }
     close() {
       this.closeCalls++
+      const mode = closeBehavior || (syncClose ? 'sync' : 'default')
+      if (mode === 'throw') throw new Error('close failed')
+      if (mode === 'silent') return // 不派发 close 事件，也不改 readyState
       if (this.readyState === FakeBrowserWS.CLOSED) return
       this.readyState = FakeBrowserWS.CLOSED
-      if (syncClose && typeof this.onclose === 'function') this.onclose()
+      if ((mode === 'sync' || syncClose) && typeof this.onclose === 'function') this.onclose()
     }
     open() {
       this.readyState = FakeBrowserWS.OPEN
@@ -1178,6 +1688,144 @@ describe('船舶前端 createShipStream 状态机边界', () => {
     expect(h.errors()[0]).toContain('30 秒内未收到数据')
     expect(h.errors()[0]).toContain('第 1 次')
     expect(h.liveCount()).toBe(0)
+  })
+
+  it('30s watchdog：ws.close 不派发/抛错/同步派发都幂等收尾；不双重重连或重复 timer，旧连接事件不影响新连接', async () => {
+    for (const closeBehavior of ['silent', 'throw', 'sync']) {
+      vi.useFakeTimers()
+      try {
+        const FakeWS = makeFakeBrowserWS({ closeBehavior })
+        const h = makeShipHarness(FakeWS)
+        h.controller.start()
+        const ws1 = FakeWS.instances[0]
+        ws1.open()
+        expect(h.controller.ctrl.msgTimer).not.toBeNull()
+        expect(h.errors()).toHaveLength(0)
+
+        vi.advanceTimersByTime(29999)
+        expect(ws1.closeCalls).toBe(0)
+        expect(h.errors()).toHaveLength(0)
+        expect(h.controller.retryRef.current).toBe(0)
+
+        vi.advanceTimersByTime(1)
+        expect(ws1.closeCalls).toBe(1)
+        expect(h.controller.ctrl.ws).toBeNull()
+        expect(h.controller.ctrl.msgTimer).toBeNull()
+        expect(h.controller.retryRef.current).toBe(1)
+        expect(h.errors()).toHaveLength(1)
+        expect(h.errors()[0]).toContain('30 秒内未收到数据')
+        expect(h.errors()[0]).toContain('第 1 次')
+        expect(vi.getTimerCount()).toBe(1) // 只剩一个重连退避 timer
+        expect(h.liveCount()).toBe(0)
+
+        // 旧 socket 迟到事件（含再次 close/open）不得二次递增或重复排程
+        ws1.emitClose()
+        ws1.emitError()
+        ws1.open()
+        await ws1.emitMessage(positionFrame({ UserID: 999999999 }))
+        expect(h.controller.retryRef.current).toBe(1)
+        expect(h.errors()).toHaveLength(1)
+        expect(h.shipsRef.current.size).toBe(0)
+        expect(vi.getTimerCount()).toBe(1)
+        expect(FakeWS.instances).toHaveLength(1)
+
+        vi.advanceTimersByTime(shipRetryDelayMs(1) - 1)
+        expect(FakeWS.instances).toHaveLength(1)
+        vi.advanceTimersByTime(1)
+        expect(FakeWS.instances).toHaveLength(2)
+        const ws2 = FakeWS.instances[1]
+        ws2.open()
+        const newMsgTimer = h.controller.ctrl.msgTimer
+        expect(newMsgTimer).not.toBeNull()
+        expect(h.controller.ctrl.ws).toBe(ws2)
+        expect(vi.getTimerCount()).toBe(1) // 只剩新连接 watchdog
+
+        ws1.emitClose()
+        ws1.emitError()
+        await ws1.emitMessage(positionFrame({ UserID: 888888888 }))
+        expect(h.controller.ctrl.ws).toBe(ws2)
+        expect(h.controller.ctrl.msgTimer).toBe(newMsgTimer)
+        expect(h.controller.retryRef.current).toBe(1)
+        expect(h.errors()).toHaveLength(1)
+        expect(h.shipsRef.current.size).toBe(0)
+        expect(ws2.closeCalls).toBe(0)
+        expect(vi.getTimerCount()).toBe(1)
+      } finally {
+        vi.useRealTimers()
+      }
+    }
+  })
+
+  it('UserID 严格数值校验：位置与两类静态帧拒绝 true/[123]/"123" 等；不进入 live、不重置 watchdog；嵌套 error 帧忽略', async () => {
+    vi.useFakeTimers()
+    const FakeWS = makeFakeBrowserWS()
+    const h = makeShipHarness(FakeWS)
+    h.controller.start()
+    const ws = FakeWS.instances[0]
+    ws.open()
+
+    const nestedErrorFrames = [
+      JSON.stringify({
+        MessageType: 'PositionReport',
+        Message: { PositionReport: { UserID: 412345678, Latitude: 31, Longitude: 121, error: 'Invalid APIKey' } },
+      }),
+      JSON.stringify({
+        MessageType: 'ShipStaticData',
+        Message: { ShipStaticData: { UserID: 412345678, error: 'rate limit' } },
+      }),
+    ]
+    const badIds = [true, [123], '123', 0, -1, null, '', {}, []]
+    const badFrames = []
+    for (const uid of badIds) {
+      badFrames.push(positionFrame({ UserID: uid }))
+      badFrames.push(JSON.stringify({
+        MessageType: 'ShipStaticData',
+        Message: { ShipStaticData: { UserID: uid, Name: 'BAD STATIC', Destination: 'X' } },
+      }))
+      badFrames.push(JSON.stringify({
+        MessageType: 'StaticDataReport',
+        Message: { StaticDataReport: { UserID: uid, ReportA: { Name: 'BAD REPORT' }, ReportB: { CallSign: 'BAD' } } },
+      }))
+    }
+
+    vi.advanceTimersByTime(10000) // t=10000，watchdog 应在 t=30000 触发（不得被无效帧延后）
+    for (const frame of [...nestedErrorFrames, ...badFrames]) await ws.emitMessage(frame)
+    expect(h.liveCount()).toBe(0)
+    expect(h.state.modes).not.toContain('live')
+    expect(h.shipsRef.current.size).toBe(0)
+    expect(h.pendingStaticRef.current.size).toBe(0)
+    expect(h.controller.retryRef.current).toBe(0)
+    expect(vi.getTimerCount()).toBe(1)
+
+    vi.advanceTimersByTime(19999)
+    expect(ws.closeCalls).toBe(0)
+    vi.advanceTimersByTime(1)
+    expect(ws.closeCalls).toBe(1)
+    expect(h.errors()).toHaveLength(1)
+    expect(h.errors()[0]).toContain('30 秒内未收到数据')
+    expect(h.liveCount()).toBe(0)
+
+    // 合法正数 UserID 的位置与静态帧正常进入 live / 待绑定静态信息
+    vi.advanceTimersByTime(shipRetryDelayMs(1))
+    const ws2 = FakeWS.instances[1]
+    ws2.open()
+    await ws2.emitMessage(positionFrame({ UserID: 412345678 }))
+    expect(h.liveCount()).toBe(1)
+    expect(h.controller.retryRef.current).toBe(0)
+    expect(h.rawErrors.at(-1)).toBeNull()
+    expect([...h.shipsRef.current.keys()]).toEqual(['412345678'])
+
+    await ws2.emitMessage(JSON.stringify({
+      MessageType: 'ShipStaticData',
+      Message: { ShipStaticData: { UserID: 412345679, Name: 'STATIC OK' } },
+    }))
+    await ws2.emitMessage(JSON.stringify({
+      MessageType: 'StaticDataReport',
+      Message: { StaticDataReport: { UserID: 412345680, ReportA: { Name: 'REPORT OK' } } },
+    }))
+    expect(h.pendingStaticRef.current.has('412345679')).toBe(true)
+    expect(h.pendingStaticRef.current.has('412345680')).toBe(true)
+    expect([...h.shipsRef.current.keys()]).toEqual(['412345678'])
   })
 
   it('无效/错误/哨兵帧不刷新 watchdog 不 markLive；有效位置/静态帧才 live 并重置 watchdog', async () => {
@@ -1968,7 +2616,268 @@ describe('台风 currentYearOk / noActive 边界', () => {
     expect(buildTyphoonOrigin().currentYearOk).toBe(false)
   })
 
-  it('statusCopy noActive 严格门控：仅 typhoon + SNAPSHOT/UPDATING + true；error/waitNote 保留且非 typhoon 不变', () => {
+  it('链式 fallback：y→y-1 候选不被 y-1→y-2 覆盖；仅 y-2 时年份写 y-2；候选返回合并最大 Retry-After 并进入门控', async () => {
+    const y = new Date().getFullYear()
+    const DIRECT = 'https://data.istrongcloud.com/v2/data/complex'
+    const WORKER = 'https://geopulse-api.guofeng.me/typhoon/list?year='
+    const directY = `${DIRECT}/${y}.json`
+    const directPrev = `${DIRECT}/${y - 1}.json`
+    const workerY = `${WORKER}${y}`
+    const workerPrev = `${WORKER}${y - 1}`
+    const failRes = (retry) => new Response('down', {
+      status: 503,
+      headers: retry != null ? { 'Retry-After': String(retry) } : {},
+    })
+    const workerFallback = (list, retry) => new Response(JSON.stringify(list), {
+      status: 200,
+      headers: {
+        'content-type': 'application/json',
+        'X-Source': 'fallback',
+        ...(retry != null ? { 'Retry-After': String(retry) } : {}),
+      },
+    })
+    const y1List = [{ tfbh: `${y - 1}30`, name: 'Y1 CANDIDATE', is_current: 1 }]
+    const y2List = [{ tfbh: `${y - 2}29`, name: 'Y2 CANDIDATE', is_current: 1 }]
+
+    // 1) 当年两条路径都失败 → Worker fallback 给 y-1；真正上一年又回退 y-2：必须保留 y-1 候选
+    {
+      const calls = []
+      vi.stubGlobal('fetch', vi.fn(async (url) => {
+        const u = String(url)
+        calls.push(u)
+        if (u === directY) return failRes(60)
+        if (u === workerY) return workerFallback(y1List, 120)
+        if (u === directPrev) return failRes(300)
+        if (u === workerPrev) return workerFallback(y2List, 180)
+        throw new Error(`unexpected fetch ${u}`)
+      }))
+      try {
+        const meta = {}
+        const list = await fetchList(null, meta)
+        expect(calls).toEqual([directY, workerY, directPrev, workerPrev])
+        expect(list).toEqual(y1List)
+        expect(meta).toMatchObject({
+          year: y - 1, currentYearOk: false, via: 'worker', source: 'fallback', retryAfterS: 300,
+        })
+        const state = typhoonListState(meta, list, y)
+        expect(state.source).toBe('history') // 往年即使 is_current===1 也不能算 live
+        expect(state.current).toEqual(y1List)
+        const copy = statusCopy(STATUS.SNAPSHOT, {
+          module: 'typhoon', noActive: meta.currentYearOk === true,
+        })
+        expect(copy.headline).not.toContain('当前无活跃台风')
+        expect(copy.detail).not.toContain('当前没有活跃台风')
+
+        // 候选返回路径的最大 Retry-After 必须继续驱动自动刷新等待门控
+        const NOW = 1_800_000_000_000
+        const until = retryAfterUntil(NOW, meta.retryAfterS)
+        expect(until).toBe(NOW + 300_000)
+        expect(isRetryDeferred(NOW, until)).toBe(true)
+        expect(isRetryDeferred(NOW + 299_999, until)).toBe(true)
+        expect(isRetryDeferred(NOW + 300_000, until)).toBe(false)
+      } finally {
+        vi.unstubAllGlobals()
+      }
+    }
+
+    // 2) 当年全部失败；仅有 y-1 Worker fallback 返回 y-2：meta.year 必须是 y-2，不能伪装成 y-1
+    {
+      const calls = []
+      vi.stubGlobal('fetch', vi.fn(async (url) => {
+        const u = String(url)
+        calls.push(u)
+        if (u === directY) return failRes(900)
+        if (u === workerY) return failRes(20)
+        if (u === directPrev) return failRes(30)
+        if (u === workerPrev) return workerFallback(y2List, 10)
+        throw new Error(`unexpected fetch ${u}`)
+      }))
+      try {
+        const meta = {}
+        const list = await fetchList(null, meta)
+        expect(calls).toEqual([directY, workerY, directPrev, workerPrev])
+        expect(list).toEqual(y2List)
+        expect(meta).toMatchObject({
+          year: y - 2, currentYearOk: false, via: 'worker', source: 'fallback', retryAfterS: 900,
+        })
+        const state = typhoonListState(meta, list, y)
+        expect(state.source).toBe('history')
+        expect(state.current).toEqual(y2List)
+      } finally {
+        vi.unstubAllGlobals()
+      }
+    }
+
+    // 3) 当年合法空数组已验证，上一年 Worker fallback 到前年：保留 currentYearOk=true 与真实 y-2
+    {
+      const calls = []
+      vi.stubGlobal('fetch', vi.fn(async (url) => {
+        const u = String(url)
+        calls.push(u)
+        if (u === directY) return jsonRes([])
+        if (u === directPrev) return failRes()
+        if (u === workerPrev) return workerFallback(y2List)
+        throw new Error(`unexpected fetch ${u}`)
+      }))
+      try {
+        const meta = {}
+        const list = await fetchList(null, meta)
+        expect(calls).toEqual([directY, directPrev, workerPrev])
+        expect(list).toEqual(y2List)
+        expect(meta).toMatchObject({
+          year: y - 2, currentYearOk: true, via: 'worker', source: 'fallback',
+        })
+        const state = typhoonListState(meta, list, y)
+        expect(state.source).toBe('history') // 回看往年记录不是 live
+        expect(state.current).toEqual(y2List)
+        // 当年确实已核实为空：允许 noActive 文案（无错误时）
+        const copy = statusCopy(STATUS.SNAPSHOT, {
+          module: 'typhoon', noActive: meta.currentYearOk === true,
+        })
+        expect(copy.headline).toContain('当前无活跃台风')
+      } finally {
+        vi.unstubAllGlobals()
+      }
+    }
+  })
+
+  it('来源口径：往年/未核实/当年空核实回看的 is_current===1 一律 history；直连往年 active 不误报无活跃', async () => {
+    const y = new Date().getFullYear()
+    const activeOf = (year) => [{ tfbh: `${year}31`, name: `ACTIVE ${year}`, is_current: 1 }]
+    const live = typhoonListState({ year: y, currentYearOk: true }, activeOf(y), y)
+    expect(live.source).toBe('live')
+    expect(live.current).toEqual(activeOf(y))
+
+    const cases = [
+      ['往年 active 即使 currentYearOk true', { year: y - 1, currentYearOk: true }, activeOf(y - 1), 1],
+      ['往年 active currentYearOk false', { year: y - 1, currentYearOk: false }, activeOf(y - 1), 1],
+      ['当年 active 但 currentYearOk false', { year: y, currentYearOk: false }, activeOf(y), 1],
+      ['当年 active 但缺少 currentYearOk', { year: y }, activeOf(y), 1],
+      ['当年已核实为空，回看前年 active', { year: y - 2, currentYearOk: true }, activeOf(y - 2), 1],
+      ['当年已核实但列表全部停编', { year: y, currentYearOk: true }, [{ tfbh: `${y}31`, is_current: 0 }], 0],
+    ]
+    for (const [label, meta, list, currentLen] of cases) {
+      const state = typhoonListState(meta, list, y)
+      expect(state.source, label).toBe('history')
+      expect(state.current, label).toHaveLength(currentLen)
+    }
+
+    // 直连当年失败、直连上年返回 is_current===1：meta.year=y-1/currentYearOk=false → history，不误报无活跃
+    const calls = []
+    vi.stubGlobal('fetch', vi.fn(async (url) => {
+      const u = String(url)
+      calls.push(u)
+      if (u === `https://data.istrongcloud.com/v2/data/complex/${y}.json`) {
+        return new Response('down', { status: 503 })
+      }
+      if (u === `https://data.istrongcloud.com/v2/data/complex/${y - 1}.json`) {
+        return jsonRes(activeOf(y - 1))
+      }
+      return new Response('down', { status: 503 })
+    }))
+    try {
+      const meta = {}
+      const list = await fetchList(null, meta)
+      expect(list).toEqual(activeOf(y - 1))
+      expect(calls).toEqual([
+        `https://data.istrongcloud.com/v2/data/complex/${y}.json`,
+        `https://geopulse-api.guofeng.me/typhoon/list?year=${y}`,
+        `https://data.istrongcloud.com/v2/data/complex/${y - 1}.json`,
+      ])
+      expect(meta).toMatchObject({ year: y - 1, currentYearOk: false, via: 'direct' })
+      const state = typhoonListState(meta, list, y)
+      expect(state.source).toBe('history')
+      expect(state.current).toEqual(activeOf(y - 1))
+      const origin = buildTyphoonOrigin(meta, {})
+      expect(origin).toMatchObject({ year: y - 1, currentYearOk: false })
+      const copy = statusCopy(STATUS.SNAPSHOT, {
+        module: 'typhoon', noActive: origin.currentYearOk === true,
+      })
+      expect(copy.headline).not.toContain('当前无活跃台风')
+      expect(copy.detail).not.toContain('当前没有活跃台风')
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('刷新失败：typhoonErrorState 撤销 currentYearOk，随后 statusCopy 不得声称无活跃且保留错误/等待', () => {
+    const now = 1_800_000_000_000
+    const y = new Date().getFullYear()
+    const prev = {
+      typhoons: [{ id: `${y}31`, name: 'OLD TYPHOON' }],
+      source: 'history',
+      error: null,
+      updatedAt: now - 5000,
+      retryAfterS: null,
+      origin: {
+        via: 'direct', source: 'primary', cache: 'HIT', stale: false,
+        staleAgeMs: null, year: y, currentYearOk: true,
+      },
+    }
+    const message = '服务暂时不可用（HTTP 503）'
+    const failed = typhoonErrorState(prev, message, 1800)
+    expect(failed.typhoons).toBe(prev.typhoons)
+    expect(failed.source).toBe('history')
+    expect(failed.error).toBe(message)
+    expect(failed.retryAfterS).toBe(1800)
+    expect(failed.updatedAt).toBe(prev.updatedAt)
+    expect(failed.origin).toEqual({ ...prev.origin, currentYearOk: false })
+    expect(failed.origin.currentYearOk).toBe(false)
+
+    const st = resolveDataStatus({
+      snapshot: failed.source === 'history',
+      error: failed.error,
+      count: failed.typhoons.length,
+      updatedAt: failed.updatedAt,
+      now,
+    })
+    expect(st).toBe(STATUS.SNAPSHOT)
+    const copy = statusCopy(st, {
+      module: 'typhoon',
+      noActive: failed.origin.currentYearOk === true,
+      error: failed.error,
+      retryAfterS: failed.retryAfterS,
+      updatedAt: failed.updatedAt,
+      now,
+    })
+    expect(copy.headline).toContain('历史快照')
+    expect(copy.headline).not.toContain('当前无活跃台风')
+    expect(copy.detail).not.toContain('当前没有活跃台风')
+    expect(copy.detail).toContain('不是实时数据')
+    expect(copy.detail).toContain(`刷新失败：${message}`)
+    expect(copy.detail).toContain('上游要求等待约 30 分钟后再试')
+    expect(copy.detail.split(message).length - 1).toBe(1)
+
+    const updating = statusCopy(STATUS.SNAPSHOT_UPDATING, {
+      module: 'typhoon',
+      noActive: failed.origin.currentYearOk === true,
+      error: failed.error,
+      retryAfterS: 45,
+      updatedAt: failed.updatedAt,
+      now,
+    })
+    expect(updating.headline).toContain('历史快照')
+    expect(updating.headline).not.toContain('当前无活跃台风')
+    expect(updating.headline).toContain('正在尝试获取更新数据')
+    expect(updating.detail).not.toContain('当前没有活跃台风')
+    expect(updating.detail).toContain(`上次刷新失败：${message}`)
+    expect(updating.detail).toContain('上游要求等待约 45 秒后再试')
+    expect(updating.detail.split(message).length - 1).toBe(1)
+
+    // 首次失败/演示态：降级演示数据，不带 origin/currentYearOk，也没有无活跃声明
+    const sample = typhoonErrorState({ typhoons: [], source: 'loading', origin: null }, message, 30)
+    expect(sample.source).toBe('sample')
+    expect(sample.typhoons).toHaveLength(1)
+    expect(sample.origin).toBeUndefined()
+    expect(sample.error).toBe(message)
+    expect(sample.retryAfterS).toBe(30)
+    // 已有真实数据但 origin 缺失时也不抛错，并补上 currentYearOk=false
+    const noOrigin = typhoonErrorState({ ...prev, origin: null }, message, null)
+    expect(noOrigin.origin.currentYearOk).toBe(false)
+    expect(noOrigin.typhoons).toBe(prev.typhoons)
+  })
+
+  it('statusCopy noActive 严格门控：仅 typhoon + SNAPSHOT/UPDATING + true；刷新失败态保留 error/wait 且不误报无活跃', () => {
     for (const status of [STATUS.SNAPSHOT, STATUS.SNAPSHOT_UPDATING]) {
       for (const bad of [undefined, false, null, 0, 1, 'true', {}, []]) {
         const c = statusCopy(status, { module: 'typhoon', noActive: bad })
@@ -1990,35 +2899,54 @@ describe('台风 currentYearOk / noActive 边界', () => {
     }
 
     const err = '服务暂时不可用（HTTP 503）'
+    // 修复后的真实契约：刷新失败由 typhoonErrorState 撤销 currentYearOk，App 推导的 noActive=false；
+    // 不再用「noActive:true + error」的相互矛盾输入固化“出错仍显示无活跃”的旧行为。
+    const failedState = typhoonErrorState({
+      typhoons: [{ id: '202631' }],
+      source: 'history',
+      error: null,
+      updatedAt: 123,
+      retryAfterS: null,
+      origin: { via: 'worker', source: 'fallback', year: 2025, currentYearOk: true },
+    }, err, 1800)
+    expect(failedState.origin.currentYearOk).toBe(false)
+    const noActiveAfterError = failedState.origin.currentYearOk === true
+    expect(noActiveAfterError).toBe(false)
+
     const snap = statusCopy(STATUS.SNAPSHOT, {
-      module: 'typhoon', noActive: true, error: err, retryAfterS: 1800,
+      module: 'typhoon', noActive: noActiveAfterError, error: failedState.error,
+      retryAfterS: failedState.retryAfterS, updatedAt: failedState.updatedAt,
     })
-    expect(snap.detail).toContain('当前没有活跃台风')
+    expect(snap.headline).toContain('历史快照')
+    expect(snap.headline).not.toContain('当前无活跃台风')
+    expect(snap.detail).not.toContain('当前没有活跃台风')
     expect(snap.detail).toContain(`刷新失败：${err}`)
     expect(snap.detail).toContain('上游要求等待约 30 分钟后再试')
     expect(snap.detail.split(err).length - 1).toBe(1)
     expect(`${snap.headline}${snap.detail}`).not.toMatch(/Retry-After|X-Cache/i)
 
     const updating = statusCopy(STATUS.SNAPSHOT_UPDATING, {
-      module: 'typhoon', noActive: true, error: err, retryAfterS: 45,
+      module: 'typhoon', noActive: noActiveAfterError, error: failedState.error,
+      retryAfterS: 45, updatedAt: failedState.updatedAt,
     })
-    expect(updating.headline).toContain('当前无活跃台风')
+    expect(updating.headline).toContain('历史快照')
+    expect(updating.headline).not.toContain('当前无活跃台风')
     expect(updating.headline).toContain('正在尝试获取更新数据')
-    expect(updating.detail).toContain('当前没有活跃台风')
+    expect(updating.detail).not.toContain('当前没有活跃台风')
     expect(updating.detail).toContain(`上次刷新失败：${err}`)
     expect(updating.detail).toContain('上游要求等待约 45 秒后再试')
     expect(updating.detail.split(err).length - 1).toBe(1)
 
     const badWait = statusCopy(STATUS.SNAPSHOT, {
-      module: 'typhoon', noActive: true, error: err, retryAfterS: 0,
+      module: 'typhoon', noActive: noActiveAfterError, error: failedState.error, retryAfterS: 0,
     })
     expect(badWait.detail).toContain(`刷新失败：${err}`)
     expect(badWait.detail).not.toContain('上游要求等待')
 
     const overridden = statusCopy(STATUS.SNAPSHOT, {
-      module: 'typhoon', noActive: true, error: err, retryAfterS: 30, detail: '自定义细节',
+      module: 'typhoon', noActive: noActiveAfterError, error: failedState.error, retryAfterS: 30, detail: '自定义细节',
     })
-    expect(overridden.headline).toContain('当前无活跃台风')
+    expect(overridden.headline).not.toContain('当前无活跃台风')
     expect(overridden.detail).toBe('自定义细节')
 
     const other = statusCopy(STATUS.SNAPSHOT, {

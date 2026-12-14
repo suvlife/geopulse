@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url'
 
 import { normalize, resolveFlightTiming } from '../src/hooks/useFlights.js'
 import { FRONTEND_TIMEOUTS, isRetryDeferred, retryAfterUntil } from '../src/hooks/timeouts.js'
-import { fetchList, fetchFirst, buildTyphoonOrigin } from '../src/hooks/useTyphoons.js'
+import { fetchList, fetchFirst, buildTyphoonOrigin, typhoonListState, typhoonErrorState } from '../src/hooks/useTyphoons.js'
 import { createShipStream, SHIP_CONNECT_TIMEOUT_MS } from '../src/hooks/useShips.js'
 import {
   UPSTREAM, flightsWorstCaseMs, typhoonListWorstCaseMs, typhoonDetailWorstCaseMs,
@@ -273,7 +273,7 @@ describe('A-10 AIS 客户端错误帧与演示回退（接线守卫）', () => {
     const block = ships.slice(start, end)
     const errCheck = block.indexOf('if (msg?.error != null || body?.error != null) return')
     const typeCheck = block.indexOf("if (!type || !body || typeof body !== 'object') return")
-    const userCheck = block.indexOf('Number.isFinite(Number(pr.UserID)) || Number(pr.UserID) <= 0')
+    const userCheck = block.indexOf('!isValidUserId(pr.UserID)')
     const coordCheck = block.indexOf('Math.abs(pr.Latitude) > 90 || Math.abs(pr.Longitude) > 180')
     const zeroCheck = block.indexOf('pr.Latitude === 0 && pr.Longitude === 0')
     const callIndex = (re) => {
@@ -291,6 +291,7 @@ describe('A-10 AIS 客户端错误帧与演示回退（接线守卫）', () => {
     expect(coordCheck).toBeLessThan(firstArm)
     expect(zeroCheck).toBeLessThan(firstArm)
     expect(firstArm).toBeLessThanOrEqual(firstMark)
+    expect(ships).toContain("const isValidUserId = (v) => typeof v === 'number' && Number.isFinite(v) && v > 0")
     // 三个有效分支（位置 / ShipStaticData / StaticDataReport）各自校验后才 arm + markLive
     expect(block.match(/\n\s+armWatchdog\(\)/g)?.length).toBe(3)
     expect(block.match(/\n\s+markLive\(\)/g)?.length).toBe(3)
@@ -614,6 +615,86 @@ describe('船舶浏览器握手超时（A-10 补充）', () => {
     ws2.onopen()
     await expect(ws2.onmessage({ data: validPosition(778) })).resolves.toBeUndefined()
     expect(hNoSetter.state.modes).toContain('live')
+  })
+
+  it('UserID 仅接受有限正数 number：拒绝 true/[123]/"123"/NaN 等异常值且不 arm/markLive', async () => {
+    vi.useFakeTimers()
+    const h = makeHarness(FakeWebSocket)
+    h.controller.start()
+    const ws = FakeWebSocket.instances[0]
+    ws.readyState = FakeWebSocket.OPEN
+    ws.onopen()
+    const badIds = [true, [123], '123', 0, -1, NaN, Infinity, { toString: null }, null]
+    for (const bad of badIds) {
+      const pos = JSON.parse(validPosition(123))
+      pos.Message.PositionReport.UserID = bad
+      await ws.onmessage({ data: JSON.stringify(pos) })
+      const sd = { MessageType: 'ShipStaticData', Message: { ShipStaticData: { UserID: bad, Name: 'BAD' } } }
+      await ws.onmessage({ data: JSON.stringify(sd) })
+      const sdr = { MessageType: 'StaticDataReport', Message: { StaticDataReport: { UserID: bad, ReportA: { Name: 'BAD' } } } }
+      await ws.onmessage({ data: JSON.stringify(sdr) })
+    }
+    expect(h.shipsRef.current.size).toBe(0)
+    expect(h.pendingStaticRef.current.size).toBe(0)
+    expect(h.state.modes).not.toContain('live')
+    expect(h.controller.retryRef.current).toBe(0)
+    // 仍可被有效数字 UserID 激活
+    await ws.onmessage({ data: validPosition(777) })
+    expect(h.shipsRef.current.has('777')).toBe(true)
+    expect(h.state.modes).toContain('live')
+  })
+
+  it('30s 无消息 watchdog 不依赖浏览器派发 close 事件：直接幂等收尾，不双重重连/不重复定时', () => {
+    vi.useFakeTimers()
+    const h = makeHarness(FakeWebSocket)
+    h.controller.start()
+    const ws = FakeWebSocket.instances[0]
+    ws.readyState = FakeWebSocket.OPEN
+    ws.onopen()
+    // 注意: FakeWebSocket.close() 不触发 onclose，模拟 close 事件未派发/被挂起
+    vi.advanceTimersByTime(30000)
+    expect(ws.closeCalls).toBe(1)
+    expect(h.controller.ctrl.msgTimer).toBeNull()
+    expect(h.controller.retryRef.current).toBe(1)
+    expect(h.state.modes).not.toContain('live')
+    const errs = h.errors()
+    expect(errs).toHaveLength(1)
+    expect(errs[0]).toContain('30 秒内未收到数据')
+    expect(errs[0]).toContain('第 1 次')
+    expect(h.controller.ctrl.retryTimer).not.toBeNull()
+    // 真实 close 事件晚到/重复触发：幂等忽略，不清空/不重建重连定时器
+    const scheduled = h.controller.ctrl.retryTimer
+    ws.readyState = FakeWebSocket.CLOSED
+    ws.onclose()
+    ws.onclose()
+    expect(h.controller.retryRef.current).toBe(1)
+    expect(h.errors()).toHaveLength(1)
+    expect(h.controller.ctrl.retryTimer).toBe(scheduled)
+    vi.advanceTimersByTime(2999)
+    expect(FakeWebSocket.instances).toHaveLength(1)
+    vi.advanceTimersByTime(1)
+    expect(FakeWebSocket.instances).toHaveLength(2)
+  })
+
+  it('close() 抛错时 watchdog 兜底仍能收尾进入重连', () => {
+    vi.useFakeTimers()
+    class ThrowCloseWebSocket extends FakeWebSocket {
+      close() {
+        this.closeCalls++
+        this.readyState = FakeWebSocket.CLOSED
+        throw new Error('close failed')
+      }
+    }
+    const h = makeHarness(ThrowCloseWebSocket)
+    h.controller.start()
+    const ws = FakeWebSocket.instances.at(-1)
+    ws.readyState = FakeWebSocket.OPEN
+    ws.onopen()
+    expect(() => vi.advanceTimersByTime(30000)).not.toThrow()
+    expect(ws.closeCalls).toBe(1)
+    expect(h.controller.retryRef.current).toBe(1)
+    expect(h.errors().at(-1)).toContain('30 秒内未收到数据')
+    expect(h.controller.ctrl.retryTimer).not.toBeNull()
   })
 
   it('连续失败超过 SHIP_RETRY_LIMIT 仍切演示数据，退避序列未被握手超时破坏', () => {
@@ -1514,7 +1595,7 @@ describe('台风 currentYearOk / noActive 口径', () => {
       expect(meta.source).toBe('fallback')
       const origin = buildTyphoonOrigin(meta, {})
       expect(origin.currentYearOk).toBe(false)
-      const copy = statusCopy('SNAPSHOT', {
+      const copy = statusCopy('snapshot', {
         module: 'typhoon', origin: 'worker-fallback', noActive: origin.currentYearOk === true,
       })
       expect(copy.headline).not.toContain('当前无活跃台风')
@@ -1539,7 +1620,7 @@ describe('台风 currentYearOk / noActive 口径', () => {
       const origin = buildTyphoonOrigin(meta, {})
       expect(origin.currentYearOk).toBe(false)
       expect(origin.year).toBe(cur - 1)
-      const copy = statusCopy('SNAPSHOT', {
+      const copy = statusCopy('snapshot', {
         module: 'typhoon', origin: 'direct', noActive: origin.currentYearOk === true,
       })
       expect(copy.headline).not.toContain('当前无活跃台风')
@@ -1567,6 +1648,212 @@ describe('台风 currentYearOk / noActive 口径', () => {
     } finally {
       vi.unstubAllGlobals()
     }
+  })
+
+  it('链式 fallback：当年空数组已验证、上一年 Worker 回退到前年 → 真实年份 y-2 且保留 currentYearOk=true', async () => {
+    const cur = new Date().getFullYear()
+    const res = (data, headers = {}) => ({
+      ok: true,
+      headers: { get: (k) => headers[String(k).toLowerCase()] ?? null },
+      json: async () => data,
+    })
+    const fail = { ok: false, status: 503, headers: { get: () => null }, json: async () => null }
+    const fetchStub = vi.fn(async (url) => {
+      const year = yearOf(url)
+      const direct = url.includes('istrongcloud')
+      if (year === cur) return res([])
+      // 上一年请求：直连失败，Worker 回退返回 y-2 数组
+      if (direct) return fail
+      return res([{ tfbh: `${cur - 2}31`, name: '前年台风', is_current: 0 }], { 'x-source': 'fallback' })
+    })
+    vi.stubGlobal('fetch', fetchStub)
+    try {
+      const meta = {}
+      const list = await fetchList(null, meta)
+      expect(list[0].tfbh).toBe(`${cur - 2}31`)
+      expect(meta.year).toBe(cur - 2)
+      expect(meta.currentYearOk).toBe(true)
+      expect(meta.source).toBe('fallback')
+      const origin = buildTyphoonOrigin(meta, {})
+      expect(origin.year).toBe(cur - 2)
+      expect(origin.currentYearOk).toBe(true)
+      // 当年核实为空回看往年：历史数据不是 live，但 noActive 可为真
+      expect(typhoonListState(meta, list).source).toBe('history')
+      const copy = statusCopy('snapshot', {
+        module: 'typhoon', noActive: origin.currentYearOk === true,
+      })
+      expect(copy.headline).toContain('当前无活跃台风')
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('链式 fallback：已有 y-1 候选时不被 y-2 候选覆盖；无 y-1 候选时 y-2 不标成 y-1', async () => {
+    const cur = new Date().getFullYear()
+    const res = (data, headers = {}) => ({
+      ok: true,
+      headers: { get: (k) => headers[String(k).toLowerCase()] ?? null },
+      json: async () => data,
+    })
+    const fail = { ok: false, status: 503, headers: { get: () => null }, json: async () => null }
+    const makeFetch = (mode) => vi.fn(async (url) => {
+      const year = yearOf(url)
+      const direct = url.includes('istrongcloud')
+      if (direct) return fail
+      if (year === cur) {
+        return res([{ tfbh: `${cur - 1}31`, name: 'y-1 候选', is_current: 0 }], { 'x-source': 'fallback' })
+      }
+      if (mode === 'with-y1') return res([{ tfbh: `${cur - 1}31`, name: 'y-1 候选', is_current: 0 }], { 'x-source': 'fallback' })
+      return res([{ tfbh: `${cur - 2}31`, name: 'y-2 候选', is_current: 0 }], { 'x-source': 'fallback' })
+    })
+    // 1) 当年 fallback 给出 y-1；上一年请求又 fallback 到 y-2 → 必须保留 y-1 候选
+    vi.stubGlobal('fetch', makeFetch('with-y1'))
+    try {
+      const meta = {}
+      const list = await fetchList(null, meta)
+      expect(list[0].tfbh).toBe(`${cur - 1}31`)
+      expect(meta.year).toBe(cur - 1)
+      expect(meta.currentYearOk).toBe(false)
+    } finally {
+      vi.unstubAllGlobals()
+    }
+    // 2) 当年全部失败；上一年 Worker fallback 到 y-2 → 年份必须写 y-2，不能写成 y-1
+    vi.stubGlobal('fetch', vi.fn(async (url) => {
+      const year = yearOf(url)
+      const direct = url.includes('istrongcloud')
+      if (direct) return fail
+      if (year === cur) return fail
+      return res([{ tfbh: `${cur - 2}31`, name: 'y-2 候选', is_current: 0 }], { 'x-source': 'fallback' })
+    }))
+    try {
+      const meta = {}
+      const list = await fetchList(null, meta)
+      expect(list[0].tfbh).toBe(`${cur - 2}31`)
+      expect(meta.year).toBe(cur - 2)
+      expect(meta.currentYearOk).toBe(false)
+      expect(buildTyphoonOrigin(meta, {}).year).toBe(cur - 2)
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('fetchList 候选返回合并 Retry-After（含成功头与累计错误取最大）', async () => {
+    const cur = new Date().getFullYear()
+    const res = (data, headers = {}) => ({
+      ok: true,
+      headers: { get: (k) => headers[String(k).toLowerCase()] ?? null },
+      json: async () => data,
+    })
+    const fail = (retry) => ({
+      ok: false, status: 503,
+      headers: { get: (k) => (retry != null && String(k).toLowerCase() === 'retry-after' ? String(retry) : null) },
+      json: async () => null,
+    })
+    // 候选带成功头 Retry-After: 120；此前/之后累计错误 30/1800 → 取最大 1800
+    vi.stubGlobal('fetch', vi.fn(async (url) => {
+      const year = yearOf(url)
+      const direct = url.includes('istrongcloud')
+      if (year === cur) {
+        if (direct) return fail(1800)
+        return res([{ tfbh: `${cur - 1}31`, name: '旧', is_current: 0 }], { 'x-source': 'fallback', 'retry-after': '120' })
+      }
+      return fail(30)
+    }))
+    try {
+      const meta = {}
+      await fetchList(null, meta)
+      expect(meta.year).toBe(cur - 1)
+      expect(meta.retryAfterS).toBe(1800)
+    } finally {
+      vi.unstubAllGlobals()
+    }
+    // 错误累计 30，候选成功头 Retry-After: 120 → meta 取 120
+    vi.stubGlobal('fetch', vi.fn(async (url) => {
+      const year = yearOf(url)
+      const direct = url.includes('istrongcloud')
+      if (year === cur) {
+        if (direct) return fail()
+        return res([{ tfbh: `${cur - 1}31`, name: '旧', is_current: 0 }], { 'x-source': 'fallback', 'retry-after': '120' })
+      }
+      return fail(30)
+    }))
+    try {
+      const meta = {}
+      await fetchList(null, meta)
+      expect(meta.year).toBe(cur - 1)
+      expect(meta.retryAfterS).toBe(120)
+    } finally {
+      vi.unstubAllGlobals()
+    }
+    // fetchFirst 首源失败带 Retry-After: 1800、次源成功头带 60 → 成功 meta 合并为 1800
+    let call = 0
+    vi.stubGlobal('fetch', vi.fn(async () => {
+      call++
+      return call === 1 ? fail(1800) : res([{ ok: 1 }], { 'retry-after': '60' })
+    }))
+    try {
+      const meta = {}
+      const data = await fetchFirst(['https://a.invalid/list', 'https://b.invalid/list'], null, 1000, meta)
+      expect(data).toHaveLength(1)
+      expect(meta.retryAfterS).toBe(1800)
+      expect(meta.via).toBe('worker')
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('刷新失败保留旧台风数据时 origin.currentYearOk 置 false，保留旧 origin 其他字段/错误/wait', () => {
+    const prev = {
+      typhoons: [{ id: '202631' }],
+      source: 'history',
+      error: null,
+      updatedAt: 123,
+      retryAfterS: 15,
+      origin: {
+        via: 'worker', source: 'fallback', cache: 'HIT', stale: true, staleAgeMs: 1000,
+        year: 2025, currentYearOk: true,
+      },
+    }
+    const next = typhoonErrorState(prev, '刷新失败', 60)
+    expect(next.typhoons).toBe(prev.typhoons)
+    expect(next.source).toBe('history')
+    expect(next.updatedAt).toBe(123)
+    expect(next.error).toBe('刷新失败')
+    expect(next.retryAfterS).toBe(60)
+    expect(next.origin).toEqual({ ...prev.origin, currentYearOk: false })
+    expect(next.origin.currentYearOk).toBe(false)
+    // 原有错误/无 origin 也不抛
+    const noOrigin = typhoonErrorState({ ...prev, origin: null }, 'x', null)
+    expect(noOrigin.origin.currentYearOk).toBe(false)
+    // 首次失败/演示态 → 演示数据
+    const sample = typhoonErrorState({ typhoons: [], source: 'loading', origin: null }, 'x', 30)
+    expect(sample.source).toBe('sample')
+    expect(sample.typhoons).toHaveLength(1)
+    expect(sample.error).toBe('x')
+    expect(sample.retryAfterS).toBe(30)
+  })
+
+  it('source=live 严格门控：当年 verified + is_current===1；往年/未核实/当年为空回看均为 history', () => {
+    const cur = new Date().getFullYear()
+    const active = [{ tfbh: `${cur}31`, is_current: 1 }]
+    const ended = [{ tfbh: `${cur}31`, is_current: 0 }]
+    expect(typhoonListState({ year: cur, currentYearOk: true }, active, cur).source).toBe('live')
+    expect(typhoonListState({ year: cur, currentYearOk: true }, ended, cur).source).toBe('history')
+    // 往年数据即使 is_current===1 也不是实时
+    expect(typhoonListState({ year: cur - 1, currentYearOk: true }, [{ tfbh: `${cur - 1}31`, is_current: 1 }], cur).source).toBe('history')
+    expect(typhoonListState({ year: cur - 1, currentYearOk: false }, [{ tfbh: `${cur - 1}31`, is_current: 1 }], cur).source).toBe('history')
+    // 当年未核实（fallback / 错误）不得 live
+    expect(typhoonListState({ year: cur, currentYearOk: false }, active, cur).source).toBe('history')
+    expect(typhoonListState({ year: cur }, active, cur).source).toBe('history')
+    // 当年已验证为空、回看前年数据：history，但 currentYearOk 仍为 true（供 noActive 使用）
+    const state = typhoonListState({ year: cur - 2, currentYearOk: true }, [{ tfbh: `${cur - 2}31`, is_current: 1 }], cur)
+    expect(state.source).toBe('history')
+    expect(state.current).toHaveLength(1)
+    // 接线：load 使用 helper 计算 source，catch 使用 error helper
+    const src = read('src/hooks/useTyphoons.js')
+    expect(src).toMatch(/const \{ current, source \} = typhoonListState\(listMeta, all\)/)
+    expect(src).toMatch(/setState\(\(s\) => typhoonErrorState\(s, e\.message, retryAfterS\)\)/)
+    expect(src).toMatch(/typhoons, source, error: null/)
   })
 
   it('App 的 typhoon status 与 TyphoonPanel 兜底 statusCopy 都传 noActive（由 origin.currentYearOk === true 推导）', () => {
