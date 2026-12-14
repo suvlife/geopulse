@@ -5,8 +5,15 @@ import { CITIES } from '../data/sampleTyphoon.js'
 import PanelFrame from './ui/PanelFrame.jsx'
 import SegmentedControl from './ui/SegmentedControl.jsx'
 import ToggleChip from './ui/ToggleChip.jsx'
-import { STALE_MS, resolveDataStatus, statusCopy, cycleValue } from '../utils/interaction.js'
-import { COPY, badge, errorReason } from '../copy.js'
+import { STALE_MS, resolveDataStatus, statusCopy, cycleValue, panelBadge } from '../utils/interaction.js'
+import { COPY, errorReason } from '../copy.js'
+
+// 台风的兜底/回看两种来源在状态契约里都落在 warn 类：
+// 演示数据 / 已停编是台风自己的叫法，徽标词只在这里覆盖。
+const TY_BADGE_WORDS = {
+  degraded: COPY.typhoon.badge.demo,
+  snapshot: COPY.typhoon.badge.history,
+}
 
 const GUIDES = [
   { icon: '🏠', title: '居家防护', tips: ['关紧门窗，加固易被吹动的搭建物', '阳台花盆、杂物移入室内', '储备 3 天饮用水、食品、照明和充电宝'] },
@@ -39,18 +46,10 @@ export default function TyphoonPanel({
       demo: source === 'sample',
       snapshot: source === 'history',
     }),
-    { module: 'typhoon', error, updatedAt, now },
+    { module: 'typhoon', error: error ? errorReason(error) : null, updatedAt, now },
   )
-
-  // 内容组:数据状态 → 徽标文案(实时 / 已停编 / 演示数据 / 加载中),统一来自 copy.js
-  const contentState = source === 'live' ? 'live' : source === 'history' ? 'history' : source === 'sample' ? 'demo' : 'loading'
-  const badgeText = badge(COPY.typhoon.source, COPY.typhoon.badge[contentState])
-  const panelStatus = {
-    ...st,
-    badge: badgeText,
-    badgeClass: contentState === 'live' ? 'badge live' : 'badge demo',
-    badgeTone: contentState === 'live' ? 'live' : contentState === 'history' ? 'warn' : contentState === 'demo' ? 'demo' : 'muted',
-  }
+  // 徽标统一由 status.code 派生（实时 / 已停编 / 演示数据 / 加载中 / 非实时）
+  const panelStatus = panelBadge(st, { words: TY_BADGE_WORDS })
 
   const impacts = useMemo(() => {
     if (!typhoon) return []
@@ -65,14 +64,15 @@ export default function TyphoonPanel({
     return (
       <PanelFrame
         mode="typhoon"
-        title="🌀 台风追踪"
+        title="台风追踪"
+        icon="🌀"
         status={panelStatus}
         open={open}
         onToggle={onToggle}
         onRetry={onRetry}
         revealKey={revealKey}
       >
-        {contentState === 'loading' && (
+        {st.code === 'loading' && (
           <div className="empty gp-empty" data-state="loading">
             <span className="gp-empty-art" aria-hidden="true" />
             {COPY.typhoon.loading}
@@ -90,21 +90,14 @@ export default function TyphoonPanel({
   return (
     <PanelFrame
       mode="typhoon"
-      title="🌀 台风追踪"
+      title="台风追踪"
+      icon="🌀"
       status={panelStatus}
       open={open}
       onToggle={onToggle}
       onRetry={onRetry}
       revealKey={revealKey}
     >
-      {error && (
-        <div className={source === 'sample' ? 'notice-tip' : 'error-tip'}>
-          {source === 'sample'
-            ? COPY.typhoon.degraded.demo(errorReason(error))
-            : COPY.typhoon.error.stale(errorReason(error))}
-        </div>
-      )}
-
       {typhoons.length > 1 && (
         <div className="control-row">
           <SegmentedControl

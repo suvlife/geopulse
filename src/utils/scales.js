@@ -24,6 +24,17 @@ export function magRadius(m) {
   return Math.max(3, Math.pow(2, m) * 0.35)
 }
 
+// 地震热力密度色阶（含 alpha）：quakeLayers 的 HeatmapLayer 与 Legend 共用同一来源。
+// 放在这里而不是 quakeLayers.js：Legend 不能 import 任何依赖 deck.gl 的模块。
+export const HEAT_COLORS = [
+  [8, 48, 107, 0],
+  [33, 113, 181, 90],
+  [66, 190, 190, 140],
+  [255, 216, 74, 180],
+  [255, 128, 60, 220],
+  [231, 60, 60, 255],
+]
+
 // 台风等级
 export const TY_CATS = {
   TD: { label: '热带低压', color: [98, 176, 245], wind: '10.8-17.1 m/s' },

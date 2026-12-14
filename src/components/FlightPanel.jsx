@@ -4,9 +4,9 @@ import PanelFrame from './ui/PanelFrame.jsx'
 import RowButton from './ui/RowButton.jsx'
 import SearchField from './ui/SearchField.jsx'
 import {
-  STALE_MS, resolveDataStatus, statusCopy, resultCountCopy,
+  STALE_MS, resolveDataStatus, statusCopy, resultCountCopy, panelBadge,
 } from '../utils/interaction.js'
-import { COPY, badge, emergencyLabel, errorReason, timeAgo } from '../copy.js'
+import { COPY, emergencyLabel, errorReason, timeAgo } from '../copy.js'
 
 const LIST_LIMIT = 100
 
@@ -37,26 +37,21 @@ export default function FlightPanel({
 
   const sel = flights.find((f) => f.hex === selected)
 
+  // 从未成功拉取过（loading=false 但也没有 updatedAt/数据）同样算首次加载，
+  // 否则首帧会同时出现「加载中」占位与「暂无数据」徽标。
+  const pending = loading || (!updatedAt && !error && !flights.length)
   const st = status ?? statusCopy(
     resolveDataStatus({
-      loading, error, count: flights.length, updatedAt, now, staleMs: STALE_MS.flight,
+      loading: pending, error, count: flights.length, updatedAt, now, staleMs: STALE_MS.flight,
     }),
-    { module: 'flight', error, updatedAt, now },
+    { module: 'flight', error: error ? errorReason(error) : null, updatedAt, now },
   )
 
-  // 内容组:从未成功拉取过也视为加载中;徽标与提示文案统一来自 copy.js
-  const pending = loading || (!updatedAt && !error && !flights.length)
-  const contentState = loading && !flights.length ? 'loading' : error && !flights.length ? 'failed' : 'live'
-  const badgeText = badge(contentState === 'live' ? source || COPY.flight.source : COPY.flight.source, COPY.flight.badge[contentState])
-  const panelStatus = {
-    ...st,
-    badge: badgeText,
-    badgeClass: contentState === 'live' ? 'badge live' : contentState === 'failed' ? 'badge error' : 'badge demo',
-    badgeTone: contentState === 'live' ? 'live' : contentState === 'failed' ? 'error' : 'muted',
-  }
+  // 内容组:徽标统一由 status.code 派生（错误/降级只走 StateBlock）
+  const panelStatus = panelBadge(st, { source: source || COPY.flight.source })
 
   const rows = filtered.slice(0, LIST_LIMIT)
-  const countText = resultCountCopy({
+  const countText = pending ? COPY.common.placeholder : resultCountCopy({
     shown: filtered.length, total: flights.length, query: query.trim(), unit: '架', limit: LIST_LIMIT,
   })
   const listRef = useRef(null)
@@ -71,8 +66,9 @@ export default function FlightPanel({
   return (
     <PanelFrame
       mode="flight"
-      title="✈️ 实时航班"
-      source={source || 'ADS-B'}
+      title="实时航班"
+      icon="✈️"
+      source={source || COPY.flight.source}
       status={panelStatus}
       open={open}
       onToggle={onToggle}
@@ -80,28 +76,25 @@ export default function FlightPanel({
       onEscape={clearSelection}
       revealKey={revealKey}
     >
-      {error && (
-        <div className="error-tip">
-          {(flights.length ? COPY.flight.error.stale : COPY.flight.error.load)(errorReason(error))}
-        </div>
-      )}
-
       <div className="stat-grid">
         <div className="stat-card">
-          <div className="stat-value">{pending && !flights.length ? COPY.common.placeholder : flights.length}</div>
+          <div className="stat-value">{pending ? COPY.common.placeholder : flights.length}</div>
           <div className="stat-label">视野内航班</div>
         </div>
         <div className="stat-card">
-          <div className="stat-value">{stats.ground}</div>
+          <div className="stat-value">{pending ? COPY.common.placeholder : stats.ground}</div>
           <div className="stat-label">地面滑行</div>
         </div>
         <div className="stat-card">
-          <div className="stat-value small">{stats.highest ? `${(stats.highest.altM / 1000).toFixed(1)}km` : '—'}</div>
-          <div className="stat-label">最高 {stats.highest?.callsign || ''}</div>
+          <div className="stat-value small">{pending ? COPY.common.placeholder : stats.highest ? `${(stats.highest.altM / 1000).toFixed(1)}km` : '—'}</div>
+          <div className="stat-label">最高 {pending ? '' : stats.highest?.callsign || ''}</div>
         </div>
         <div className="stat-card">
-          <div className="stat-value small">{stats.fastest ? `${stats.fastest.speedKmh}` : '—'}<span className="unit"> km/h</span></div>
-          <div className="stat-label">最快 {stats.fastest?.callsign || ''}</div>
+          <div className="stat-value small">
+            {pending ? COPY.common.placeholder : stats.fastest ? `${stats.fastest.speedKmh}` : '—'}
+            {!pending && <span className="unit"> km/h</span>}
+          </div>
+          <div className="stat-label">最快 {pending ? '' : stats.fastest?.callsign || ''}</div>
         </div>
       </div>
 

@@ -5,6 +5,7 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { MODULE_IDS } from '../src/content/index.js'
 import { COPY, BADGE_STATES, badge, errorReason, emergencyLabel, timeAgo } from '../src/copy.js'
 import { emergencyOf } from '../src/hooks/useFlights.js'
+import { tleStatusCopy } from '../src/utils/interaction.js'
 import QuakePanel from '../src/components/QuakePanel.jsx'
 import TyphoonPanel from '../src/components/TyphoonPanel.jsx'
 import FlightPanel from '../src/components/FlightPanel.jsx'
@@ -32,7 +33,8 @@ const POLLING = MODULE_IDS.filter((m) => m !== 'ship')
 const HALF_WIDTH = new RegExp(`[,:;!?()](?=[${CJK}])|(?<=[${CJK}])[,:;!?()]`)
 const NO_SPACE = new RegExp(`[${CJK}][A-Za-z0-9]|[A-Za-z0-9][${CJK}]`)
 const NEXT_STEP = /重试|重连|重新获取|重新连接/
-const BANNED = /模拟数据|样例数据|示例数据|假数据|正在获取|获取失败|加载出错|出错|无数据/
+// 「暂无数据」是 R2-01 规定的空态徽标词，不算「无数据」同义词；裸用「无数据」仍然被禁。
+const BANNED = /模拟数据|样例数据|示例数据|假数据|正在获取|获取失败|加载出错|出错|(?<!暂)无数据/
 // 这些词只允许出现在 src/copy.js;组件和 hooks 里出现即说明状态文案又被内联了
 const STATE_WORDS = /加载中|正在加载|正在获取|加载失败|刷新失败|暂无|没有匹配|重试|重连|重新获取|重新连接|演示数据|连接中|连接中断|不可用|未收到数据/
 
@@ -215,8 +217,13 @@ describe('术语', () => {
   })
 
   it('数据状态徽标用词来自闭集', () => {
-    expect(BADGE_STATES).toEqual(['实时', '加载中…', '连接中…', '加载失败', '演示数据', '已停编', '非实时', '已过期'])
+    // R2-01：空数据必须显示「暂无数据」，加入闭集。用集合比较锁定闭集本身，
+    // 不把数组顺序当成用户可见契约。
+    const expected = ['实时', '加载中…', '连接中…', '加载失败', '演示数据', '已停编', '非实时', '已过期', '暂无数据']
+    expect(BADGE_STATES).toContain('暂无数据')
+    expect([...BADGE_STATES].sort()).toEqual([...expected].sort())
     for (const m of MODULE_IDS) {
+      expect(COPY[m].badge.empty, `${m}.badge.empty`).toBe('暂无数据')
       for (const [key, word] of Object.entries(COPY[m].badge)) {
         expect(BADGE_STATES, `${m}.badge.${key}`).toContain(word)
       }
@@ -404,7 +411,7 @@ const render = (Component, props) => renderToStaticMarkup(h(Component, props))
 describe('面板渲染', () => {
   it('地震：加载 / 空 / 筛选为空 / 错误', () => {
     const base = {
-      quakes: [], total: 0, selected: null, onSelect() {}, error: null, now: Date.now(),
+      quakes: [], total: 0, selected: null, onSelect() {}, onRetry() {}, error: null, now: Date.now(),
       params: { range: 'day', minMag: 0, colorBy: 'mag', heatmap: false },
     }
     const loading = render(QuakePanel, { ...base, loading: true })
@@ -413,10 +420,17 @@ describe('面板渲染', () => {
     expect(render(QuakePanel, { ...base, loading: false })).toContain('暂无地震数据')
     expect(render(QuakePanel, { ...base, loading: false, total: 12 })).toContain('没有符合筛选条件的地震')
     const failed = render(QuakePanel, { ...base, loading: false, error: 'USGS 502' })
-    expect(failed).toContain('地震数据加载失败：服务暂时不可用（HTTP 502），将自动重试。')
+    // R2-02：错误统一由 StateBlock 出口呈现（本地化原因只出现一次，不再有重复 error-tip）
+    expect(failed).toContain('请求失败：服务暂时不可用（HTTP 502）')
+    expect(failed.split('服务暂时不可用（HTTP 502）').length - 1).toBe(1)
+    expect(failed).toContain('role="alert"')
+    expect(failed).toMatch(/<button[^>]*>重试<\/button>/)
     expect(failed).toContain('USGS · 加载失败')
-    expect(render(QuakePanel, { ...base, loading: false, error: 'USGS 502', total: 12 }))
-      .toContain('地震数据刷新失败：服务暂时不可用（HTTP 502），继续显示上一份数据，将自动重试。')
+    const stale = render(QuakePanel, { ...base, loading: false, error: 'USGS 502', total: 12 })
+    expect(stale).toContain('刷新失败：服务暂时不可用（HTTP 502）')
+    expect(stale).toContain('不是实时数据')
+    expect(stale).toMatch(/<button[^>]*>重试<\/button>/)
+    expect(stale).toContain('USGS · 非实时')
   })
 
   it('台风：加载 / 演示降级 / 刷新失败', () => {
@@ -427,33 +441,58 @@ describe('面板渲染', () => {
     const base = {
       typhoons: [typhoon], activeId: typhoon.id, setActiveId() {}, typhoon,
       timeIdx: 0, setTimeIdx() {}, playing: false, setPlaying() {}, speed: 2, setSpeed() {},
-      agencies: {}, setAgencies() {}, source: 'live', error: null, now: Date.now(),
+      agencies: {}, setAgencies() {}, source: 'live', error: null, onRetry() {}, now: Date.now(),
     }
     expect(render(TyphoonPanel, { ...base, typhoons: [], typhoon: null, source: 'loading' })).toContain('正在加载台风数据…')
     expect(render(TyphoonPanel, { ...base })).toContain('实时')
     const demo = render(TyphoonPanel, { ...base, source: 'sample', error: '502' })
-    expect(demo).toContain('实时数据源不可用：服务暂时不可用（HTTP 502），当前显示演示数据，将自动重试。')
-    expect(demo).toContain('class="notice-tip"')
+    // R2-02：演示降级只由 StateBlock 呈现一次，不再叠加 notice-tip
+    expect(demo).toContain('当前为演示数据（非实时）')
+    expect(demo).toContain('服务暂时不可用（HTTP 502）')
+    expect(demo.split('服务暂时不可用（HTTP 502）').length - 1).toBe(1)
+    expect(demo).toMatch(/自动重连|自动重试/)
+    expect(demo).not.toContain('class="notice-tip"')
     expect(demo).toContain('演示数据')
-    expect(render(TyphoonPanel, { ...base, error: 'empty-list' }))
-      .toContain('台风数据刷新失败：暂无台风记录，继续显示上一份数据，将自动重试。')
+    const stale = render(TyphoonPanel, { ...base, error: 'empty-list' })
+    expect(stale).toContain('刷新失败：暂无台风记录')
+    expect(stale).toContain('不是实时数据')
+    expect(stale).toMatch(/<button[^>]*>重试<\/button>/)
+    expect(stale).toContain('非实时')
   })
 
   it('航班：加载 / 空 / 错误', () => {
-    const base = { flights: [], selected: null, onSelect() {}, flightInfo: null, loading: false, error: null, updatedAt: null, source: null, now: Date.now() }
+    const base = { flights: [], selected: null, onSelect() {}, onRetry() {}, flightInfo: null, loading: false, error: null, updatedAt: null, source: null, now: Date.now() }
+    const plane = {
+      hex: 'abc123', callsign: 'CA123', reg: 'B-1234', type: 'A320', coord: [116, 40],
+      onGround: false, altM: 9000, speedKmh: 800, track: 90, vrateMs: 1, squawk: '1200',
+      emergency: null, distKm: 12, time: base.now,
+    }
     expect(render(FlightPanel, { ...base, loading: true })).toContain('正在加载航班数据…')
     expect(render(FlightPanel, { ...base })).toContain('正在加载航班数据…') // 从未成功拉取过
-    const live = render(FlightPanel, { ...base, updatedAt: Date.now(), source: 'adsb.lol' })
-    expect(live).toContain('当前区域暂无航班数据')
+    const live = render(FlightPanel, { ...base, flights: [plane], updatedAt: base.now, source: 'adsb.lol' })
     expect(live).toContain('adsb.lol · 实时')
+    // R2-01：空数据不再显示「实时」，改为「暂无数据」
+    const empty = render(FlightPanel, { ...base, updatedAt: base.now, source: 'adsb.lol' })
+    expect(empty).toContain('当前区域暂无航班数据')
+    expect(empty).toContain('adsb.lol · 暂无数据')
+    expect(empty).not.toContain('adsb.lol · 实时')
     const failed = render(FlightPanel, { ...base, error: 'HTTP 502' })
-    expect(failed).toContain('航班数据加载失败：服务暂时不可用（HTTP 502），将自动重试。')
+    // R2-02：错误统一由 StateBlock 呈现（本地化原因只出现一次）
+    expect(failed).toContain('请求失败：服务暂时不可用（HTTP 502）')
+    expect(failed.split('服务暂时不可用（HTTP 502）').length - 1).toBe(1)
+    expect(failed).toContain('role="alert"')
+    expect(failed).toMatch(/<button[^>]*>重试<\/button>/)
     expect(failed).toContain('ADS-B · 加载失败')
   })
 
   it('船舶：连接中 / 演示降级 / 重连中', () => {
+    const vessel = {
+      id: '1', mmsi: 353136000, name: 'EVER GIVEN', type: 'container', country: '巴拿马',
+      speedKnots: 12, bearing: 90, dest: '新加坡', coord: [103, 1],
+    }
     const base = {
-      ships: [], selected: null, onSelect() {}, mode: 'connecting', error: null, source: COPY.ship.sourceNote.demo,
+      ships: [], selected: null, onSelect() {}, onRetry() {}, mode: 'connecting', error: null,
+      source: COPY.ship.sourceNote.connecting,
       colorBy: 'type', setColorBy() {}, visibleTypes: {}, setVisibleTypes() {},
       visibleCountries: new Set(), setVisibleCountries() {},
       simSpeed: 60, setSimSpeed() {}, resetSim() {}, simTimeRef: { current: null },
@@ -461,18 +500,33 @@ describe('面板渲染', () => {
     const connecting = render(ShipPanel, { ...base })
     expect(connecting).toContain('正在连接 AIS 实时流…')
     expect(connecting).toContain('aisstream · 连接中…')
-    const demo = render(ShipPanel, { ...base, mode: 'demo', error: COPY.ship.degraded.demo(COPY.ship.degraded.reasons.retries) })
-    expect(demo).toContain('AIS 实时流不可用：连续多次重连失败，当前显示演示数据。可点击右上角 ⟳ 重新连接。')
-    expect(demo).toContain('class="notice-tip"')
+    expect(connecting).toContain(COPY.ship.sourceNote.connecting)
+    expect(connecting).not.toContain(COPY.ship.sourceNote.demo)
+    const demoSentence = COPY.ship.degraded.demo(COPY.ship.degraded.reasons.retries)
+    const demo = render(ShipPanel, {
+      ...base, mode: 'demo', ships: [vessel], error: demoSentence, source: COPY.ship.sourceNote.demo,
+    })
+    // R2-02：演示降级只由 StateBlock 呈现一次；演示模式仍叫「演示数据」
+    expect(demo).toContain('当前为演示数据（非实时）')
+    expect(demo).toContain(demoSentence)
+    expect(demo.split(demoSentence).length - 1).toBe(1)
+    expect(demo).not.toContain('class="notice-tip"')
     expect(demo).toContain('演示数据')
-    const retry = render(ShipPanel, { ...base, error: COPY.ship.error.reconnecting({ seconds: 3, attempt: 2, noData: true }) })
-    expect(retry).toContain('AIS 实时流连接中断：30 秒内未收到数据，将在 3 秒后重连（第 2 次）。')
-    expect(retry).toContain('class="error-tip"')
+    const retrySentence = COPY.ship.error.reconnecting({ seconds: 3, attempt: 2, noData: true })
+    const retry = render(ShipPanel, { ...base, error: retrySentence })
+    // R2-02：错误由 StateBlock 统一出口呈现，面板不再额外渲染重复的 error-tip。
+    // 断言语义而不是样式：同一句错误只出现一次，且不是「标题：标题」式重复包裹。
+    expect(retry).toContain(retrySentence)
+    expect(retry.split(retrySentence).length - 1).toBe(1)
+    expect(retry).not.toMatch(/AIS 实时流连接中断：AIS 实时流连接中断/)
+    expect(retry).toContain('role="alert"')
+    expect(retry).toMatch(/<button[^>]*>重试<\/button>/)
   })
 
   it('卫星：加载 / 空 / 星历过期 / 错误', async () => {
     // 卫星面板依赖 deck.gl 图层模块,单独动态导入,避免影响其他面板的测试
     const { default: SatellitePanel } = await import('../src/components/SatellitePanel.jsx')
+    const iss = { id: '25544', norad: '25544', name: 'ISS', group: 'stations', lon: 100, lat: 20, alt: 420000 }
     const base = {
       satellites: [], satinfo: null, selected: null, onSelect() {},
       visibleGroups: {}, setVisibleGroups() {}, speed: 1, setTimeSpeed() {}, resetTime() {},
@@ -481,10 +535,16 @@ describe('面板渲染', () => {
     }
     expect(render(SatellitePanel, { ...base, loading: true })).toContain('正在加载卫星数据…')
     expect(render(SatellitePanel, { ...base })).toContain('正在加载卫星数据…') // 从未成功拉取过
-    const live = render(SatellitePanel, { ...base, updatedAt: Date.now() })
-    expect(live).toContain('暂无卫星数据')
+    const live = render(SatellitePanel, { ...base, satellites: [iss], updatedAt: Date.now() })
     expect(live).toContain('CelesTrak · 实时')
-    const expired = render(SatellitePanel, { ...base, updatedAt: Date.now(), tleAge: 8.1 * 86400e3, tleWarn: true, tleExpired: true })
+    // R2-01：App 传入 status.code=empty 时徽标是「暂无数据」（无数据不说实时）
+    const emptyStatus = tleStatusCopy({ count: 0, now: Date.now() })
+    const empty = render(SatellitePanel, { ...base, updatedAt: Date.now(), status: emptyStatus })
+    expect(empty).toContain('暂无卫星数据')
+    expect(empty).toContain('CelesTrak · 暂无数据')
+    expect(empty).not.toContain('CelesTrak · 实时')
+    // 过期星历必须带真实记录：没有记录时状态是「暂无数据」而不是「已过期」
+    const expired = render(SatellitePanel, { ...base, satellites: [iss], updatedAt: Date.now(), tleAge: 8.1 * 86400e3, tleWarn: true, tleExpired: true })
     expect(expired).toContain('卫星星历（TLE）已有 8.1 天未更新，低轨卫星位置误差可能很大。可点击右上角 ⟳ 重新获取。')
     expect(expired).toContain('CelesTrak · 已过期')
     const failed = render(SatellitePanel, { ...base, error: 'tle-unavailable' })

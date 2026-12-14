@@ -1,5 +1,7 @@
 import { IconLayer, ScatterplotLayer, TextLayer, PathLayer } from '@deck.gl/layers'
-import { SHIP_TYPE_COLORS, SHIP_TYPE_LABELS, PORTS } from '../data/shipData.js'
+import {
+  SHIP_TYPE_COLORS, SHIP_TYPE_LABELS, PORTS, shipSpeedColor, shipCountryColor,
+} from '../data/shipData.js'
 
 // 船形 SVG(尖头船,朝北)
 const SHIP_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="64" height="64"><path fill="#fff" d="M12 1 L16 7 L16 20 L12 23 L8 20 L8 7 Z M12 4 L14 8 L14 19 L12 21 L10 19 L10 8 Z"/></svg>`
@@ -56,39 +58,9 @@ export function buildShipLayers({ ships, selected, colorBy, visibleTypes, visibl
   })
 
   const colorFn = (s) => {
-    if (colorBy === 'country') {
-      // 按国籍哈希着色
-      let h = 0
-      for (const c of s.country) h = (h * 31 + c.charCodeAt(0)) % 360
-      const [r, g, b] = hslToRgb(h / 360, 0.7, 0.6)
-      return [r, g, b]
-    }
-    if (colorBy === 'speed') {
-      const v = Math.min(1, (s.speedKnots || 0) / 20)
-      const [r, g, b] = hslToRgb((1 - v) * 0.66, 0.85, 0.55) // 蓝(慢)→红(快)
-      return [r, g, b]
-    }
+    if (colorBy === 'country') return shipCountryColor(s.country)
+    if (colorBy === 'speed') return shipSpeedColor(s.speedKnots || 0)
     return SHIP_TYPE_COLORS[s.type] || SHIP_TYPE_COLORS.other
-  }
-
-  function hslToRgb(h, s, l) {
-    let r, g, b
-    if (s === 0) { r = g = b = l } else {
-      const hue2rgb = (p, q, t) => {
-        if (t < 0) t += 1
-        if (t > 1) t -= 1
-        if (t < 1 / 6) return p + (q - p) * 6 * t
-        if (t < 1 / 2) return q
-        if (t < 2 / 3) return p + (q - p) * (2 / 3 - t) * 6
-        return p
-      }
-      const q = l < 0.5 ? l * (1 + s) : l + s - l * s
-      const p = 2 * l - q
-      r = hue2rgb(p, q, h + 1 / 3)
-      g = hue2rgb(p, q, h)
-      b = hue2rgb(p, q, h - 1 / 3)
-    }
-    return [Math.round(r * 255), Math.round(g * 255), Math.round(b * 255)]
   }
 
   // 船舶图标

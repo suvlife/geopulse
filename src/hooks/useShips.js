@@ -336,6 +336,9 @@ export function useShips(enabled, bbox = null) {
     ships, mode, error, updatedAt,
     shipsRef, frameRef, simRef,
     setSimSpeed, resetSim, refresh,
-    source: mode === 'live' ? COPY.ship.sourceNote.live : COPY.ship.sourceNote.demo,
+    // 只有 demo 才写「演示数据」；连接/重连中如实说是正在连接 AIS 流
+    source: mode === 'live' ? COPY.ship.sourceNote.live
+      : mode === 'demo' ? COPY.ship.sourceNote.demo
+        : COPY.ship.sourceNote.connecting,
   }
 }

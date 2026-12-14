@@ -30,7 +30,7 @@ if (!measured) {
 const maybe = measured ? describe : describe.skip
 
 maybe('首屏体积门禁(解析已有 dist)', () => {
-  it('首屏 gzip 不高于 db3a416 基线 602.62 kB', () => {
+  it('首屏 gzip 不高于 2026-12-14 UI 改造后基线 603.50 kB（db3a416 为 602.62 kB）', () => {
     expect(measured.gzipKB).toBeLessThanOrEqual(BASELINE_GZIP_KB)
   })
 

@@ -7,9 +7,9 @@ import RowButton from './ui/RowButton.jsx'
 import SegmentedControl from './ui/SegmentedControl.jsx'
 import ToggleChip from './ui/ToggleChip.jsx'
 import {
-  STALE_MS, resolveDataStatus, statusCopy, resultCountCopy,
+  STALE_MS, resolveDataStatus, statusCopy, resultCountCopy, panelBadge,
 } from '../utils/interaction.js'
-import { COPY, badge, errorReason, timeAgo } from '../copy.js'
+import { COPY, errorReason, timeAgo } from '../copy.js'
 
 const RANGES = [
   { key: 'day', label: '24 小时' },
@@ -36,25 +36,21 @@ export default function QuakePanel({
   }, [quakes])
 
   // 架构专家新增状态字段前，先用现有字段防御性兜底
+  // 总数用原始 total（筛选后为空不代表数据源为空）；徽标统一由 status.code 派生
   const st = status ?? statusCopy(
     resolveDataStatus({
-      loading, error, count: quakes.length, updatedAt, now, staleMs: STALE_MS.quake,
+      loading, error, count: total, updatedAt, now, staleMs: STALE_MS.quake,
     }),
-    { module: 'quake', error, updatedAt, now },
+    { module: 'quake', error: error ? errorReason(error) : null, updatedAt, now },
   )
-
-  // 内容组:还没有任何数据时区分加载中 / 加载失败 / 实时;徽标文案统一来自 copy.js
-  const contentState = loading && !total ? 'loading' : error && !total ? 'failed' : 'live'
-  const badgeText = badge(COPY.quake.source, COPY.quake.badge[contentState])
-  const panelStatus = {
-    ...st,
-    badge: badgeText,
-    badgeClass: contentState === 'live' ? 'badge live' : contentState === 'failed' ? 'badge error' : 'badge demo',
-    badgeTone: contentState === 'live' ? 'live' : contentState === 'failed' ? 'error' : 'muted',
-  }
+  const panelStatus = panelBadge(st, { source: COPY.quake.source })
+  const filtered = params.minMag > 0
+  const loadingEmpty = loading && !total
 
   const rows = quakes.slice(0, LIST_LIMIT)
-  const countText = resultCountCopy({ shown: quakes.length, total: quakes.length, unit: '条', limit: LIST_LIMIT })
+  const countText = loadingEmpty ? COPY.common.placeholder : resultCountCopy({
+    shown: quakes.length, total, unit: '条', limit: LIST_LIMIT, filtered,
+  })
   const listRef = useRef(null)
 
   // 取消选中后焦点必须回到列表行（详情卡卸载会让焦点丢失）
@@ -67,7 +63,8 @@ export default function QuakePanel({
   return (
     <PanelFrame
       mode="quake"
-      title="🌍 全球地震监测"
+      title="全球地震监测"
+      icon="🌍"
       source="USGS"
       status={panelStatus}
       open={open}
@@ -76,29 +73,23 @@ export default function QuakePanel({
       onEscape={clearSelection}
       revealKey={revealKey}
     >
-      {error && (
-        <div className="error-tip">
-          {(total ? COPY.quake.error.stale : COPY.quake.error.load)(errorReason(error))}
-        </div>
-      )}
-
       <div className="stat-grid">
         <div className="stat-card">
-          <div className="stat-value">{loading ? COPY.common.placeholder : quakes.length}</div>
-          <div className="stat-label">地震总数</div>
+          <div className="stat-value">{loadingEmpty ? COPY.common.placeholder : quakes.length}</div>
+          <div className="stat-label">{filtered ? '符合筛选' : '地震总数'}</div>
         </div>
         <div className="stat-card">
-          <div className="stat-value" style={{ color: stats.max ? `rgb(${magColor(stats.max.mag).join(',')})` : undefined }}>
-            {stats.max ? `M${stats.max.mag.toFixed(1)}` : '—'}
+          <div className="stat-value" style={{ color: !loadingEmpty && stats.max ? `rgb(${magColor(stats.max.mag).join(',')})` : undefined }}>
+            {loadingEmpty ? '—' : stats.max ? `M${stats.max.mag.toFixed(1)}` : '—'}
           </div>
           <div className="stat-label">最大震级</div>
         </div>
         <div className="stat-card">
-          <div className="stat-value">{stats.m5}</div>
+          <div className="stat-value">{loadingEmpty ? COPY.common.placeholder : stats.m5}</div>
           <div className="stat-label">M5+ 强震</div>
         </div>
         <div className="stat-card">
-          <div className="stat-value small">{stats.latest ? timeAgo(stats.latest.time, now) : '—'}</div>
+          <div className="stat-value small">{!loadingEmpty && stats.latest ? timeAgo(stats.latest.time, now) : '—'}</div>
           <div className="stat-label">最近一次</div>
         </div>
       </div>

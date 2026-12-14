@@ -7,9 +7,9 @@ import SearchField from './ui/SearchField.jsx'
 import SegmentedControl from './ui/SegmentedControl.jsx'
 import ToggleChip from './ui/ToggleChip.jsx'
 import {
-  resultCountCopy, tleStatusCopy,
+  resultCountCopy, tleStatusCopy, panelBadge,
 } from '../utils/interaction.js'
-import { COPY, badge, errorReason } from '../copy.js'
+import { COPY, errorReason } from '../copy.js'
 
 const SPEED_OPTIONS = [0, 1, 10, 60, 300, 1000]
 const LIST_LIMIT = 300
@@ -63,15 +63,19 @@ export default function SatellitePanel({
     : tleAge < 3600e3 ? `${Math.round(tleAge / 60000)} 分钟`
     : tleAge < 86400e3 ? `${(tleAge / 3600e3).toFixed(1)} 小时`
     : `${(tleAge / 86400e3).toFixed(1)} 天`
+  // 还没有任何数据:加载中(从未成功拉取过也视为加载中) / 加载失败 / 按星历时效
+  const pending = loading || (!updatedAt && !error && !total)
+  const loadingEmpty = pending && !total
+  const errText = error ? errorReason(error) : null
   // TLE 是构建快照：过期/stale 副本必须说"历史快照"，不能显示"实时"。
-  // App 传入的 status 已包含原因码与来源；这里只做缺省兜底（旧字段也兼容）。
+  // App 传入的 status 已包含原因码与来源；缺省兜底也走同一契约（旧字段只作为输入）。
   const st = status ?? tleStatusCopy({
-    count: total, now: Date.now(), updatedAt, tleAge, loading, error: error ? errorReason(error) : null, tleWarn, tleExpired,
+    count: total, now: Date.now(), updatedAt, tleAge, loading: pending, error: errText, tleWarn, tleExpired,
   })
   const reasons = Array.isArray(st.reasons) ? st.reasons : []
 
   const rows = filtered.slice(0, LIST_LIMIT)
-  const countText = resultCountCopy({
+  const countText = loadingEmpty ? COPY.common.placeholder : resultCountCopy({
     shown: filtered.length, total, query: query.trim(), unit: '颗', limit: LIST_LIMIT,
   })
   const listRef = useRef(null)
@@ -83,25 +87,32 @@ export default function SatellitePanel({
     if (row) requestAnimationFrame(() => row.focus?.())
   }
 
-  // 还没有任何数据:加载中(从未成功拉取过也视为加载中) / 加载失败 / 按星历时效
-  const pending = loading || (!updatedAt && !error && !total)
-  const legacy = pending && !total ? 'loading' : error && !total ? 'failed' : tleExpired ? 'expired' : tleWarn ? 'stale' : 'live'
-  // 徽标以 status.code 为准：只有契约里的 live（ready / refreshing）才允许「实时」；其余一律非实时
-  const state = status?.code
-    ? (st.live ? 'live' : st.code === 'loading' ? 'loading' : st.code === 'error' ? 'failed' : tleExpired ? 'expired' : 'stale')
-    : legacy
-  const badgeText = badge(COPY.satellite.source, COPY.satellite.badge[state])
-  const panelStatus = {
-    ...st,
-    badge: badgeText,
-    badgeClass: state === 'live' ? 'badge live' : state === 'failed' ? 'badge error' : 'badge demo',
-    badgeTone: state === 'live' ? 'live' : state === 'failed' ? 'error' : state === 'loading' ? 'muted' : 'warn',
+  // 徽标以 status.code 为准：只有契约里的 live（ready / refreshing）才允许「实时」；其余一律非实时。
+  // 过期星历仍用「已过期」这个更具体的词；旧字段调用同样走 panelBadge，不再自拼 live。
+  const expiredWords = {
+    snapshot: COPY.satellite.badge.expired,
+    'snapshot-updating': COPY.satellite.badge.expired,
+    'stale-error': COPY.satellite.badge.expired,
   }
+  // 无 status 的旧用法：错误/时效句子放进 StateBlock detail，避免与额外提示重复
+  const legacyDetail = status ? null
+    : errText ? (total ? COPY.satellite.error.stale(errText) : COPY.satellite.error.load(errText))
+      : (!error && tleWarn ? COPY.satellite.degraded.stale(ageText, tleExpired) : null)
+  const baseStatus = panelBadge(st, { source: COPY.satellite.source, words: tleExpired ? expiredWords : null })
+  // 兜底路径下 detail 已含完整原因：headline 去掉重复的「：原因」，同一原因只出现一次
+  const panelStatus = legacyDetail
+    ? {
+        ...baseStatus,
+        detail: legacyDetail,
+        headline: errText ? String(baseStatus.headline || '').replace(`：${errText}`, '') : baseStatus.headline,
+      }
+    : baseStatus
 
   return (
     <PanelFrame
       mode="satellite"
-      title="🛰 卫星追踪"
+      title="卫星追踪"
+      icon="🛰"
       source={st.sourceLabel || 'CelesTrak'}
       status={panelStatus}
       open={open}
@@ -110,20 +121,15 @@ export default function SatellitePanel({
       onEscape={clearSelection}
       revealKey={revealKey}
     >
-      {error && (
-        <div className="error-tip">
-          {(total ? COPY.satellite.error.stale : COPY.satellite.error.load)(errorReason(error))}
-        </div>
-      )}
       {reasons.length > 0 && (
-        <ul className="gp-reason-list" aria-label="数据状态说明">
-          {reasons.map((r) => (
-            <li key={r.code} className="gp-reason-item">{r.text}</li>
-          ))}
-        </ul>
-      )}
-      {!error && tleWarn && (
-        <div className="notice-tip">{COPY.satellite.degraded.stale(ageText, tleExpired)}</div>
+        <details className="gp-reason">
+          <summary>状态详情</summary>
+          <ul className="gp-reason-list" aria-label="数据状态说明">
+            {reasons.map((r) => (
+              <li key={r.code} className="gp-reason-item">{r.text}</li>
+            ))}
+          </ul>
+        </details>
       )}
 
       {loading && progress > 0 && progress < 1 && (
@@ -139,19 +145,19 @@ export default function SatellitePanel({
 
       <div className="stat-grid">
         <div className="stat-card">
-          <div className="stat-value">{pending && !total ? COPY.common.placeholder : total.toLocaleString()}</div>
+          <div className="stat-value">{loadingEmpty ? COPY.common.placeholder : total.toLocaleString()}</div>
           <div className="stat-label">在轨目标</div>
         </div>
         <div className="stat-card">
-          <div className="stat-value small">{counts.starlink || 0}</div>
+          <div className="stat-value small">{loadingEmpty ? COPY.common.placeholder : counts.starlink || 0}</div>
           <div className="stat-label">星链</div>
         </div>
         <div className="stat-card">
-          <div className="stat-value small">{counts.stations || 0}</div>
+          <div className="stat-value small">{loadingEmpty ? COPY.common.placeholder : counts.stations || 0}</div>
           <div className="stat-label">空间站</div>
         </div>
         <div className="stat-card">
-          <div className="stat-value small">{(counts.gps || 0) + (counts.beidou || 0) + (counts.glonass || 0) + (counts.galileo || 0)}</div>
+          <div className="stat-value small">{loadingEmpty ? COPY.common.placeholder : (counts.gps || 0) + (counts.beidou || 0) + (counts.glonass || 0) + (counts.galileo || 0)}</div>
           <div className="stat-label">导航卫星</div>
         </div>
       </div>

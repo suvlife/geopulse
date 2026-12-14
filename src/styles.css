@@ -238,6 +238,9 @@ summary:focus-visible,
   font-weight: 400;   /* 品牌区是 h1(全页唯一 h1),继承的 bold 会落到副标题上,显式还原 */
 }
 
+/* 品牌名的读屏兜底：默认隐藏（可见品牌名已提供名称），只在 ≤340 隐藏可见品牌文字时启用 */
+.brand-mobile-name { display: none; }
+
 /* 模块切换:五个模块收进一条分段轨道,活动项用模块色实底 + 深墨(形状与颜色双线索)。
    tab 数量固定但宽度随语言变化:允许横向滚动而不是撑破顶栏 */
 .tabs {
@@ -272,9 +275,8 @@ summary:focus-visible,
   transition: background var(--dur-1) var(--ease), color var(--dur-1) var(--ease);
 }
 
-/* 图标字号独立于文字:按钮内容是「emoji + 空格 + 模块名」的单个文本节点,
-   ::first-letter 命中 emoji,可以在不改 DOM 的前提下单独放大图标 */
-.tab::first-letter { font-size: 16px; }
+/* 图标字号独立于文字:图标包在 aria-hidden 的 .tab-icon 里,可以单独放大 */
+.tab-icon { font-size: 16px; line-height: 1; }
 
 @media (hover: hover) and (pointer: fine) {
   .tab:hover { color: var(--text); background: var(--surface-3); }
@@ -347,6 +349,18 @@ summary:focus-visible,
   font-size: 12px;
   color: var(--text-2);
   font-variant-numeric: tabular-nums;
+}
+
+/* 窄屏紧凑状态：桌面隐藏，≤860 用可读短状态替代只剩颜色点（完整文案在 title / aria-label） */
+.status-compact {
+  display: none;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--text-2);
 }
 
 .basemap-select {
@@ -1493,6 +1507,7 @@ input[type='range']:focus-visible { outline-offset: 3px; border-radius: var(--r-
 
   .header { gap: var(--s-2); }
   .updated { display: none; }
+  .status-compact { display: inline; }
 
   /* 触屏下 select 字号放大到 16px 会变宽,限宽 + 省略号保证五个 tab 不被挤走 */
   .basemap-select { max-width: 150px; text-overflow: ellipsis; }
@@ -1590,7 +1605,8 @@ input[type='range']:focus-visible { outline-offset: 3px; border-radius: var(--r-
   .brand-name { font-size: 16px; }
   .brand-logo { font-size: 16px; }
   .tab { min-height: 32px; padding: 0 var(--s-2); font-size: var(--gp-fs-sub); }
-  .basemap-select { max-width: 104px; padding-right: 24px; font-size: 12px; }
+  /* 放宽到 ~150px：至少能看出提供方（CARTO / 腾讯 / Esri），五个 tab 仍在第二行 */
+  .basemap-select { max-width: 150px; padding-right: 24px; font-size: 12px; }
   .refresh-btn { width: 32px; height: 32px; }
   .header-right { gap: var(--s-2); }
   .list-title,
@@ -1602,9 +1618,20 @@ input[type='range']:focus-visible { outline-offset: 3px; border-radius: var(--r-
 }
 
 @media (max-width: 420px) {
-  .brand-name { display: none; }
   .tab { padding: 0 var(--s-1); }
   .flight-detail-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+
+@media (max-width: 380px) {
+  /* 375 等窄屏：品牌文字保留，但压缩底图选择与右侧间距，避免顶栏折成三行 */
+  .basemap-select { max-width: 132px; }
+  .header-right { gap: var(--s-1); }
+}
+
+/* 只在极窄屏隐藏品牌文字：390 / 375 仍保留 GeoPulse，H1 的可访问名称不丢 */
+@media (max-width: 340px) {
+  .brand-name { display: none; }
+  .brand-mobile-name { display: inline; }
 }
 
 /* 触屏:命中区 ≥44px,输入框 ≥16px(否则 iOS 聚焦会自动放大页面) */
@@ -1750,6 +1777,15 @@ input[type='range']:focus-visible { outline-offset: 3px; border-radius: var(--r-
 }
 
 .gp-reason-item + .gp-reason-item { margin-top: 2px; }
+
+/* 状态详情折叠：完整原因收进 details，状态块只留摘要，避免同一问题读两遍 */
+.gp-reason { margin: 0 0 var(--s-3); }
+.gp-reason summary {
+  cursor: pointer;
+  font-size: var(--gp-fs-label);
+  color: var(--text-3);
+}
+.gp-reason[open] summary { margin-bottom: var(--s-1); }
 
 .gp-panel-collapsed .panel-title { margin-bottom: 0; }
 
@@ -2066,6 +2102,12 @@ input[type='range']:focus-visible { outline-offset: 3px; border-radius: var(--r-
 }
 
 /* ── 使用指南 ─────────────────────── */
+/* 模态帮助抽屉的透明遮罩：拦截背景指针交互（点击/聚焦），配合 HelpPanel 的 focusin 陷阱 */
+.help-scrim {
+  position: fixed; inset: 0;
+  z-index: 29;
+  background: transparent;
+}
 .help-panel {
   position: fixed; top: 0; right: 0; bottom: 0; width: min(460px, 100%);
   z-index: 30; overflow-y: auto;

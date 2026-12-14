@@ -41,7 +41,7 @@ import {
   modeIndex, STALE_MS, resolveDataStatus, statusCopy, shouldAnnounce,
   describeSelection, rovingIndex, flyDuration, shouldAnimatePulse,
   tleStatusCopy, computeViewportInsets, applyControlOffset,
-  announceFor, reconcileSelection,
+  announceFor, reconcileSelection, compactStatusText,
 } from './utils/interaction.js'
 
 // deck.gl tooltip 支持 html 字符串,第三方字段必须先转义,防注入
@@ -278,38 +278,65 @@ export default function App() {
     sat.tleRefreshError,
   ])
 
-  const statuses = useMemo(() => ({
-    typhoon: statusCopy(resolveDataStatus({
-      loading: ty.source === 'loading', refreshing: ty.refreshing, error: ty.error,
-      count: ty.typhoons.length, updatedAt: ty.updatedAt, now, staleMs: STALE_MS.typhoon,
-      stale: ty.stale, degraded: ty.degraded, demo: ty.source === 'sample', snapshot: ty.source === 'history',
-    }), { module: 'typhoon', error: ty.error, updatedAt: ty.updatedAt, now }),
-    quake: statusCopy(resolveDataStatus({
-      loading: eq.loading, refreshing: eq.refreshing, error: eq.error,
-      count: quakes.length, updatedAt: eq.updatedAt, now, staleMs: STALE_MS.quake,
-      stale: eq.stale, degraded: eq.degraded,
-    }), { module: 'quake', error: eq.error, updatedAt: eq.updatedAt, now }),
-    flight: statusCopy(resolveDataStatus({
-      loading: fl.loading, refreshing: fl.refreshing, error: fl.error,
-      count: fl.flights.length, updatedAt: fl.updatedAt, now, staleMs: STALE_MS.flight,
-      stale: fl.stale, degraded: fl.degraded,
-    }), { module: 'flight', error: fl.error, updatedAt: fl.updatedAt, now }),
-    satellite: satStatus,
-    ship: statusCopy(resolveDataStatus({
-      connecting: ship.mode === 'connecting', refreshing: ship.refreshing, error: ship.error,
+  const statuses = useMemo(() => {
+    const shipConnecting = ship.mode === 'connecting'
+    const shipSt = statusCopy(resolveDataStatus({
+      connecting: shipConnecting, refreshing: ship.refreshing, error: ship.error,
       count: ship.ships.length, updatedAt: ship.updatedAt, now, staleMs: STALE_MS.ship,
       stale: ship.stale, degraded: ship.degraded, demo: ship.mode === 'demo',
-    }), { module: 'ship', error: ship.error, updatedAt: ship.updatedAt, now }),
-  }), [
+    }), {
+      module: 'ship',
+      // 船舶 error 已是完整中文句子：演示时只作为 detail，避免二次包裹
+      error: ship.mode === 'demo' ? null : ship.error,
+      detail: ship.mode === 'demo' ? ship.error : null,
+      updatedAt: ship.updatedAt, now,
+    })
+    return {
+      // ty/quake/flight 的 error 统一先本地化：StateBlock 与顶栏不再出现英文/代码原文
+      typhoon: statusCopy(resolveDataStatus({
+        loading: ty.source === 'loading', refreshing: ty.refreshing, error: ty.error,
+        count: ty.typhoons.length, updatedAt: ty.updatedAt, now, staleMs: STALE_MS.typhoon,
+        stale: ty.stale, degraded: ty.degraded, demo: ty.source === 'sample', snapshot: ty.source === 'history',
+      }), { module: 'typhoon', error: ty.error ? errorReason(ty.error) : null, updatedAt: ty.updatedAt, now }),
+      quake: statusCopy(resolveDataStatus({
+        loading: eq.loading, refreshing: eq.refreshing, error: eq.error,
+        // 计数用未过滤的原始总数：筛选后为空不代表数据源为空
+        count: eq.quakes.length, updatedAt: eq.updatedAt, now, staleMs: STALE_MS.quake,
+        stale: eq.stale, degraded: eq.degraded,
+      }), { module: 'quake', error: eq.error ? errorReason(eq.error) : null, updatedAt: eq.updatedAt, now }),
+      flight: statusCopy(resolveDataStatus({
+        // 从未成功拉取过（无数据 / 无时间戳 / 无错误）也按首次加载，不冒充「暂无数据」
+        loading: fl.loading || (!fl.updatedAt && !fl.error && !fl.flights.length),
+        refreshing: fl.refreshing, error: fl.error,
+        count: fl.flights.length, updatedAt: fl.updatedAt, now, staleMs: STALE_MS.flight,
+        stale: fl.stale, degraded: fl.degraded,
+      }), { module: 'flight', error: fl.error ? errorReason(fl.error) : null, updatedAt: fl.updatedAt, now }),
+      satellite: satStatus,
+      ship: {
+        ...shipSt,
+        // 重连中（尚无错误）即使手里还有旧船，也不能在顶栏亮绿色脉冲点或说「更新于」冒充实时
+        ...(shipConnecting && !ship.error && (shipSt.tone === 'live' || shipSt.code === 'loading')
+          ? {
+              tone: shipSt.tone === 'live' ? 'muted' : shipSt.tone,
+              badgeTone: shipSt.tone === 'live' ? 'muted' : shipSt.badgeTone,
+              headline: COPY.ship.loading,
+            }
+          : null),
+        connecting: shipConnecting,
+      },
+    }
+  }, [
     now,
     ty.source, ty.error, ty.typhoons.length, ty.updatedAt, ty.refreshing, ty.stale, ty.degraded,
-    eq.loading, eq.error, eq.updatedAt, eq.refreshing, eq.stale, eq.degraded, quakes.length,
+    eq.loading, eq.error, eq.updatedAt, eq.refreshing, eq.stale, eq.degraded, eq.quakes,
     fl.loading, fl.error, fl.updatedAt, fl.refreshing, fl.stale, fl.degraded, fl.flights.length,
     satStatus,
     ship.mode, ship.error, ship.updatedAt, ship.refreshing, ship.stale, ship.degraded, ship.ships.length,
   ])
 
   const status = statuses[mode]
+  // 窄屏顶栏的短状态：与面板徽标同源（不只是颜色点），完整文案由 title / aria-label 承担
+  const compactStatus = compactStatusText(status, mode)
 
   // 状态跃迁播报（同一模块内比较，切换模块不误报）
   const lastCodeRef = useRef({})
@@ -337,7 +364,7 @@ export default function App() {
       setShipBbox(shipViewport(map))
       // MapLibre 自带英文 aria-label / title，改成中文并说明键盘用法
       const canvas = map.getCanvas?.()
-      canvas?.setAttribute('aria-label', '交互式地图：方向键平移，加号与减号缩放；地图上的目标也可在左侧列表中选择')
+      canvas?.setAttribute('aria-label', '交互式地图：方向键平移，加号与减号缩放；地图上的目标也可以在数据面板列表中选择')
       const container = map.getContainer?.()
       const zoomIn = container?.querySelector('.maplibregl-ctrl-zoom-in')
       const zoomOut = container?.querySelector('.maplibregl-ctrl-zoom-out')
@@ -855,7 +882,7 @@ export default function App() {
     />
   ) : mode === 'quake' ? (
     <QuakePanel
-      quakes={quakes} params={quakeParams} setParams={setQuakeParams}
+      quakes={quakes} total={eq.quakes.length} params={quakeParams} setParams={setQuakeParams}
       selected={selectedQuake} onSelect={onSelectQuake} onClear={onClearQuake}
       loading={eq.loading} error={eq.error} now={now} updatedAt={eq.updatedAt}
       status={statuses.quake}
@@ -915,6 +942,8 @@ export default function App() {
           <span className="brand-text">
             <span className="brand-name">{SITE.name}</span>
             <span className="brand-sub">{SITE.tagline}</span>
+            {/* 极窄屏隐藏品牌文字后，H1 仍要有可访问名称（其它宽度不参与读屏） */}
+            <span className="gp-sr-only brand-mobile-name">{SITE.name}</span>
           </span>
         </h1>
         <nav className="tabs" role="tablist" aria-label="数据模块" aria-orientation="horizontal">
@@ -925,13 +954,14 @@ export default function App() {
               type="button"
               role="tab"
               id={`gp-tab-${m.id}`}
+              aria-label={m.label}
               aria-selected={mode === m.id}
               aria-controls="gp-tabpanel"
               tabIndex={mode === m.id ? 0 : -1}
               className={mode === m.id ? 'tab active gp-focusable' : 'tab gp-focusable'}
               onClick={() => selectModule(m.id)}
               onKeyDown={(e) => onTabKeyDown(e, i)}
-            >{m.icon} {m.label}</button>
+            ><span className="tab-icon" aria-hidden="true">{m.icon}</span> {m.label}</button>
           ))}
         </nav>
         <div className="header-right">
@@ -953,7 +983,9 @@ export default function App() {
           <span className="status">
             {/* 绿色脉冲点只在"实时"时出现，避免把旧数据/演示数据暗示成实时 */}
             {status.tone === 'live' && <span className="pulse-dot" aria-hidden="true" />}
-            <span className={`updated${staleish ? ' is-stale' : ''}`}>{status.headline}</span>
+            <span className={`updated${staleish ? ' is-stale' : ''}`} title={status.headline}>{status.headline}</span>
+            {/* 窄屏不再只剩颜色点：可见短状态 + 完整文案（title / aria-label） */}
+            <span className="status-compact" title={status.headline} aria-label={status.headline}>{compactStatus}</span>
           </span>
           <button
             type="button"
@@ -1030,7 +1062,12 @@ export default function App() {
         <div id="gp-tabpanel" role="tabpanel" aria-labelledby={`gp-tab-${mode}`} tabIndex={-1}>
           {panel}
         </div>
-        <Legend mode={mode} colorBy={quakeParams.colorBy} />
+        <Legend
+          mode={mode}
+          colorBy={quakeParams.colorBy}
+          heatmap={quakeParams.heatmap}
+          shipColorBy={shipColorBy}
+        />
         <LiveRegion text={announce} />
       </main>
       {helpGuide && (

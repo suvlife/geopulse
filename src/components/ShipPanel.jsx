@@ -6,16 +6,29 @@ import SearchField from './ui/SearchField.jsx'
 import SegmentedControl from './ui/SegmentedControl.jsx'
 import ToggleChip from './ui/ToggleChip.jsx'
 import {
-  STALE_MS, resolveDataStatus, statusCopy, resultCountCopy,
+  STALE_MS, resolveDataStatus, statusCopy, resultCountCopy, panelBadge,
 } from '../utils/interaction.js'
-import { COPY, badge } from '../copy.js'
+import { COPY } from '../copy.js'
 
 const LIST_LIMIT = 200
 
-function topCountries(ships, n = 8) {
+// 船舶的两种非实时来源在状态契约里都落在 warn 类：
+// 演示数据是船舶自己的叫法；连接中（尚无错误）即使状态码是 ready/loading 也说连接中。
+const SHIP_BADGE_WORDS = {
+  degraded: COPY.ship.badge.demo,
+  loading: COPY.ship.badge.connecting,
+}
+const SHIP_CONNECTING_WORDS = {
+  ...SHIP_BADGE_WORDS,
+  ready: COPY.ship.badge.connecting,
+  refreshing: COPY.ship.badge.connecting,
+}
+
+// 全部去重国籍计数（统计卡用全量，chips 只取前 8 个热门国家）
+function countryCounts(ships) {
   const c = {}
   for (const s of ships) c[s.country] = (c[s.country] || 0) + 1
-  return Object.entries(c).sort((a, b) => b[1] - a[1]).slice(0, n)
+  return Object.entries(c).sort((a, b) => b[1] - a[1])
 }
 
 export default function ShipPanel({
@@ -31,7 +44,11 @@ export default function ShipPanel({
   const stats = useMemo(() => {
     const byType = {}
     for (const s of ships) byType[s.type] = (byType[s.type] || 0) + 1
-    return { byType, total: ships.length, countries: topCountries(ships) }
+    const all = countryCounts(ships)
+    return {
+      byType, total: ships.length, countries: all.slice(0, 8), countryTotal: all.length,
+      countryCount: Object.fromEntries(all),
+    }
   }, [ships])
 
   const filtered = useMemo(() => {
@@ -52,24 +69,42 @@ export default function ShipPanel({
       staleMs: STALE_MS.ship,
       demo: mode === 'demo',
     }),
-    { module: 'ship', error, updatedAt },
+    // 船舶 error 已是完整中文句子：演示时只作为状态块 detail，避免二次包裹
+    { module: 'ship', error: mode === 'demo' ? null : error, detail: mode === 'demo' ? error : null, updatedAt },
   )
 
-  // 内容组:连接中且视野内还没有船时显示加载态;错误文案由 useShips 从 copy.js 生成
+  // 内容组:连接中且视野内还没有船时显示加载态;错误/降级只由 StateBlock 呈现
   const pending = mode === 'connecting' && !ships.length
   const hasFilter = Boolean(query.trim()) || visibleCountries.size > 0
     || Object.values(visibleTypes).some((v) => v === false)
-  const badgeText = mode === 'demo' ? COPY.ship.badge.demo : badge(COPY.ship.source, COPY.ship.badge[mode])
-  const panelStatus = {
-    ...st,
-    badge: badgeText,
-    badgeClass: mode === 'live' ? 'badge live' : 'badge demo',
-    badgeTone: mode === 'live' ? 'live' : mode === 'demo' ? 'demo' : 'muted',
+  const panelStatus = panelBadge(st, {
+    source: mode === 'demo' ? '' : COPY.ship.source,
+    words: mode === 'connecting' && !error ? SHIP_CONNECTING_WORDS : SHIP_BADGE_WORDS,
+  })
+  // 已选但跌出热门前 8 的国籍仍要出现在 chips 里，并按全量数据给出真实艘数（可为 0），始终可取消
+  const topNames = new Set(stats.countries.map(([c]) => c))
+  const extraCountries = [...visibleCountries]
+    .filter((c) => !topNames.has(c))
+    .map((c) => [c, stats.countryCount[c] || 0])
+  const toggleCountry = (country) => setVisibleCountries((s) => {
+    const n = new Set(s)
+    if (n.has(country)) n.delete(country); else n.add(country)
+    return n
+  })
+  const clearFilters = () => {
+    setQuery('')
+    setVisibleCountries(new Set())
+    setVisibleTypes({})
+    // 按钮随筛选清空而卸载：焦点回到稳定元素（搜索框），不要掉到文档起点
+    if (typeof requestAnimationFrame === 'function') {
+      requestAnimationFrame(() => document.getElementById('gp-search-ship')?.focus?.())
+    }
   }
 
   const rows = filtered.slice(0, LIST_LIMIT)
-  const countText = resultCountCopy({
+  const countText = pending ? COPY.common.placeholder : resultCountCopy({
     shown: filtered.length, total: stats.total, query: query.trim(), unit: '艘', limit: LIST_LIMIT,
+    filtered: hasFilter,
   })
   const listRef = useRef(null)
 
@@ -83,7 +118,8 @@ export default function ShipPanel({
   return (
     <PanelFrame
       mode="ship"
-      title="🚢 船舶追踪"
+      title="船舶追踪"
+      icon="🚢"
       source={source}
       status={panelStatus}
       open={open}
@@ -92,24 +128,21 @@ export default function ShipPanel({
       onEscape={clearSelection}
       revealKey={revealKey}
     >
-      {/* 演示模式下错误文案是降级说明,用提示样式 */}
-      {error && <div className={mode === 'demo' ? 'notice-tip' : 'error-tip'}>{error}</div>}
-
       <div className="stat-grid">
         <div className="stat-card">
           <div className="stat-value">{pending ? COPY.common.placeholder : stats.total}</div>
           <div className="stat-label">在视野船舶</div>
         </div>
         <div className="stat-card">
-          <div className="stat-value small">{stats.countries.length}</div>
+          <div className="stat-value small">{pending ? COPY.common.placeholder : stats.countryTotal}</div>
           <div className="stat-label">国籍</div>
         </div>
         <div className="stat-card">
-          <div className="stat-value small">{stats.byType.container || 0}</div>
+          <div className="stat-value small">{pending ? COPY.common.placeholder : stats.byType.container || 0}</div>
           <div className="stat-label">集装箱船</div>
         </div>
         <div className="stat-card">
-          <div className="stat-value small">{stats.byType.tanker || 0}</div>
+          <div className="stat-value small">{pending ? COPY.common.placeholder : stats.byType.tanker || 0}</div>
           <div className="stat-label">油轮</div>
         </div>
       </div>
@@ -147,16 +180,32 @@ export default function ShipPanel({
             className="agency-chip"
             active={visibleCountries.has(country)}
             label={`${country}（${count} 艘）`}
-            onClick={() => setVisibleCountries((s) => {
-              const n = new Set(s)
-              if (n.has(country)) n.delete(country); else n.add(country)
-              return n
-            })}
+            onClick={() => toggleCountry(country)}
+          >
+            {country} <span className="group-count">{count}</span>
+          </ToggleChip>
+        ))}
+        {extraCountries.map(([country, count]) => (
+          <ToggleChip
+            key={`selected-${country}`}
+            className="agency-chip"
+            active
+            label={`${country}（已选 · ${count} 艘）`}
+            onClick={() => toggleCountry(country)}
           >
             {country} <span className="group-count">{count}</span>
           </ToggleChip>
         ))}
       </div>
+      {hasFilter && (
+        <div className="control-row">
+          <button
+            type="button"
+            className="gp-clear-filters gp-btn-reset gp-focusable"
+            onClick={clearFilters}
+          >清除全部筛选</button>
+        </div>
+      )}
 
       {mode === 'demo' && (
         <>

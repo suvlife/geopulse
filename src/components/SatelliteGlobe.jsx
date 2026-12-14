@@ -206,6 +206,8 @@ export default function SatelliteGlobe({
   return (
     <canvas
       ref={canvasRef}
+      role="img"
+      aria-label="交互式 3D 地球：可拖拽旋转、滚轮缩放，点击卫星查看档案"
       style={{ position: 'absolute', inset: 0, width: '100%', height: '100%' }}
     />
   )

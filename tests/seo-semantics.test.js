@@ -296,8 +296,11 @@ describe('导航可抓取性', () => {
       expect(t).toMatch(/id=\{`gp-tab-\$\{m\.id\}`\}/)
       expect(t).toMatch(/aria-selected=\{mode === m\.id\}/)
       expect(t).toContain('aria-controls="gp-tabpanel"')
-      // 可访问名称来自按钮内容(图标 + 模块名),不是空按钮
-      expect(t).toMatch(/>\{m\.icon\} \{m\.label\}<\/button>/)
+      // R2-07：可访问名称来自纯中文 aria-label；emoji 图标是装饰元素（aria-hidden），
+      // 不再进入可访问名称，同时可见文本里仍保留模块名
+      expect(t).toMatch(/aria-label=\{m\.label\}/)
+      // 可见文本里仍必须有模块名（限定在按钮内容结构内，避免只靠 aria-label 通过）
+      expect(t).toMatch(/<span[^>]*aria-hidden="true"[^>]*>\{m\.icon\}<\/span>\s*\{m\.label\}\s*<\/button>/)
     }
     // 每个 tab 都要有落点:tabpanel 存在,且由当前选中的 tab 命名
     expect(appSrc).toContain('id="gp-tabpanel"')

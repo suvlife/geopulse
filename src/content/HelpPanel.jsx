@@ -22,7 +22,20 @@ function renderItem(text) {
 // 未知 guideId 回退到总览,保证任何入口都不会渲染出空白面板。
 export default function HelpPanel({ guideId, onClose }) {
   const panelRef = useRef(null)
+  const openerRef = useRef(null)
+  const closingRef = useRef(false)
   const guide = guideById(guideId) || GUIDES[0]
+
+  // 挂载时记住打开抽屉的触发元素；卸载/关闭时把焦点还回去（独立挂载生命周期，
+  // 不受 onClose 身份变化影响，也不会在每次指南切换时误还焦点）
+  useEffect(() => {
+    if (typeof document !== 'undefined') openerRef.current = document.activeElement
+    return () => {
+      closingRef.current = true
+      const opener = openerRef.current
+      if (opener && typeof opener.focus === 'function') opener.focus()
+    }
+  }, [])
 
   // 打开或切换指南时,把焦点和滚动位置移到面板顶部:
   // 键盘和读屏用户从标题开始读,不会停留在上一篇的底部
@@ -33,14 +46,55 @@ export default function HelpPanel({ guideId, onClose }) {
     el.focus()
   }, [guide.id])
 
+  // Escape 关闭；Tab / Shift+Tab 在抽屉内循环（模态对话框焦点不能跑到背后的页面）
   useEffect(() => {
-    const onKey = (e) => { if (e.key === 'Escape') onClose() }
+    const onKey = (e) => {
+      if (e.key === 'Escape') { onClose(); return }
+      if (e.key !== 'Tab') return
+      const panel = panelRef.current
+      if (!panel) return
+      const nodes = [...panel.querySelectorAll(
+        'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+      )]
+      if (!nodes.length) return
+      const first = nodes[0]
+      const last = nodes[nodes.length - 1]
+      const active = document.activeElement
+      if (!panel.contains(active)) { e.preventDefault(); panel.focus(); return }
+      if (e.shiftKey) {
+        if (active === first || active === panel) { e.preventDefault(); last.focus() }
+      } else if (active === last) {
+        e.preventDefault()
+        first.focus()
+      }
+    }
+    // 真实模态：焦点一旦落到背景（指针/脚本/读屏），立即拉回抽屉；卸载归还触发元素时跳过
+    const onFocusIn = (e) => {
+      const panel = panelRef.current
+      if (closingRef.current || !panel || panel.contains(e.target)) return
+      panel.focus()
+    }
     window.addEventListener('keydown', onKey)
-    return () => window.removeEventListener('keydown', onKey)
+    document.addEventListener('focusin', onFocusIn)
+    return () => {
+      window.removeEventListener('keydown', onKey)
+      document.removeEventListener('focusin', onFocusIn)
+    }
   }, [onClose])
 
   return (
-    <aside id="help-panel" className="help-panel" ref={panelRef} tabIndex={-1} aria-labelledby="help-title">
+    <>
+      {/* 透明遮罩拦截抽屉外指针交互，使背景在模态期间不可点击/可聚焦；阻止 mousedown 默认行为以免焦点掉到 body */}
+      <div className="help-scrim" aria-hidden="true" onMouseDown={(e) => e.preventDefault()} />
+      <aside
+      id="help-panel"
+      className="help-panel"
+      ref={panelRef}
+      tabIndex={-1}
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="help-title"
+    >
       <div className="help-head">
         <h2 id="help-title" className="help-title">{guide.title}</h2>
         <button type="button" className="help-close" onClick={onClose} aria-label="关闭使用指南">
@@ -111,6 +165,7 @@ export default function HelpPanel({ guideId, onClose }) {
           })}
         </ul>
       </section>
-    </aside>
+      </aside>
+    </>
   )
 }

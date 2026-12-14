@@ -1,15 +1,6 @@
 import { CompositeLayer } from '@deck.gl/core'
 import { ScatterplotLayer } from '@deck.gl/layers'
-import { magColor, depthColor, magRadius } from '../utils/scales.js'
-
-const HEAT_COLORS = [
-  [8, 48, 107, 0],
-  [33, 113, 181, 90],
-  [66, 190, 190, 140],
-  [255, 216, 74, 180],
-  [255, 128, 60, 220],
-  [231, 60, 60, 255],
-]
+import { magColor, depthColor, magRadius, HEAT_COLORS } from '../utils/scales.js'
 
 // ── 热力图按需加载 ───────────────────────────────────────────────
 // @deck.gl/aggregation-layers(HeatmapLayer)只在 quakeParams.heatmap=true 时用得到,

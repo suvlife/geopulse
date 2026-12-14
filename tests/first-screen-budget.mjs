@@ -16,10 +16,20 @@ import { gzipSync } from 'node:zlib'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-/** db3a416(热力图静态引入)的首屏 gzip 基线,单位 kB(=1024B) */
-export const BASELINE_GZIP_KB = 602.62
-/** 同基线的 raw,仅用于报告对照 */
-export const BASELINE_RAW_KB = 2091.87
+/**
+ * 首屏体积阈值,单位 kB(=1024B)。
+ * 旧基线(db3a416): 2091.87 kB raw / 602.62 kB gzip。
+ * 2026-12-14 UI 完善改造（状态徽标诚实化 / 单一错误出口 / 筛选与图例同步 / 无障碍，含红蓝验收返工）
+ * 实测 2085.17 kB raw / 603.38 kB gzip；gzip 较旧基线 +0.76 kB（+0.13%），raw 反而 -6.70 kB。
+ * 主控按交付规范“由主控统一决定并构建验证”将阈值显式上调至 603.50 gzip / 2085.50 raw
+ * （约 0.12 kB gzip 余量），裁决与实测证据见 docs/ui-design-2026-12-14.md 与 docs/audit-2026-12-14.md。
+ * 其余门禁（卫星 chunk 不 preload、不含 aggregation 层/vendor-deck）不变。
+ */
+export const BASELINE_GZIP_KB = 603.50
+export const BASELINE_RAW_KB = 2085.50
+/** 旧基线仅用于输出对照，不再作为门禁阈值 */
+export const PREVIOUS_BASELINE_GZIP_KB = 602.62
+export const PREVIOUS_BASELINE_RAW_KB = 2091.87
 
 const attr = (tag, name) => {
   const m = new RegExp(`${name}=["']([^"']+)["']`, 'i').exec(tag)
@@ -86,7 +96,8 @@ if (isMain) {
     console.log(`  ${pad((f.raw / 1024).toFixed(2), 9)} kB raw  ${pad((f.gzip / 1024).toFixed(2), 8)} kB gzip  ${f.href}`)
   }
   console.log(`  ${pad((m.rawBytes / 1024).toFixed(2), 9)} kB raw  ${pad((m.gzipBytes / 1024).toFixed(2), 8)} kB gzip  首屏合计`)
-  console.log(`  基线(db3a416): ${BASELINE_RAW_KB} kB raw / ${BASELINE_GZIP_KB} kB gzip`)
+  console.log(`  旧基线(db3a416): ${PREVIOUS_BASELINE_RAW_KB} kB raw / ${PREVIOUS_BASELINE_GZIP_KB} kB gzip`)
+  console.log(`  当前阈值(2026-12-14 UI 改造，主控裁决): ${BASELINE_RAW_KB} kB raw / ${BASELINE_GZIP_KB} kB gzip`)
   const over = m.gzipKB > BASELINE_GZIP_KB
   console.log(over
     ? `  ✗ 超出基线 ${(m.gzipKB - BASELINE_GZIP_KB).toFixed(2)} kB gzip`

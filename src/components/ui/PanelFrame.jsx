@@ -19,6 +19,7 @@ const REVEAL_GUARD_MS = 6000
 export default function PanelFrame({
   mode,
   title,
+  icon = null,
   status = null,
   source = null,
   open = true,
@@ -47,11 +48,29 @@ export default function PanelFrame({
   const isStale = status?.code === 'stale-error' || status?.code === 'stale-delay'
     || status?.code === 'snapshot' || status?.code === 'snapshot-updating'
   const isDegraded = status?.code === 'degraded'
+  // 徽标已带来源（如 "USGS · 实时"）时不再另起一行重复来源
+  const badgeText = typeof status?.badge === 'string' ? status.badge : ''
+  const sourceText = typeof source === 'string' ? source : ''
+  const showSource = !!sourceText && !badgeText.includes(sourceText)
+  // 挂载时的 revealKey 基线：首次进入 / 切换模块不因历史选中令牌自动滚动
+  const mountRevealRef = useRef(revealKey)
+  // 是否已经发生过一次"明确的选中"；发生过之后，收起→展开仍要重新把详情滚进视野
+  const hasRevealedRef = useRef(false)
+
+  // 首次挂载 / 切换模块：面板从顶部开始阅读（不把详情区自动滚进视野）
+  useEffect(() => {
+    const section = sectionRef.current
+    if (section) section.scrollTop = 0
+  }, [mode])
 
   // 选中后详情必须可见：面板展开后把详情区滚进面板的可视范围。
   // 只在「选中动作」时触发（revealKey 变化），回放推进 / 轮询刷新不打扰用户。
   useEffect(() => {
     if (revealKey == null || !open) return
+    // 挂载基线内的 revealKey 不是新的选中动作：保持 scrollTop = 0，不自动滚
+    if (revealKey === mountRevealRef.current && !hasRevealedRef.current) return
+    mountRevealRef.current = revealKey
+    hasRevealedRef.current = true
     const section = sectionRef.current
     const body = bodyRef.current
     if (!section || !body) return
@@ -62,8 +81,13 @@ export default function PanelFrame({
       const box = section.getBoundingClientRect?.()
       const rect = detail.getBoundingClientRect?.()
       if (!box || !rect || !(rect.height > 0)) return
-      if (rect.top >= box.top + GAP && rect.bottom <= box.bottom - GAP) return
-      section.scrollTop += rect.top - box.top - GAP
+      // 窄屏标题行吸顶时会盖住面板顶部，可视上边界要再让出标题实际高度
+      const head = section.querySelector?.('.gp-panel-head')
+      const sticky = typeof window !== 'undefined' && window.matchMedia?.('(max-width: 860px)').matches
+      const headH = sticky ? (head?.getBoundingClientRect?.().height || 0) : 0
+      const top = box.top + headH + GAP
+      if (rect.top >= top && rect.bottom <= box.bottom - GAP) return
+      section.scrollTop += rect.top - top
     }
     reveal()
 
@@ -129,9 +153,12 @@ export default function PanelFrame({
       {/* 移动端抽屉把手：纯装饰，不占流（收起态的固定高度与可点区域都不变） */}
       <span className="gp-sheet-handle" aria-hidden="true" />
       <div className="panel-title gp-panel-head">
-        <h2 className="gp-panel-heading" id={titleId} tabIndex={-1}>{title}</h2>
+        <h2 className="gp-panel-heading" id={titleId} tabIndex={-1}>
+          {icon && <span className="gp-panel-icon" aria-hidden="true">{icon} </span>}
+          {title}
+        </h2>
         {status?.badge && <span className={status.badgeClass}>{status.badge}</span>}
-        {source && <span className="gp-source section-sub">{source}</span>}
+        {showSource && <span className="gp-source section-sub">{source}</span>}
         {onToggle && (
           <button
             type="button"

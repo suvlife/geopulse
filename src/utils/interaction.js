@@ -2,6 +2,7 @@
 // 约定：hooks 旧字段（loading / error / updatedAt / source）保持兼容，
 // 架构专家新增的 refreshing / stale / degraded / snapshot 字段按"有则优先"消费。
 import { fmtTime } from './geo.js'
+import { COPY, badge } from '../copy.js'
 // 降级名单的唯一事实来源在架构侧(tleLoader):UI 不得自行维护一份,
 // 否则新增原因码时两边会漂移,出现"loader 说不降级、UI 说降级"或反之。
 import { DEGRADING_REASONS as TLE_DEGRADING_REASONS } from '../hooks/tleLoader.js'
@@ -111,6 +112,65 @@ const BADGE_CLASS = {
   warn: 'badge demo gp-badge-warn',
   error: 'badge demo gp-badge-error',
   muted: 'badge gp-badge-muted',
+}
+
+// ── 面板徽标：状态码 → 徽标词（五个面板共用，禁止各面板按自有字段自拼） ──────
+// 铁律：只有 ready / refreshing 允许「实时」；未识别的状态码一律按「非实时」兜底。
+export const PANEL_WORD = {
+  [STATUS.READY]: COPY.quake.badge.live,
+  [STATUS.REFRESHING]: COPY.quake.badge.live,
+  [STATUS.LOADING]: COPY.quake.badge.loading,
+  [STATUS.ERROR]: COPY.quake.badge.failed,
+  [STATUS.EMPTY]: COPY.quake.badge.empty,
+  [STATUS.STALE_ERROR]: COPY.quake.badge.nonlive,
+  [STATUS.STALE_DELAY]: COPY.quake.badge.nonlive,
+  [STATUS.DEGRADED]: COPY.quake.badge.nonlive,
+  [STATUS.SNAPSHOT]: COPY.quake.badge.nonlive,
+  [STATUS.SNAPSHOT_UPDATING]: COPY.quake.badge.nonlive,
+}
+
+/** 状态码 → 徽标里的「状态」词；words 可覆盖个别码（如船舶连接中、演示数据）。 */
+export function panelWord(status, words = null) {
+  return words?.[status?.code] || PANEL_WORD[status?.code] || COPY.quake.badge.nonlive
+}
+
+/**
+ * 面板徽标 = 来源 · 状态词。徽标色/形状只由状态码派生：
+ * live 类只在「实时」时出现；未知码按非实时兜底，绝不继承可疑的旧 badgeClass。
+ */
+export function panelBadge(status, { source = '', words = null } = {}) {
+  const code = status?.code
+  const word = panelWord(status, words)
+  const isLive = (code === STATUS.READY || code === STATUS.REFRESHING)
+    && word === COPY.quake.badge.live
+  const codeTone = TONES[code] || 'warn'
+  const tone = isLive ? 'live' : codeTone === 'live' ? 'muted' : codeTone
+  return {
+    ...(status || {}),
+    badge: badge(source, word),
+    badgeClass: isLive ? BADGE_CLASS.live : BADGE_CLASS[tone] || BADGE_CLASS.warn,
+    badgeTone: tone,
+  }
+}
+
+// 窄屏顶栏的紧凑状态词：同一套状态语义，只是去掉来源并挑更短的说法。
+const COMPACT_WORD = {
+  typhoon: {
+    [STATUS.DEGRADED]: COPY.typhoon.badge.demo,
+    [STATUS.SNAPSHOT]: COPY.typhoon.badge.history,
+  },
+  ship: { [STATUS.DEGRADED]: COPY.ship.badge.demo },
+}
+
+export function compactStatusText(status, mode = '') {
+  const code = status?.code
+  if (!code) return ''
+  // 船舶重连中（尚无错误）不能说「实时」；状态码仍是 ready/loading 时改说「连接中…」
+  if (mode === 'ship' && status.connecting
+    && (code === STATUS.READY || code === STATUS.REFRESHING || code === STATUS.LOADING)) {
+    return COPY.ship.badge.connecting
+  }
+  return COMPACT_WORD[mode]?.[code] || PANEL_WORD[code] || COPY.quake.badge.nonlive
 }
 
 const timeText = (t) => (Number.isFinite(t) ? fmtTime(t) : null)
@@ -308,8 +368,10 @@ export function shouldAnimatePulse(reduced, animPaused) {
 }
 
 /** 列表计数文案：总数 / 筛选数 / 截断提示（列表只渲染前 N 条，必须如实告知） */
-export function resultCountCopy({ shown = 0, total = 0, query = '', unit = '条', limit = 0 } = {}) {
-  const parts = [query ? `筛选出 ${shown} ${unit}` : `共 ${total} ${unit}`]
+// filtered=true 用于非关键词筛选（如地震最小震级）：同时给出筛选数与原始总数。
+export function resultCountCopy({ shown = 0, total = 0, query = '', unit = '条', limit = 0, filtered = false } = {}) {
+  const parts = [query || filtered ? `筛选出 ${shown} ${unit}` : `共 ${total} ${unit}`]
+  if (filtered) parts.push(`共 ${total} ${unit}`)
   if (limit && shown > limit) parts.push(`仅显示前 ${limit} ${unit}`)
   return parts.join('，')
 }
@@ -443,10 +505,15 @@ export function describeTleReasons(input = {}) {
 
   const err = i.refreshError ?? i.tleRefreshError
   if (err) {
-    const suffix = `（${String(err)}）`
+    // 已知稳定原因码在详情里翻译成中文且只出现一次；未知原文（如 HTTP 502）保留一次便于排障
+    const known = TLE_REASON_COPY[err]
     const hit = items.find((it) => it.code === 'refresh-failed')
-    if (hit) hit.text = `${hit.text}${suffix}`
-    else items.push({ code: 'refresh-failed', text: `${TLE_REASON_COPY['refresh-failed']}${suffix}` })
+    if (hit) { if (!known) hit.text = `${hit.text}（${String(err)}）` }
+    else if (known) {
+      if (!items.some((it) => it.code === err)) items.push({ code: 'refresh-failed', text: known })
+    } else {
+      items.push({ code: 'refresh-failed', text: `${TLE_REASON_COPY['refresh-failed']}（${String(err)}）` })
+    }
   }
 
   return { items, unknown, lines: items.map((it) => it.text) }
@@ -538,7 +605,8 @@ export function tleStatusCopy(input = {}) {
 
   const when = timeText(updatedAt)
   const ageText = tleAge != null ? fmtAgeZh(tleAge) : null
-  const errText = error ? `：${error}` : refreshError ? `：${refreshError}` : ''
+  // 后台刷新失败的具体原因由详情列表统一给出（一次），标题只摘要“更新失败”，避免中英文重复
+  const errText = error ? `：${error}` : refreshError ? '：后台更新失败' : ''
   const live = code === STATUS.READY || code === STATUS.REFRESHING
   // 实时口径内的细节说明:如实告诉用户"这是 N 小时前的快照",后台失败时再补一句来源备注
   const liveDetail = hasSourceIssue

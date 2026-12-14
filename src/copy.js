@@ -10,7 +10,7 @@
 //   4. 错误与降级文案统一句式:{问题}：{原因}，{下一步}。
 
 // 数据状态徽标词汇表(闭集)
-export const BADGE_STATES = ['实时', '加载中…', '连接中…', '加载失败', '演示数据', '已停编', '非实时', '已过期']
+export const BADGE_STATES = ['实时', '加载中…', '连接中…', '加载失败', '演示数据', '已停编', '非实时', '已过期', '暂无数据']
 
 // 徽标 = 来源 · 状态;来源未知时只显示状态
 export const badge = (source, state) => (source ? `${source} · ${state}` : state)
@@ -44,7 +44,7 @@ export const COPY = {
   typhoon: {
     title: '台风追踪',
     source: '',
-    badge: { loading: '加载中…', live: '实时', history: '已停编', demo: '演示数据' },
+    badge: { loading: '加载中…', live: '实时', failed: '加载失败', history: '已停编', demo: '演示数据', empty: '暂无数据', nonlive: '非实时' },
     loading: '正在加载台风数据…',
     empty: { list: '暂无台风数据', impacts: '预报路径暂不影响重点城市' },
     error: fail('台风数据', RETRY),
@@ -57,7 +57,7 @@ export const COPY = {
   quake: {
     title: '地震监测',
     source: 'USGS',
-    badge: { loading: '加载中…', live: '实时', failed: '加载失败' },
+    badge: { loading: '加载中…', live: '实时', failed: '加载失败', empty: '暂无数据', nonlive: '非实时' },
     loading: '正在加载地震数据…',
     empty: { list: '暂无地震数据', noMatch: '没有符合筛选条件的地震' },
     error: fail('地震数据', RETRY),
@@ -69,7 +69,7 @@ export const COPY = {
   flight: {
     title: '航班追踪',
     source: 'ADS-B',
-    badge: { loading: '加载中…', live: '实时', failed: '加载失败' },
+    badge: { loading: '加载中…', live: '实时', failed: '加载失败', empty: '暂无数据', nonlive: '非实时' },
     loading: '正在加载航班数据…',
     empty: { list: '当前区域暂无航班数据', noMatch: '没有匹配的航班' },
     error: fail('航班数据', RETRY),
@@ -90,7 +90,7 @@ export const COPY = {
   satellite: {
     title: '卫星追踪',
     source: 'CelesTrak',
-    badge: { loading: '加载中…', live: '实时', failed: '加载失败', stale: '非实时', expired: '已过期' },
+    badge: { loading: '加载中…', live: '实时', failed: '加载失败', stale: '非实时', expired: '已过期', empty: '暂无数据', nonlive: '非实时' },
     loading: '正在加载卫星数据…',
     empty: { list: '暂无卫星数据', noMatch: '没有匹配的卫星' },
     error: fail('卫星星历（TLE）', MANUAL_RETRY),
@@ -105,7 +105,7 @@ export const COPY = {
   ship: {
     title: '船舶追踪',
     source: 'aisstream',
-    badge: { connecting: '连接中…', live: '实时', demo: '演示数据' },
+    badge: { connecting: '连接中…', live: '实时', failed: '加载失败', demo: '演示数据', empty: '暂无数据', nonlive: '非实时' },
     loading: '正在连接 AIS 实时流…',
     empty: { list: '暂无船舶数据', noMatch: '没有匹配的船舶' },
     error: {
@@ -117,7 +117,11 @@ export const COPY = {
       demo: (reason) => `AIS 实时流不可用：${reason}，当前显示演示数据。可点击右上角 ⟳ 重新连接。`,
       reasons: { retries: '连续多次重连失败', unsupported: '浏览器不支持 WebSocket' },
     },
-    sourceNote: { live: 'aisstream.io 实时（经 Worker）', demo: '演示数据（基于真实航道模拟）' },
+    sourceNote: {
+      live: 'aisstream.io 实时（经 Worker）',
+      demo: '演示数据（基于真实航道模拟）',
+      connecting: '正在连接 AIS 实时流（经 Worker）',
+    },
     footnote: (source) => `数据源：${source} · 实时流经 Worker 单例代理 aisstream（Key 存服务端），连续重连失败时自动回退到演示数据 · 国籍按 MMSI MID 识别 · 点击船舶查看完整档案`,
   },
 }

@@ -1,7 +1,7 @@
 import { useState } from 'react'
-import { TY_CATS, AGENCY_COLORS, AGENCY_NAMES } from '../utils/scales.js'
+import { TY_CATS, AGENCY_COLORS, AGENCY_NAMES, HEAT_COLORS } from '../utils/scales.js'
 import { GROUP_COLORS, GROUP_LABELS } from '../layers/satelliteGroups.js'
-import { SHIP_TYPE_COLORS, SHIP_TYPE_LABELS } from '../data/shipData.js'
+import { SHIP_TYPE_COLORS, SHIP_TYPE_LABELS, SHIP_SPEED_STOPS, shipSpeedColor } from '../data/shipData.js'
 import './ui/gp-ui.css'
 
 const MAG_ITEMS = [
@@ -18,6 +18,15 @@ const ALT_ITEMS = [
 ]
 
 const SAT_ITEMS = Object.entries(GROUP_LABELS).map(([key, label]) => [label, GROUP_COLORS[key]])
+
+// 热力图密度色阶：与 quakeLayers 的 HeatmapLayer 共用 HEAT_COLORS（去掉 alpha 后作图例色块）
+const HEAT_LABELS = ['稀疏', '较疏', '适中', '较密', '密集']
+const HEAT_ITEMS = HEAT_LABELS.map((label, i) => [label, HEAT_COLORS[i + 1].slice(0, 3)])
+// 航速色阶：与 shipLayers 的 colorFn 共用 SHIP_SPEED_STOPS / shipSpeedColor
+const SPEED_ITEMS = SHIP_SPEED_STOPS.map((knots, i) => [
+  i === SHIP_SPEED_STOPS.length - 1 ? `${knots}+ 节` : `${knots} 节`,
+  shipSpeedColor(knots),
+])
 
 const LEGEND_BODY_ID = 'gp-legend-body'
 
@@ -36,7 +45,9 @@ function LegendItems({ items, swatch }) {
   )
 }
 
-export default function Legend({ mode, colorBy }) {
+export default function Legend({ mode, colorBy, heatmap = false, shipColorBy = null }) {
+  // shipColorBy 由 App 单独传入；直接渲染 Legend 时也可复用 colorBy（船舶测试/文档）
+  const shipMode = shipColorBy || (mode === 'ship' ? colorBy : null) || 'type'
   // 手机上默认折叠,桌面默认展开
   const [open, setOpen] = useState(() => (typeof window === 'undefined' ? true : window.innerWidth > 860))
 
@@ -50,9 +61,15 @@ export default function Legend({ mode, colorBy }) {
   let note = '实线 = 已观测路径 · 虚线 = 预报 · 黄/橙/红圈 = 7/10/12 级风圈'
 
   if (mode === 'quake') {
-    title = colorBy === 'depth' ? '震源深度' : '震级'
-    groups = [{ items: colorBy === 'depth' ? DEPTH_ITEMS : MAG_ITEMS }]
-    note = '圆圈大小 = 震级 · 扩散圈 = 24h 内 M4.5+'
+    if (heatmap) {
+      title = '地震热力'
+      groups = [{ items: HEAT_ITEMS }]
+      note = '颜色越暖表示震中越密集（按震级加权）· 热力图模式下不显示扩散圈'
+    } else {
+      title = colorBy === 'depth' ? '震源深度' : '震级'
+      groups = [{ items: colorBy === 'depth' ? DEPTH_ITEMS : MAG_ITEMS }]
+      note = '圆圈大小 = 震级 · 扩散圈 = 24h 内 M4.5+'
+    }
   } else if (mode === 'flight') {
     title = '飞行高度'
     groups = [{ items: ALT_ITEMS }]
@@ -60,11 +77,22 @@ export default function Legend({ mode, colorBy }) {
   } else if (mode === 'satellite') {
     title = '卫星类型'
     groups = [{ items: SAT_ITEMS }]
-    note = '3D 地球可拖拽/缩放/旋转 · 点大小~轨道高度'
+    note = '颜色/大小按星座分组 · 3D 地球可拖拽/缩放/旋转 · 点击卫星查看档案'
   } else if (mode === 'ship') {
-    title = '船型'
-    groups = [{ items: Object.entries(SHIP_TYPE_LABELS).map(([k, l]) => [l, SHIP_TYPE_COLORS[k]]) }]
-    note = '船头朝向 = 航向 · ⚓ 黄色圆点 = 港口 · 点击船查看档案'
+    if (shipMode === 'country') {
+      // 国籍按名称哈希着色，没有固定色块可列：只说明编码规则
+      title = '国籍着色'
+      groups = []
+      note = '同一国家同色（按国家名称哈希配色）· 船头朝向 = 航向 · 点击船查看档案'
+    } else if (shipMode === 'speed') {
+      title = '航速（节）'
+      groups = [{ items: SPEED_ITEMS }]
+      note = '船头朝向 = 航向 · ⚓ 黄色圆点 = 港口 · 点击船查看档案'
+    } else {
+      title = '船型'
+      groups = [{ items: Object.entries(SHIP_TYPE_LABELS).map(([k, l]) => [l, SHIP_TYPE_COLORS[k]]) }]
+      note = '船头朝向 = 航向 · ⚓ 黄色圆点 = 港口 · 点击船查看档案'
+    }
   }
 
   return (
