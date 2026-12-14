@@ -3,6 +3,48 @@ const R = 6371 // 地球半径 km
 const rad = (d) => (d * Math.PI) / 180
 const deg = (r) => (r * 180) / Math.PI
 
+// ── 跨 ±180° 经线的公共工具(A-29)────────────────────────────────────
+// 经度归一化到 [-180, 180)
+export function normalizeLongitude(lon) {
+  const x = Number(lon)
+  if (!Number.isFinite(x)) return x
+  return ((x + 180) % 360 + 360) % 360 - 180
+}
+
+// from → to 的最短经度差(弧度制下等价于 wrapLongitude)
+export function shortestLonDelta(from, to) {
+  const a = Number(from)
+  const b = Number(to)
+  if (!Number.isFinite(a) || !Number.isFinite(b)) return NaN
+  return normalizeLongitude(b - a)
+}
+
+// 保持路径连续:把当前经度平移到离上一个点最近的一侧。
+// prev 为 null 时返回归一化后的经度。
+export function unwrapLongitude(prev, lon) {
+  const x = Number(lon)
+  if (!Number.isFinite(x)) return x
+  if (prev == null || !Number.isFinite(Number(prev))) return normalizeLongitude(x)
+  return Number(prev) + shortestLonDelta(Number(prev), x)
+}
+
+// 一组 [lon, lat] 的连续经度范围:起点归一化后逐点展开,跨日界线不会得到 358° 跨度。
+// 返回 { lons: 连续化后的经度数组, min, max }。
+export function continuousLonRange(points = []) {
+  const lons = []
+  let prev = null
+  for (const p of points) {
+    if (!Array.isArray(p)) continue
+    const lon = Number(p[0])
+    if (!Number.isFinite(lon)) continue
+    const next = unwrapLongitude(prev, lon)
+    prev = next
+    lons.push(next)
+  }
+  if (!lons.length) return { lons, min: NaN, max: NaN }
+  return { lons, min: Math.min(...lons), max: Math.max(...lons) }
+}
+
 export function haversine([lon1, lat1], [lon2, lat2]) {
   const dLat = rad(lat2 - lat1)
   const dLon = rad(lon2 - lon1)
@@ -58,14 +100,17 @@ export function cityImpact(track, city, thresholdKm = 300) {
     const a = track[i - 1]
     const b = track[i]
     const k = Math.cos(rad((a.coord[1] + b.coord[1]) / 2))
-    const ax = a.coord[0] * k, ay = a.coord[1]
-    const bx = b.coord[0] * k, by = b.coord[1]
-    const px = city.coord[0] * k, py = city.coord[1]
+    // 用最短经度差做局部平面投影:179° → -179° 时不会误判成横跨 358° 的长线段
+    const ax = 0, ay = a.coord[1]
+    const dLon = shortestLonDelta(a.coord[0], b.coord[0])
+    const bx = dLon * k, by = b.coord[1]
+    const px = shortestLonDelta(a.coord[0], city.coord[0]) * k, py = city.coord[1]
     const dx = bx - ax, dy = by - ay
     const len2 = dx * dx + dy * dy
     const t = len2 ? Math.max(0, Math.min(1, ((px - ax) * dx + (py - ay) * dy) / len2)) : 0
-    const p = [a.coord[0] + (b.coord[0] - a.coord[0]) * t, a.coord[1] + (b.coord[1] - a.coord[1]) * t]
-    const d = haversine(p, city.coord)
+    const pLon = normalizeLongitude(a.coord[0] + dLon * t)
+    const pLat = a.coord[1] + (b.coord[1] - a.coord[1]) * t
+    const d = haversine([pLon, pLat], city.coord)
     if (!best || d < best.dist) {
       best = { dist: d, time: a.time + (b.time - a.time) * t, point: a }
     }

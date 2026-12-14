@@ -15,18 +15,20 @@ import { buildTyphoonLayers, typhoonPulseLayers } from './layers/typhoonLayers.j
 import { buildFlightLayers, flightPulseLayers } from './layers/flightLayers.js'
 import { buildShipLayers } from './layers/shipLayers.js'
 import { FOCUS_FLY_MS, FOCUS_PAN_MS, planMapFocus } from './layers/selectFocus.js'
-import QuakePanel from './components/QuakePanel.jsx'
 import TyphoonPanel from './components/TyphoonPanel.jsx'
-import FlightPanel from './components/FlightPanel.jsx'
-import ShipPanel from './components/ShipPanel.jsx'
+// 非默认模块的面板按需加载:首屏只保留默认的台风面板,其余四个各自成 chunk,
+// 既不给首屏体积门禁增加负担,也保持切换模块时的真实面板语义。
+const QuakePanel = lazy(() => import('./components/QuakePanel.jsx'))
+const FlightPanel = lazy(() => import('./components/FlightPanel.jsx'))
+const ShipPanel = lazy(() => import('./components/ShipPanel.jsx'))
+const SatellitePanel = lazy(() => import('./components/SatellitePanel.jsx'))
 // 懒加载包装:deck.gl GlobeView + @deck.gl/geo-layers 只有卫星模式用得到,
 // 放进独立 chunk 后首屏不再为它付解析/执行成本(props 原样透传)。
 import SatelliteGlobe from './components/SatelliteGlobeLazy.jsx'
-import SatellitePanel from './components/SatellitePanel.jsx'
 import Legend from './components/Legend.jsx'
 import LiveRegion from './components/ui/LiveRegion.jsx'
 import MapControls from './components/ui/MapControls.jsx'
-import { usePrefersReducedMotion } from './components/ui/hooks.js'
+import { usePrefersReducedMotion, useHeatmapLayerState } from './components/ui/hooks.js'
 // 使用指南面板与它依赖的指南正文 / 数据源登记表只在点「数据来源 / 使用指南」后才需要,
 // 懒加载成独立 chunk:首屏不为它们付解析与执行成本(首屏体积门禁会拦静态引入)。
 const HelpPanel = lazy(() => import('./content/HelpPanel.jsx'))
@@ -34,14 +36,16 @@ import { SITE } from './content/site.js'
 import { MODULES } from './content/modules.js'
 import { guideHref, guideIdForModule, moduleHref, parseHash } from './content/routes.js'
 import { COPY, errorReason } from './copy.js'
-import { fmtTime } from './utils/geo.js'
+import { fmtTime, continuousLonRange } from './utils/geo.js'
 import { AGENCY_NAMES, TY_CATS } from './utils/scales.js'
+import { SHIP_TYPE_LABELS } from './data/shipData.js'
 import { BASEMAPS, getBasemap, loadBasemapPref, saveBasemapPref, pickFastestBasemap } from './utils/basemaps.js'
 import {
   modeIndex, STALE_MS, resolveDataStatus, statusCopy, shouldAnnounce,
   describeSelection, rovingIndex, flyDuration, shouldAnimatePulse,
   tleStatusCopy, computeViewportInsets, applyControlOffset,
   announceFor, reconcileSelection, compactStatusText,
+  flightSourceText, typhoonOriginText,
 } from './utils/interaction.js'
 
 // deck.gl tooltip 支持 html 字符串,第三方字段必须先转义,防注入
@@ -58,10 +62,19 @@ const MODES = [
   { id: 'ship', label: '船舶', icon: '🚢' },
 ]
 
-function modeFromHash() {
+// 初始/变更路由统一走 parseHash：#/module/<id> 首帧直接就是正确模块，
+// 不先渲染台风再在 effect 里纠正(A-15)；legacy #typhoon 等继续兼容。
+function legacyModeFromHash() {
   if (typeof window === 'undefined') return null
   const id = window.location.hash.slice(1)
   return MODES.some((m) => m.id === id) ? id : null
+}
+
+function modeFromHash() {
+  if (typeof window === 'undefined') return null
+  const route = parseHash(window.location.hash)
+  if (route?.kind === 'module') return route.to
+  return legacyModeFromHash()
 }
 
 // 地图视野 → AIS 视野 bbox [w,s,e,n];全球视野返回 null(不过滤)
@@ -80,6 +93,12 @@ function getTooltip({ object }) {
     padding: '8px 10px', borderRadius: '8px', border: '1px solid rgba(255,255,255,0.12)',
     maxWidth: '260px',
   }
+  if (object.kind === 'port') {
+    return {
+      html: `<b>⚓ ${esc(object.fullName || object.name)}</b><br/><span style="opacity:0.7">港口锚点</span>`,
+      style,
+    }
+  }
   if (object.place != null) {
     return {
       html: `<b>M${object.mag.toFixed(1)}</b> ${esc(object.place)}<br/>
@@ -93,6 +112,15 @@ function getTooltip({ object }) {
     return {
       html: `${head}<b>${esc(cat)}</b><br/>${fmtTime(object.time)}<br/>
         风速 ${object.wind} m/s${object.pressure ? ` · 气压 ${object.pressure} hPa` : ''}`,
+      style,
+    }
+  }
+  if (object.mmsi != null && object.coord) {
+    const typeLabel = SHIP_TYPE_LABELS[object.type] || '未知船型'
+    return {
+      html: `<b>${esc(object.name)}</b> · ${esc(typeLabel)}<br/>
+        ${esc(object.country || '船旗未知')}${object.speedKnots != null ? ` · ${Number(object.speedKnots).toFixed(1)} 节` : ''}<br/>
+        <span style="opacity:0.7">点击查看 MMSI、目的港与档案</span>`,
       style,
     }
   }
@@ -158,8 +186,17 @@ export default function App() {
       if (route?.kind === 'module') {
         setMode(route.to)
         setHelpGuide(null)
-      } else {
-        setHelpGuide(route ? route.to : null)
+        return
+      }
+      if (route?.kind === 'guide') {
+        setHelpGuide(route.to)
+        return
+      }
+      // legacy #typhoon 等仍可切换模块;未知片段(其他页内锚点)不打断当前模式
+      const legacy = legacyModeFromHash()
+      if (legacy) {
+        setMode(legacy)
+        setHelpGuide(null)
       }
     }
     applyHash()
@@ -181,9 +218,11 @@ export default function App() {
 
   const closeGuide = () => {
     setHelpGuide(null)
-    // 清掉 hash,避免刷新后指南再次弹出;replaceState 不会触发 hashchange
-    if (window.location.hash) {
-      window.history.replaceState(null, '', window.location.pathname + window.location.search)
+    // 关闭指南恢复当前模块的模块 hash，而不是清空 hash(A-14)：
+    // 刷新/分享后仍回到同一模块，不会退回默认台风。replaceState 不触发 hashchange。
+    const href = moduleHref(mode)
+    if (window.location.hash !== href) {
+      window.history.replaceState(null, '', `${window.location.pathname}${window.location.search}${href}`)
     }
   }
 
@@ -191,10 +230,14 @@ export default function App() {
   const [basemapId, setBasemapId] = useState(() => loadBasemapPref() || 'tencent-dark')
   const [mapReady, setMapReady] = useState(false)
   const appliedBasemapRef = useRef(basemapId)
+  // 当前地图视野(zoom + bbox):港口标签按视口裁剪/低缩放只留主要港口(A-24)
+  const [mapView, setMapView] = useState(null)
 
   // ── 地震状态 ──
   const [quakeParams, setQuakeParams] = useState({ range: 'day', minMag: 0, colorBy: 'mag', heatmap: false })
-  const eq = useEarthquakes(quakeParams.range)
+  // A-36:只有地震模块激活时才轮询
+  const eq = useEarthquakes(quakeParams.range, mode === 'quake')
+  const heatmapState = useHeatmapLayerState()
   const [selectedQuake, setSelectedQuake] = useState(null)
   const quakes = useMemo(
     () => eq.quakes.filter((q) => q.mag >= quakeParams.minMag),
@@ -202,7 +245,8 @@ export default function App() {
   )
 
   // ── 台风状态 ──
-  const ty = useTyphoons()
+  // A-36:非活动模块不轮询;切回台风模块时按需刷新
+  const ty = useTyphoons(mode === 'typhoon')
   const [activeId, setActiveId] = useState(null)
   const typhoon = useMemo(
     () => ty.typhoons.find((t) => t.id === activeId) || ty.typhoons[0] || null,
@@ -225,6 +269,8 @@ export default function App() {
   const [selectedFlight, setSelectedFlight] = useState(null)
   const [flightInfo, setFlightInfo] = useState(null) // { route, photo }
   const [flightInfoLoading, setFlightInfoLoading] = useState(false)
+  // 详情异步请求令牌:选中变化/取消/目标消失后,迟到的航线照片不得回填到新详情
+  const flightInfoSeqRef = useRef(0)
 
   // ── 卫星状态 ──
   const sat = useSatellites(mode === 'satellite')
@@ -271,11 +317,15 @@ export default function App() {
     meta: sat.tleMeta,
     dropped: sat.tleDropped,
     refreshError: sat.tleRefreshError,
+    // Worker 响应头契约(A-38):X-Cache 回源/陈旧副本、Retry-After 进入状态说明
+    workerCache: sat.tleWorkerCache,
+    workerStaleAgeMs: sat.tleWorkerStaleAgeMs,
+    retryAfterS: sat.tleRetryAfterS,
   }), [
     now, sat.satellites.length, sat.updatedAt, sat.tleAge, sat.loading, sat.refreshing, sat.error,
     sat.tleStatus, sat.tleSource, sat.stale, sat.degraded, sat.tleWarn, sat.tleExpired,
     sat.clockSkewMs, sat.tleDegradedReasons, sat.tleSourceNotes, sat.tleMeta, sat.tleDropped,
-    sat.tleRefreshError,
+    sat.tleRefreshError, sat.tleWorkerCache, sat.tleWorkerStaleAgeMs, sat.tleRetryAfterS,
   ])
 
   const statuses = useMemo(() => {
@@ -337,6 +387,11 @@ export default function App() {
   const status = statuses[mode]
   // 窄屏顶栏的短状态：与面板徽标同源（不只是颜色点），完整文案由 title / aria-label 承担
   const compactStatus = compactStatusText(status, mode)
+  // 航班来源行带 Worker 缓存/陈旧副本标记;台风来源行带主源/上一年度回退标记
+  const flightSource = flightSourceText(fl.source, {
+    cache: fl.cache, stale: fl.stale, staleAgeMs: fl.staleAgeMs,
+  })
+  const typhoonOrigin = typhoonOriginText(ty.origin)
 
   // 状态跃迁播报（同一模块内比较，切换模块不误报）
   const lastCodeRef = useRef({})
@@ -362,6 +417,12 @@ export default function App() {
     map.on('load', () => {
       setMapReady(true)
       setShipBbox(shipViewport(map))
+      const b = map.getBounds()
+      setMapView({
+        zoom: map.getZoom(),
+        width: map.getCanvas?.()?.clientWidth || null,
+        bounds: [b.getWest(), b.getSouth(), b.getEast(), b.getNorth()],
+      })
       // MapLibre 自带英文 aria-label / title，改成中文并说明键盘用法
       const canvas = map.getCanvas?.()
       canvas?.setAttribute('aria-label', '交互式地图：方向键平移，加号与减号缩放；地图上的目标也可以在数据面板列表中选择')
@@ -376,6 +437,12 @@ export default function App() {
     // 地图移动后更新航班查询中心(防抖)
     let moveTimer
     map.on('moveend', () => {
+      const mb = map.getBounds()
+      setMapView({
+        zoom: map.getZoom(),
+        width: map.getCanvas?.()?.clientWidth || null,
+        bounds: [mb.getWest(), mb.getSouth(), mb.getEast(), mb.getNorth()],
+      })
       clearTimeout(moveTimer)
       moveTimer = setTimeout(() => {
         const c = map.getCenter()
@@ -414,15 +481,8 @@ export default function App() {
     map.setStyle(getBasemap(basemapId).style)
   }, [basemapId])
 
-  // 导航是锚点链接,模式跟随地址栏片段:可直达、刷新保留、支持浏览器前进/后退
-  useEffect(() => {
-    const onHashChange = () => {
-      const id = modeFromHash()
-      if (id) setMode(id) // 未知片段(其他页内锚点)不打断当前模式
-    }
-    window.addEventListener('hashchange', onHashChange)
-    return () => window.removeEventListener('hashchange', onHashChange)
-  }, [])
+  // 导航是锚点链接,模式跟随地址栏片段:可直达、刷新保留、支持浏览器前进/后退。
+  // hashchange 监听统一在上面 applyHash 里(模块 / 指南 / legacy 三态一次处理)。
 
   // 倒计时/相对时间时钟
   useEffect(() => {
@@ -469,8 +529,25 @@ export default function App() {
   const syncMapViewport = useCallback(() => {
     const map = mapRef.current
     const next = measureInsets()
+    // 窗口缩放会改变地图宽度:同步给港口标签的“窄屏短名”判定(A-24)
+    if (map) {
+      const b = map.getBounds()
+      setMapView({
+        zoom: map.getZoom(),
+        width: map.getCanvas?.()?.clientWidth || null,
+        bounds: [b.getWest(), b.getSouth(), b.getEast(), b.getNorth()],
+      })
+    }
     const ctrl = map?.getContainer?.()?.querySelector?.('.maplibregl-ctrl-bottom-right')
     applyControlOffset(ctrl, next)
+    // 署名条实际高度驱动图例底边(A-26):375/390 下完整署名可能换成 2~3 行,
+    // 固定 48px 会把法律署名盖住。测不到时退回 CSS 的 48px 兜底。
+    const attrib = map?.getContainer?.()?.querySelector?.('.maplibregl-ctrl-attrib')
+    const attribRect = attrib?.getBoundingClientRect?.()
+    const root = appRef.current
+    if (root?.style && attribRect && Number.isFinite(attribRect.height) && attribRect.height > 0) {
+      root.style.setProperty('--gp-attrib-h', `${Math.ceil(attribRect.height)}px`)
+    }
     map?.resize?.()
     return next
   }, [measureInsets])
@@ -549,18 +626,63 @@ export default function App() {
     const onResize = () => { syncMapViewport() }
     window.addEventListener('resize', onResize)
     let ro = null
+    let mo = null
+    const observed = new Set()
+    const observeEl = (el) => {
+      if (!ro || !el || observed.has(el)) return
+      observed.add(el)
+      ro.observe(el)
+    }
     if (typeof ResizeObserver !== 'undefined') {
       ro = new ResizeObserver(() => { syncMapViewport() })
-      const headerEl = root.querySelector('.header')
-      const panelEl = root.querySelector('.panel')
-      if (headerEl) ro.observe(headerEl)
-      if (panelEl) ro.observe(panelEl)
+      // 署名条/右下控件栈的实际高度变化(换行、字号档位)也驱动图例避让(A-26)
+      observeEl(root.querySelector('.header'))
+      observeEl(root.querySelector('.panel'))
+      observeEl(root.querySelector('.maplibregl-ctrl-bottom-right'))
+      // 懒加载面板 chunk 到达后才会出现真正的 .panel:观察 tabpanel 的直接子节点,
+      // 面板一挂载就重新绑定 ResizeObserver 并重测,避免只观察到 Suspense 占位。
+      const tabpanel = root.querySelector('#gp-tabpanel')
+      if (tabpanel && typeof MutationObserver !== 'undefined') {
+        mo = new MutationObserver(() => {
+          observeEl(root.querySelector('.panel'))
+          syncMapViewport()
+        })
+        mo.observe(tabpanel, { childList: true })
+      }
     }
     return () => {
       window.removeEventListener('resize', onResize)
+      mo?.disconnect()
       ro?.disconnect()
     }
   }, [mode, panelOpen, mapReady, syncMapViewport])
+
+  // 台风路径适配视野(A-29):经度用连续化工具,179° → -179° 不会得到 358° 视野。
+  // 独立成回调,供“模式切换/复位视野”和“台风数据到达”两处复用。
+  const fitTyphoonBounds = useCallback((t) => {
+    const map = mapRef.current
+    if (!map || !t) return
+    const pts = [...t.track.map((p) => p.coord), ...Object.values(t.forecasts).flat().map((p) => p.coord)]
+    if (!pts.length) return
+    const lats = pts.map((p) => p[1]).filter(Number.isFinite)
+    const { min: minLon, max: maxLon } = continuousLonRange(pts)
+    if (!lats.length || !Number.isFinite(minLon) || !Number.isFinite(maxLon)) return
+    // padding 一律来自实测（顶栏真实高度 + 面板真实占位），不再写死 70 / 50% 视口
+    const insets = insetsRef.current || measureInsets() || computeViewportInsets({})
+    map.fitBounds(
+      [[minLon, Math.min(...lats)], [maxLon, Math.max(...lats)]],
+      {
+        padding: { top: insets.top, bottom: insets.bottom, left: insets.left, right: insets.right },
+        // 选中居中时 flyTo 已经把同一份 padding 写进了 transform；fitBounds 默认会把
+        // 「选项 padding」与「transform 已有 padding」相加（移动端抽屉高度翻倍后直接
+        // 超出画布 → cameraForBounds 返回 undefined → 复位视野/模式切换静默失效）。
+        // absolutePadding 让它只按实测内边距计算。
+        absolutePadding: true,
+        duration: flyDuration(1200, reduceMotionRef.current),
+        maxZoom: 6,
+      }
+    )
+  }, [measureInsets])
 
   // 模块默认镜头（模式切换与"复位视野"共用；force=true 时强制回到默认视角）
   const flyToMode = useCallback((targetMode, { force = false } = {}) => {
@@ -589,33 +711,26 @@ export default function App() {
         map.flyTo({ center: flightCenterRef.current, zoom: 5, duration: dur(1000) })
       }
     } else {
-      const t = typhoonRef.current
-      if (!t) return
-      const pts = [...t.track.map((p) => p.coord), ...Object.values(t.forecasts).flat().map((p) => p.coord)]
-      if (!pts.length) return
-      const lons = pts.map((p) => p[0]), lats = pts.map((p) => p[1])
-      // padding 一律来自实测（顶栏真实高度 + 面板真实占位），不再写死 70 / 50% 视口
-      const insets = insetsRef.current || measureInsets() || computeViewportInsets({})
-      map.fitBounds(
-        [[Math.min(...lons), Math.min(...lats)], [Math.max(...lons), Math.max(...lats)]],
-        {
-          padding: { top: insets.top, bottom: insets.bottom, left: insets.left, right: insets.right },
-          // 选中居中时 flyTo 已经把同一份 padding 写进了 transform；fitBounds 默认会把
-          // 「选项 padding」与「transform 已有 padding」相加（移动端抽屉高度翻倍后直接
-          // 超出画布 → cameraForBounds 返回 undefined → 复位视野/模式切换静默失效）。
-          // absolutePadding 让它只按实测内边距计算。
-          absolutePadding: true,
-          duration: dur(1200),
-          maxZoom: 6,
-        }
-      )
+      fitTyphoonBounds(typhoonRef.current)
     }
-  }, [measureInsets])
+  }, [measureInsets, fitTyphoonBounds])
 
-  // 模式切换 → 镜头
+  // 模式切换 → 镜头（只依赖 mode:A-04）
   useEffect(() => {
     flyToMode(mode)
-  }, [mode, typhoon?.id, flyToMode])
+  }, [mode])
+
+  // 台风数据到达 / 活动台风切换 → 适配视野。
+  // 只在台风模块内、且台风 id 真正变化时执行:其他模块的地图操作不会被异步台风数据打断。
+  // ref 在任何模块下都记录最新 id,保证“切回台风时由 mode effect 负责、这里不重复动画”。
+  const prevTyphoonIdRef = useRef(null)
+  useEffect(() => {
+    const id = typhoon?.id ?? null
+    const prev = prevTyphoonIdRef.current
+    prevTyphoonIdRef.current = id
+    if (mode !== 'typhoon' || !typhoon || id === prev) return
+    fitTyphoonBounds(typhoon)
+  }, [mode, typhoon?.id, fitTyphoonBounds])
 
   const onResetView = useCallback(() => { flyToMode(mode, { force: true }) }, [mode, flyToMode])
 
@@ -662,17 +777,19 @@ export default function App() {
     setSelectedFlight(f.hex)
     setFlightInfo(null)
     setFlightInfoLoading(true)
+    const seq = ++flightInfoSeqRef.current
     ensurePanelOpen()
     bumpReveal()
     setAnnounce(`${describeSelection('flight', f)}，已居中`)
     fl.loadServerTrail(f.hex)
     fl.loadFlightInfo(f.hex, f.callsign)
-      .then((info) => { if (info) setFlightInfo(info) })
-      .finally(() => setFlightInfoLoading(false))
+      .then((info) => { if (info && seq === flightInfoSeqRef.current) setFlightInfo(info) })
+      .finally(() => { if (seq === flightInfoSeqRef.current) setFlightInfoLoading(false) })
     requestMapFocus({ mode: 'flight', coord: f.coord })
   }, [fl.loadServerTrail, fl.loadFlightInfo, ensurePanelOpen, bumpReveal, requestMapFocus])
 
   const onClearFlight = useCallback(() => {
+    flightInfoSeqRef.current++
     setSelectedFlight(null)
     setFlightInfo(null)
     setFlightInfoLoading(false)
@@ -712,6 +829,47 @@ export default function App() {
     if (r.cleared) setAnnounce('已取消选中卫星：更新后的星历数据中不再包含该目标')
   }, [sat.satellites, sat.getOrbitPath, selectedSat])
 
+  // A-16 统一对账:地震 / 航班 / 船舶 / 台风都按稳定 id 在最新集合里解析选中项,
+  // 目标真正消失时清空并播报(不静默),数据刷新后不再保留旧对象引用。
+  useEffect(() => {
+    if (!selectedQuake) return
+    // exists:false:列表即完整集合,目标不在列表里就是真的消失了(默认 true 只用于卫星星历探针)
+    const r = reconcileSelection(selectedQuake, eq.quakes, { exists: false, idOf: (q) => q?.id })
+    if (!r.changed) return
+    setSelectedQuake(r.next)
+    if (r.cleared) setAnnounce('已取消选中地震：更新后的数据中不再包含该记录')
+  }, [eq.quakes, selectedQuake])
+
+  useEffect(() => {
+    if (!selectedShip) return
+    const r = reconcileSelection(selectedShip, ship.ships, { exists: false, idOf: (s) => String(s?.mmsi ?? s?.id) })
+    if (!r.changed) return
+    setSelectedShip(r.next)
+    if (r.cleared) setAnnounce('已取消选中船舶：更新后的数据中不再包含该船舶')
+  }, [ship.ships, selectedShip])
+
+  useEffect(() => {
+    if (!selectedFlight) return
+    const exists = fl.flights.some((f) => f.hex === selectedFlight)
+    if (exists) return
+    flightInfoSeqRef.current++
+    setSelectedFlight(null)
+    setFlightInfo(null)
+    setFlightInfoLoading(false)
+    setAnnounce('已取消选中航班：更新后的数据中不再包含该航班')
+  }, [fl.flights, selectedFlight])
+
+  useEffect(() => {
+    if (!activeId) return
+    if (ty.typhoons.some((t) => t.id === activeId)) return
+    // 明确选中的台风消失:清空 activeId 并播报;若列表仍有其他台风,
+    // 派生值按默认规则回退到首个可用台风,播报里说明这一回退而不是静默切换。
+    setActiveId(null)
+    setAnnounce(ty.typhoons.length
+      ? '已取消选中台风：更新后的数据中不再包含该台风，已回退显示当前列表首个台风'
+      : '已取消选中台风：更新后的数据中不再包含该台风')
+  }, [ty.typhoons, activeId])
+
   const onSelectShip = useCallback((s) => {
     if (!s) return
     setSelectedShip(s)
@@ -741,6 +899,13 @@ export default function App() {
     requestMapFocus({ mode, coord: t.coord })
   }, [locateTarget, mode, requestMapFocus])
 
+  // skip link:聚焦主内容,不改写 location.hash(A-15)
+  const onSkipToMain = useCallback((e) => {
+    e.preventDefault?.()
+    if (typeof document === 'undefined') return
+    document.getElementById('gp-main')?.focus?.()
+  }, [])
+
   // 模拟速度同步
   useEffect(() => {
     ship.setSimSpeed(shipSimSpeed)
@@ -766,6 +931,8 @@ export default function App() {
       return buildShipLayers({
         ships: ship.ships, selected: selectedShip, colorBy: shipColorBy,
         visibleTypes, visibleCountries,
+        zoom: mapView?.zoom ?? null, bounds: mapView?.bounds ?? null,
+        compact: mapView?.width != null ? mapView.width <= 560 : undefined,
         onClick: (info) => info.object && onSelectShip(info.object),
       })
     }
@@ -773,13 +940,14 @@ export default function App() {
       typhoon, timeIdx: safeIdx, agencies,
       onClickPoint: onClickTrackPoint, onClickForecast: onClickForecastPoint,
     })
-  }, [mode, quakes, quakeParams.colorBy, quakeParams.heatmap, typhoon, safeIdx, agencies, onSelectQuake, onClickTrackPoint, onClickForecastPoint, fl.flights, fl.trails, fl.trailsVersion, selectedFlight, flightInfo, flightCenter, onSelectFlight, ship.ships, selectedShip, shipColorBy, visibleTypes, visibleCountries, onSelectShip])
+  }, [mode, quakes, quakeParams.colorBy, quakeParams.heatmap, typhoon, safeIdx, agencies, onSelectQuake, onClickTrackPoint, onClickForecastPoint, fl.flights, fl.trails, fl.trailsVersion, selectedFlight, flightInfo, flightCenter, onSelectFlight, ship.ships, selectedShip, shipColorBy, visibleTypes, visibleCountries, mapView, onSelectShip])
 
   // 脉冲动画源
   const pulseSource = useMemo(() => {
     if (mode === 'satellite') return null
     if (mode === 'quake') {
-      if (quakeParams.heatmap) return null
+      // 热力图加载失败时地图已回退散点,扩散脉冲随之恢复,与图例口径一致(A-40)
+      if (quakeParams.heatmap && heatmapState !== 'failed') return null
       const recent = quakes.filter((q) => now - q.time < 24 * 3.6e6 && q.mag >= 4.5)
       return recent.length ? { type: 'quake', data: recent } : null
     }
@@ -792,7 +960,7 @@ export default function App() {
     }
     const current = typhoon?.track[safeIdx]
     return current ? { type: 'typhoon', data: current } : null
-  }, [mode, quakes, quakeParams.heatmap, typhoon, safeIdx, now, fl.flights, selectedFlight, selectedShip])
+  }, [mode, quakes, quakeParams.heatmap, heatmapState, typhoon, safeIdx, now, fl.flights, selectedFlight, selectedShip])
 
   // rAF 动画循环：直接更新 overlay，不触发 React 渲染
   useEffect(() => {
@@ -895,7 +1063,7 @@ export default function App() {
     <FlightPanel
       flights={fl.flights} selected={selectedFlight} onSelect={onSelectFlight} onClear={onClearFlight}
       flightInfo={flightInfo} infoLoading={flightInfoLoading}
-      loading={fl.loading} error={fl.error} updatedAt={fl.updatedAt} source={fl.source} now={now}
+      loading={fl.loading} error={fl.error} updatedAt={fl.updatedAt} source={flightSource} now={now}
       status={statuses.flight}
       open={panelOpen}
       onToggle={togglePanel}
@@ -923,7 +1091,7 @@ export default function App() {
       timeIdx={safeIdx} setTimeIdx={setTimeIdx}
       playing={playing} setPlaying={setPlaying} speed={speed} setSpeed={setSpeed}
       agencies={agencies} setAgencies={setAgencies}
-      source={ty.source} error={ty.error} now={now} updatedAt={ty.updatedAt}
+      source={ty.source} origin={typhoonOrigin} error={ty.error} now={now} updatedAt={ty.updatedAt}
       status={statuses.typhoon}
       open={panelOpen}
       onToggle={togglePanel}
@@ -934,7 +1102,7 @@ export default function App() {
 
   return (
     <div ref={appRef} className="app" data-mode={mode} data-panel-open={panelOpen ? 'true' : 'false'}>
-      <a className="gp-skip-link" href="#gp-main">跳到主内容</a>
+      <a className="gp-skip-link" href="#gp-main" onClick={onSkipToMain}>跳到主内容</a>
 
       <header className="header">
         <h1 className="brand">
@@ -1060,12 +1228,21 @@ export default function App() {
           />
         )}
         <div id="gp-tabpanel" role="tabpanel" aria-labelledby={`gp-tab-${mode}`} tabIndex={-1}>
-          {panel}
+          {/* 非默认模块面板按需加载:chunk 到达前给出本地化加载态,不留空白 */}
+          <Suspense fallback={(
+            <div className="empty gp-empty" data-state="loading" role="status">
+              <span className="gp-empty-art" aria-hidden="true" />
+              {COPY.common.loading}
+            </div>
+          )}>
+            {panel}
+          </Suspense>
         </div>
         <Legend
           mode={mode}
           colorBy={quakeParams.colorBy}
           heatmap={quakeParams.heatmap}
+          heatmapState={heatmapState}
           shipColorBy={shipColorBy}
         />
         <LiveRegion text={announce} />

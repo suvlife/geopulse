@@ -3,6 +3,8 @@ import { twoline2satrec, propagate, gstime, eciToGeodetic, degreesLat, degreesLo
 import { TLE_POLICY, tleEpochMs, summarizeEpochs, isSevereFuture } from './tleStats.js'
 import { createTleLoader, shouldPoll, createLoadTracker } from './tleLoader.js'
 import { createTleRunFlow } from './tleRunFlow.js'
+import { readWorkerHeaders } from '../utils/responseHeaders.js'
+import { unwrapLongitude } from '../utils/geo.js'
 
 // 兼容既有导出(tests/satellites.test.js 依赖)
 export { tleEpochMs }
@@ -133,10 +135,11 @@ export function parseSatcat(text) {
 }
 
 // 带超时 + 外部取消信号的文本抓取
-async function fetchText(url, { timeoutMs = 60000, signal } = {}) {
+async function fetchText(url, { timeoutMs = 60000, signal, cache = null } = {}) {
   const timeout = AbortSignal.timeout(timeoutMs)
   const sig = signal && AbortSignal.any ? AbortSignal.any([signal, timeout]) : (signal || timeout)
-  const r = await fetch(url, { signal: sig })
+  // cache:'no-store' 只由强制刷新传入(A-07):浏览器不得用本地 HTTP 缓存吞掉 ⟳
+  const r = await fetch(url, cache ? { signal: sig, cache } : { signal: sig })
   if (!r.ok) {
     // Worker 用 JSON body 的 code 区分失败原因(UPSTREAM_TIMEOUT / UPSTREAM_DEDUP / ...),
     // 前端据此映射稳定原因码,而不是一律当成"worker-failed"
@@ -145,7 +148,8 @@ async function fetchText(url, { timeoutMs = 60000, signal } = {}) {
     const err = new Error(`${r.status}`)
     err.status = r.status
     err.code = code
-    err.retryAfter = r.headers?.get?.('Retry-After') ?? null
+    // Retry-After 统一解析为秒数:X-Stale-Age 等头的口径也由同一模块保证
+    err.retryAfterS = readWorkerHeaders(r.headers).retryAfterS
     throw err
   }
   return { text: await r.text(), status: r.status, headers: r.headers }
@@ -184,6 +188,7 @@ export function useSatellites(enabled) {
   const [tleRefreshError, setTleRefreshError] = useState(null)
   const [tleWorkerCache, setTleWorkerCache] = useState(null)
   const [tleWorkerStaleAgeMs, setTleWorkerStaleAgeMs] = useState(null)
+  const [tleRetryAfterS, setTleRetryAfterS] = useState(null)
   const [visibleGroups, setVisibleGroups] = useState({
     starlink: true, oneweb: true, stations: true, gps: true,
     beidou: true, glonass: true, galileo: true, iridium: true,
@@ -243,6 +248,7 @@ export function useSatellites(enabled) {
     setTleDropped(r.dropped)
     setTleWorkerCache(r.workerCache ?? null)
     setTleWorkerStaleAgeMs(r.workerStaleAgeMs ?? null)
+    setTleRetryAfterS(Number.isFinite(Number(r.retryAfterS)) ? Number(r.retryAfterS) : null)
     setError(null)
     setTleRefreshError(null)
     setProgress(1)
@@ -284,10 +290,12 @@ export function useSatellites(enabled) {
           onRefreshFailed: (r) => {
             // 稳定原因码,中文由 copy.js / TLE_REASON_COPY 翻译
             setTleRefreshError(r.error || 'refresh-failed')
+            setTleRetryAfterS(Number.isFinite(Number(r.retryAfterS)) ? Number(r.retryAfterS) : null)
           },
           onFatalError: (r) => {
             setError(r.error || 'tle-unavailable')
             setTleStatus('error')
+            setTleRetryAfterS(Number.isFinite(Number(r.retryAfterS)) ? Number(r.retryAfterS) : null)
           },
           settleProgress: () => {
             progressTimerRef.current = setTimeout(() => {
@@ -479,12 +487,8 @@ export function useSatellites(enabled) {
       const pv = propagate(rec.satrec, t)
       if (!pv || !pv.position) continue
       const geo = eciToGeodetic(pv.position, gstime(t))
-      let lon = degreesLong(geo.longitude)
-      // 经度连续化:消除 ±180° 跳变,否则 deck.gl 会画出横穿地球的直线
-      if (prevLon != null) {
-        while (lon - prevLon > 180) lon -= 360
-        while (lon - prevLon < -180) lon += 360
-      }
+      // 经度连续化(公共工具):消除 ±180° 跳变,否则 deck.gl 会画出横穿地球的直线
+      const lon = unwrapLongitude(prevLon, degreesLong(geo.longitude))
       prevLon = lon
       path.push([lon, degreesLat(geo.latitude), geo.height * 1000])
     }
@@ -511,8 +515,8 @@ export function useSatellites(enabled) {
     //   tleRefreshError 有数据时后台刷新失败的错误(不覆盖 error)
     refreshing, stale, degraded, clockSkewMs,
     tleStatus, tleSource, tleDegradedReasons, tleSourceNotes, tleMeta, tleDropped, tleRefreshError,
-    // Worker 响应头契约:X-Cache(HIT/MISS/STALE)与 stale 副本年龄(毫秒)
-    tleWorkerCache, tleWorkerStaleAgeMs,
+    // Worker 响应头契约:X-Cache(HIT/MISS/STALE)、stale 副本年龄(毫秒)与 Retry-After(秒)
+    tleWorkerCache, tleWorkerStaleAgeMs, tleRetryAfterS,
     visibleGroups, setVisibleGroups,
     speed, setTimeSpeed, resetTime,
     simTimeRef: simRef, positionsRef, frameRef,

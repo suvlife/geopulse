@@ -12,7 +12,28 @@ const POLL_MS = 120000
 // 该档最小震级(用于面板提示,避免用户以为 30 天没有小震)
 export const FEED_MIN_MAG = { day: 0, week: 0, month: 4.5 }
 
-export function useEarthquakes(range = 'day') {
+// GeoJSON → 前端地震记录(纯函数,便于契约测试)。
+// 非有限时间戳直接丢弃:它们既会破坏排序,也会让 timeAgo 输出“NaN 天前”(A-32)。
+export function normalizeQuakes(gj) {
+  return (gj?.features || [])
+    .filter((f) => f.properties?.mag != null && f.geometry?.coordinates?.length >= 2)
+    .map((f) => ({
+      id: f.id,
+      coord: [f.geometry.coordinates[0], f.geometry.coordinates[1]],
+      depth: f.geometry.coordinates[2] ?? 0,
+      mag: f.properties.mag,
+      place: f.properties.place || '未知位置',
+      time: f.properties.time,
+      url: f.properties.url,
+      // USGS tsunami 字段表示“震中位于海啸可能影响区”,不等于已发布海啸预警
+      tsunami: f.properties.tsunami === 1,
+    }))
+    .filter((q) => Number.isFinite(q.coord[0]) && Number.isFinite(q.coord[1]))
+    .filter((q) => Number.isFinite(q.time))
+    .sort((a, b) => b.time - a.time)
+}
+
+export function useEarthquakes(range = 'day', enabled = true) {
   const [state, setState] = useState({ quakes: [], loading: true, error: null, updatedAt: null })
   const seqRef = useRef(0)
   const ctrlRef = useRef(null)
@@ -31,21 +52,7 @@ export function useEarthquakes(range = 'day') {
       if (!res.ok) throw new Error(`USGS ${res.status}`)
       const gj = await res.json()
       if (seq !== seqRef.current) return
-      const quakes = (gj.features || [])
-        .filter((f) => f.properties?.mag != null && f.geometry?.coordinates?.length >= 2)
-        .map((f) => ({
-          id: f.id,
-          coord: [f.geometry.coordinates[0], f.geometry.coordinates[1]],
-          depth: f.geometry.coordinates[2] ?? 0,
-          mag: f.properties.mag,
-          place: f.properties.place || '未知位置',
-          time: f.properties.time,
-          url: f.properties.url,
-          // USGS tsunami 字段表示“震中位于海啸可能影响区”,不等于已发布海啸预警
-          tsunami: f.properties.tsunami === 1,
-        }))
-        .filter((q) => Number.isFinite(q.coord[0]) && Number.isFinite(q.coord[1]))
-        .sort((a, b) => b.time - a.time)
+      const quakes = normalizeQuakes(gj)
       const generated = Date.parse(gj.metadata?.generated)
       setState({
         quakes,
@@ -60,21 +67,27 @@ export function useEarthquakes(range = 'day') {
     }
   }, [range])
 
+  // A-36:非活动模块与后台标签页都暂停轮询;切回模块/回到前台时立即补一次。
+  // 页面隐藏时真正停掉定时器(不只是每次 tick 里判断),可见后重新建立。
   useEffect(() => {
-    setState((s) => ({ ...s, loading: true }))
-    load()
-    const t = setInterval(() => {
-      // 后台标签页不轮询,回到前台立即补一次
-      if (!document.hidden) load()
-    }, POLL_MS)
-    const onVisible = () => { if (!document.hidden) load() }
+    if (!enabled) return
+    let timer = null
+    const start = () => {
+      if (document.hidden) return
+      setState((s) => ({ ...s, loading: true }))
+      load()
+      if (!timer) timer = setInterval(() => { if (!document.hidden) load() }, POLL_MS)
+    }
+    const stop = () => { if (timer) { clearInterval(timer); timer = null } }
+    const onVisible = () => { if (document.hidden) stop(); else start() }
+    start()
     document.addEventListener('visibilitychange', onVisible)
     return () => {
-      clearInterval(t)
+      stop()
       document.removeEventListener('visibilitychange', onVisible)
       ctrlRef.current?.abort()
     }
-  }, [load])
+  }, [enabled, load])
 
   return { ...state, refresh: load }
 }

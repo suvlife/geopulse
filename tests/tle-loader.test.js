@@ -160,7 +160,7 @@ describe('tleLoader: 竞态 / 卸载 / 降级 / 轮询', () => {
     expect(r.degradedReasons).toContain('snapshot-stale')
   })
 
-  it('Worker 失败但本地可用:保留本地并给出降级原因', async () => {
+  it('Worker 失败但本地仍可用:保留本地并只记录来源备注（不降级，是否非实时由数据年龄决定）', async () => {
     const { loader } = makeLoader({
       '/data/active.tle': { text: catalog(NOW - 2 * DAY) },
       'https://api/tle': { error: '502 TimeoutError' },

@@ -5,6 +5,7 @@
 //   - 降级归因:区分"数据本身不新鲜/被隔离/时钟偏差"与"某个来源失败"
 //   - 元数据:可选、严格校验、与实际记录数交叉核对,不一致即丢弃
 import { TLE_POLICY, classifyTle, parseTleMeta } from './tleStats.js'
+import { readWorkerHeaders, NO_STORE } from '../utils/responseHeaders.js'
 
 // 轮询判定:页面隐藏时不轮询;距上次成功加载超过刷新窗口才轮询
 export function shouldPoll({ lastFetch, now, hidden, policy = TLE_POLICY }) {
@@ -55,31 +56,9 @@ const UPSTREAM_ERROR_NOTES = {
   UPSTREAM_DEDUP: 'worker-upstream-dedup',
 }
 
-const headerGet = (headers, name) => {
-  if (!headers) return null
-  if (typeof headers.get === 'function') return headers.get(name)
-  if (typeof headers === 'object') return headers[name] ?? headers[name.toLowerCase()] ?? null
-  return null
-}
-
-// 读取 Worker 响应头契约:X-Cache / X-Stale / X-Stale-Age / X-Upstream-Error
-function readWorkerSignals(res) {
-  const cacheRaw = headerGet(res?.headers, 'X-Cache')
-  const cache = cacheRaw ? String(cacheRaw).toUpperCase() : null
-  const stale = headerGet(res?.headers, 'X-Stale') === '1' || cache === 'STALE'
-  const ageRaw = headerGet(res?.headers, 'X-Stale-Age')
-  // 头缺失时必须保持 null(Number(null) 会变成 0,会被误读成"刚存下的 stale 副本")
-  const ageSec = ageRaw == null || ageRaw === '' ? NaN : Number(ageRaw)
-  const upstreamError = headerGet(res?.headers, 'X-Upstream-Error')
-  const upstreamName = headerGet(res?.headers, 'X-Upstream-Name')
-  return {
-    cache,
-    stale,
-    staleAgeMs: Number.isFinite(ageSec) ? ageSec * 1000 : null,
-    upstreamError: upstreamError ? String(upstreamError) : null,
-    upstreamName: upstreamName ? String(upstreamName).toLowerCase() : null,
-  }
-}
+// 读取 Worker 响应头契约：解析统一交给 utils/responseHeaders.js（A-38 单一来源），
+// 这里只保留 TLE 需要的字段名映射。
+const readWorkerSignals = (res) => readWorkerHeaders(res?.headers)
 
 const abortedResult = () => ({
   ok: false,
@@ -101,10 +80,11 @@ const abortedResult = () => ({
   sourceNotes: [],
   workerCache: null,
   workerStaleAgeMs: null,
+  retryAfterS: null,
   error: null,
 })
 
-const errorResult = (error, notes) => ({
+const errorResult = (error, notes, retryAfterS = null) => ({
   ok: false,
   aborted: false,
   fromCache: false,
@@ -124,6 +104,7 @@ const errorResult = (error, notes) => ({
   sourceNotes: notes,
   workerCache: null,
   workerStaleAgeMs: null,
+  retryAfterS,
   error,
 })
 
@@ -190,14 +171,23 @@ export function createTleLoader({
   let last = null
   let lastFetch = 0
   let runs = 0
+  // 上一次已解析的本地快照:force 时直接复用内存里的这份(不再发本地请求),
+  // 把网络请求留给 Worker(force 的真正目的),也避免每点一次 ⟳ 重复读一遍 9MB 文件。
+  let lastLocalSource = null
+  // 上一轮已交付的最佳来源(可能是 Worker)。刷新失败时不得退回比它更旧的本地快照。
+  let lastBestSource = null
 
   // Worker 失败退避:失败后的一段时间内不再自动重试(用户点 ⟳ 强制重试不受限)。
-  let backoff = { at: 0, fails: 0 }
+  let backoff = { at: 0, fails: 0, retryAfterS: null }
   try {
     const raw = storage?.get?.()
     const v = typeof raw === 'string' ? JSON.parse(raw) : raw
     if (v && Number.isFinite(v.at) && Number.isFinite(v.fails) && v.fails > 0) {
-      backoff = { at: v.at, fails: Math.floor(v.fails) }
+      backoff = {
+        at: v.at,
+        fails: Math.floor(v.fails),
+        retryAfterS: Number.isFinite(Number(v.retryAfterS)) ? Math.max(0, Number(v.retryAfterS)) : null,
+      }
     }
   } catch { /* 存储不可用(隐私模式/配额)时退回内存态 */ }
 
@@ -209,14 +199,19 @@ export function createTleLoader({
     policy.WORKER_BACKOFF_MAX_MS,
     policy.WORKER_BACKOFF_MS * 2 ** Math.max(0, fails - 1),
   )
+  // Retry-After 是上游/Worker 明确要求的最小等待时间;与指数退避取较大者。
+  const effectiveBackoffMs = () => Math.max(
+    backoff.fails > 0 ? backoffMs(backoff.fails) : 0,
+    Number.isFinite(Number(backoff.retryAfterS)) ? Number(backoff.retryAfterS) * 1000 : 0,
+  )
   const backoffActive = (force) => !force
     && backoff.fails > 0
-    && now() - backoff.at < backoffMs(backoff.fails)
+    && now() - backoff.at < effectiveBackoffMs()
 
   const stats = () => ({ runs, lastFetch })
 
-  async function fetchSource(url, timeoutMs) {
-    const res = await fetchText(url, { timeoutMs, signal: controller?.signal })
+  async function fetchSource(url, timeoutMs, cache = null) {
+    const res = await fetchText(url, { timeoutMs, signal: controller?.signal, cache })
     const text = typeof res === 'string' ? res : res.text
     const parsed = parse(text, { now: now(), policy })
     if (!parsed || parsed.recs.length < minRecords) {
@@ -232,7 +227,7 @@ export function createTleLoader({
 
   // 结果对象统一由这里构造:部分结果(本地快照先交付)与最终结果字段集合完全一致,
   // UI 无需猜测"这是不是半成品"。
-  const buildResult = ({ best, notes, reasons, meta = null, workerCache = null, workerStaleAgeMs = null, partial = false }) => {
+  const buildResult = ({ best, notes, reasons, meta = null, workerCache = null, workerStaleAgeMs = null, retryAfterS = null, partial = false }) => {
     const cls = best.cls
     const degradedReasons = [...cls.reasons, ...reasons]
     if (best.parsed.dropped?.length) degradedReasons.push('future-outliers-quarantined')
@@ -260,6 +255,7 @@ export function createTleLoader({
       sourceNotes: notes,
       workerCache,
       workerStaleAgeMs,
+      retryAfterS,
       error: null,
     }
   }
@@ -269,34 +265,61 @@ export function createTleLoader({
     controller = new AbortController()
     const notes = []
     const reasons = []
+    // Worker / 上游通过 Retry-After 给出的最小等待秒数;随结果上报给 UI 与退避逻辑
+    let retryAfterS = null
     const isAborted = () => disposed || controller.signal.aborted
 
     try {
-      // 1) 本地快照
+      // 1) 本地快照。force(手动 ⟳)复用上一轮已解析的本地数据(若有),
+      //    只把网络请求留给 Worker;首次 force 仍会读本地文件(no-store 绕开浏览器缓存)。
       let local = null
-      try {
-        local = evaluate(await fetchSource(urls.local, policy.LOCAL_TIMEOUT_MS))
-        if (!local.usable) {
+      // 只有“当前展示的仍是本地快照或本地比上次 Worker 结果更新”时才复用内存本地;
+      // 若当前已展示更新的一份 Worker 数据,force 仍要重新读本地(避免刷新失败后退回旧快照)。
+      const reuseLocal = force && lastLocalSource && (!last
+        || last.source === 'local'
+        || Number(last.referenceEpochMs) <= lastLocalSource.parsed.epochRef)
+      if (reuseLocal) {
+        // 重新按当前时间评估年龄/状态,复用同一份解析结果但不沿用旧 cls
+        local = evaluate(lastLocalSource)
+        lastLocalSource = local
+      } else {
+        try {
+          local = evaluate(await fetchSource(urls.local, policy.LOCAL_TIMEOUT_MS, force ? NO_STORE : null))
+          if (!local.usable) {
+            notes.push('local-unavailable')
+            // 记录数不足等更精确的原因一并上报(交互层的 TLE_REASON_COPY 已为其准备文案)
+            if (local.reason) notes.push(local.reason)
+          } else {
+            lastLocalSource = local
+          }
+        } catch {
+          if (isAborted()) return abortedResult()
           notes.push('local-unavailable')
-          // 记录数不足等更精确的原因一并上报(交互层的 TLE_REASON_COPY 已为其准备文案)
-          if (local.reason) notes.push(local.reason)
+          local = null
         }
-      } catch {
-        if (isAborted()) return abortedResult()
-        notes.push('local-unavailable')
-        local = null
       }
       if (isAborted()) return abortedResult()
 
       let best = local && local.usable ? local : null
+      // 当前已交付的 Worker 数据若比刚读到的本地快照更新,继续以它为准;
+      // 否则本轮刷新失败会把界面退回旧快照(force/自动刷新都可能触发)。
+      if (best && lastBestSource?.usable && lastBestSource.parsed.epochRef > best.parsed.epochRef) {
+        // 按“现在”重新评估年龄/状态:旧的 cls.ageMs 会让自动回源被误判为无需刷新
+        best = evaluate(lastBestSource)
+        lastBestSource = best
+      }
       // 是否需要回源只看"本地快照够不够新"(FRESH_MS),与徽标口径(≤24h 实时)无关:
       // 快照在 6~24h 之间仍然算实时,但仍应尝试后台更新。
-      const localFresh = Boolean(best && best.cls.ageMs <= policy.FRESH_MS)
+      // force(用户手动 ⟳)必须跳过 localFresh 短路,真正请求 Worker/站点快照并绕开缓存(A-07)。
+      const localFresh = !force && Boolean(best && best.cls.ageMs <= policy.FRESH_MS)
 
       // 渐进呈现:本地可用但不新鲜时,先把本地这份交给 UI(首屏不再被 Worker 回源阻塞),
       // 状态如实标注 stale/expired,绝不标成实时;Worker 仍在后台回源。
       // 本地 fresh(不需要回源)与本地不可用(必须等 Worker)都不交付部分结果。
-      if (best && !localFresh && emitLocal) {
+      // 手动 force + 本地本来仍新鲜时也不交付部分结果:UI 已有同一份数据,
+      // 重复 apply 只会重置 SGP4 推算帧(旧数据场景仍交付,首屏不被回源阻塞)。
+      const localAgeFresh = Boolean(best && best.url === urls.local && best.cls.ageMs <= policy.FRESH_MS)
+      if (best && !localFresh && emitLocal && !(force && localAgeFresh)) {
         if (isAborted()) return abortedResult()
         emitLocal(buildResult({ best, notes: [...notes], reasons: [], partial: true }))
       }
@@ -309,7 +332,8 @@ export function createTleLoader({
         } else {
           let worker = null
           try {
-            worker = evaluate(await fetchSource(urls.worker, policy.WORKER_TIMEOUT_MS))
+            // force 请求 Worker 也禁用浏览器缓存:否则 max-age / 站点 1h 缓存会吞掉刷新
+            worker = evaluate(await fetchSource(urls.worker, policy.WORKER_TIMEOUT_MS, force ? NO_STORE : null))
             if (!worker.usable) {
               notes.push('worker-unavailable')
               if (worker.reason) notes.push(worker.reason)
@@ -318,6 +342,7 @@ export function createTleLoader({
             if (isAborted()) return abortedResult()
             // Worker 明确返回了失败原因码就映射成稳定原因码,否则退回通用 worker-failed
             notes.push((e && e.code && UPSTREAM_ERROR_NOTES[e.code]) || 'worker-failed')
+            retryAfterS = Number.isFinite(Number(e && e.retryAfterS)) ? Number(e.retryAfterS) : null
             worker = null
           }
           if (isAborted()) return abortedResult()
@@ -330,8 +355,13 @@ export function createTleLoader({
               notes.push('worker-older-than-local')
             }
           } else {
-            // 来源失败:只记备注 + 进入退避,绝不把整模块打成降级(数据年龄自己会说话)
-            saveBackoff({ at: now(), fails: backoff.fails + 1 })
+            // 来源失败:只记备注 + 进入退避,绝不把整模块打成降级(数据年龄自己会说话)。
+            // Retry-After 与指数退避取较大者,避免在上游明确要求等待时仍按短周期重试。
+            saveBackoff({
+              at: now(),
+              fails: backoff.fails + 1,
+              retryAfterS: retryAfterS ?? backoff.retryAfterS ?? null,
+            })
           }
         }
       } else {
@@ -339,7 +369,8 @@ export function createTleLoader({
       }
 
       if (!best) {
-        return errorResult('tle-unavailable', notes) // 稳定原因码,中文由 copy.js 的 errorReason 翻译
+        // 稳定原因码,中文由 copy.js 的 errorReason 翻译
+        return errorResult('tle-unavailable', notes, retryAfterS)
       }
 
       // 2b) Worker 响应头契约:stale 副本 / 边缘缓存命中 / 上游失败原因
@@ -349,6 +380,7 @@ export function createTleLoader({
         const sig = readWorkerSignals(best.res)
         workerCache = sig.cache
         workerStaleAgeMs = sig.staleAgeMs
+        retryAfterS = retryAfterS ?? sig.retryAfterS
         if (sig.stale) {
           notes.push('worker-stale-copy')
           reasons.push('worker-stale-copy')
@@ -366,7 +398,11 @@ export function createTleLoader({
       // 3) 元数据(可选):严格校验 + 与实际记录数交叉核对
       let meta = null
       try {
-        const res = await fetchText(urls.meta, { timeoutMs: policy.META_TIMEOUT_MS, signal: controller?.signal })
+        const res = await fetchText(urls.meta, {
+          timeoutMs: policy.META_TIMEOUT_MS,
+          signal: controller?.signal,
+          cache: force ? NO_STORE : null,
+        })
         const raw = typeof res === 'string' ? res : res.text
         meta = parseTleMeta(raw)
         if (!meta) {
@@ -385,10 +421,11 @@ export function createTleLoader({
       }
       if (isAborted()) return abortedResult()
 
-      return buildResult({ best, notes, reasons, meta, workerCache, workerStaleAgeMs, partial: false })
+      lastBestSource = best
+      return buildResult({ best, notes, reasons, meta, workerCache, workerStaleAgeMs, retryAfterS, partial: false })
     } catch (e) {
       if (disposed) return abortedResult()
-      return errorResult(String(e?.message || e), notes)
+      return errorResult(String(e?.message || e), notes, retryAfterS)
     }
   }
 

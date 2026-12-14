@@ -132,7 +132,7 @@ export default function QuakePanel({
       </div>
 
       {selected ? (
-        <div className="detail-card" data-gp-detail role="group" aria-label="选中的地震详情">
+        <div className="detail-card" data-gp-detail tabIndex={-1} role="group" aria-label="选中的地震详情">
           <div className="detail-head">
             <span className="mag-badge" style={{ background: `rgb(${magColor(selected.mag).join(',')})` }}>
               M{selected.mag.toFixed(1)}

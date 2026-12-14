@@ -4,6 +4,7 @@ import { describe, it, expect } from 'vitest'
 import { TLE_POLICY } from '../src/hooks/tleStats.js'
 import { createTleLoader } from '../src/hooks/tleLoader.js'
 import { parseTLE } from '../src/hooks/useSatellites.js'
+import { describeTleReasons, tleStatusCopy } from '../src/utils/interaction.js'
 import { NOW, HOUR, DAY, buildCatalog, bulkRecords } from './helpers/tleFixtures.js'
 
 const LOCAL_STALE = buildCatalog(bulkRecords({ count: 40, baseMs: NOW - 3 * DAY, spreadMs: HOUR }))
@@ -101,7 +102,7 @@ describe('Worker 响应头 → 稳定原因码', () => {
     expect(r.degradedReasons).not.toContain('worker-upstream-dedup')
   })
 
-  it('Worker 返回 502 UPSTREAM_TIMEOUT:映射为 worker-upstream-timeout 且降级', async () => {
+  it('Worker 返回 502 UPSTREAM_TIMEOUT:映射为 worker-upstream-timeout 并只记来源备注（degraded 仍由数据年龄决定）', async () => {
     const { loader } = makeLoader(async () => {
       throw Object.assign(new Error('502'), { status: 502, code: 'UPSTREAM_TIMEOUT' })
     })
@@ -132,6 +133,44 @@ describe('Worker 响应头 → 稳定原因码', () => {
       const r = await loader.load()
       expect(r.sourceNotes).toContain(note)
     }
+  })
+
+  it('Retry-After 响应头被消费为秒数并渲染为可读等待建议（不裸露英文头名）', async () => {
+    const { loader } = makeLoader(async () => ({
+      text: WORKER_FRESH,
+      status: 200,
+      headers: headersOf({ 'x-cache': 'MISS', 'retry-after': '1800' }),
+    }))
+    const r = await loader.load()
+    expect(r.workerCache).toBe('MISS')
+    expect(r.retryAfterS).toBe(1800)
+    const status = tleStatusCopy({
+      count: 40, now: NOW, updatedAt: NOW, tleAge: r.ageMs, tleStatus: r.status, tleSource: 'worker',
+      workerCache: r.workerCache, sourceNotes: r.sourceNotes, retryAfterS: r.retryAfterS,
+    })
+    expect(status.sourceLabel).toBe('数据来源：Worker 服务（本次回源）')
+    const retry = status.reasons.find((it) => it.code === 'worker-retry-after')
+    expect(retry, '缺少 worker-retry-after 原因项').toBeTruthy()
+    expect(retry.text).toContain('30 分钟')
+    expect(retry.text).toContain('强制刷新')
+    expect(retry.text).not.toMatch(/Retry-After/i)
+  })
+
+  it('stale 副本的存放年龄进入可读原因列表（worker-stale-copy）', async () => {
+    const { loader } = makeLoader(async () => ({
+      text: WORKER_FRESH,
+      status: 200,
+      headers: headersOf({ 'x-cache': 'STALE', 'x-stale': '1', 'x-stale-age': '123' }),
+    }))
+    const r = await loader.load()
+    expect(r.workerStaleAgeMs).toBe(123000)
+    const info = describeTleReasons({
+      notes: r.sourceNotes, reasons: r.degradedReasons, workerStaleAgeMs: r.workerStaleAgeMs,
+    })
+    const stale = info.items.find((it) => it.code === 'worker-stale-copy')
+    expect(stale).toBeTruthy()
+    expect(stale.text).toContain('该边缘副本已存放')
+    expect(stale.text).toContain('2 分钟')
   })
 
   it('旧响应(无 headers)不产生任何 worker 头相关原因码', async () => {

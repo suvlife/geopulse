@@ -1,8 +1,9 @@
 // CSP 验收脚本：校验 public/_headers 的 CSP 是否守住红线，并在 --live 时核对线上实际情况。
 //
 // 用法:
-//   node scripts/csp-check.mjs          离线校验(不联网,可在 CI / 本地随便跑)
-//   node scripts/csp-check.mjs --live   额外拉线上响应头与 Worker /photo,断言合规且上游主机都在白名单
+//   node scripts/csp-check.mjs               离线校验(不联网,可在 CI / 本地随便跑)
+//   node scripts/csp-check.mjs --live        额外拉线上响应头与 Worker /photo,断言合规且上游主机都在白名单
+//   node scripts/csp-check.mjs --self-test   主机匹配语义自测(不读文件、不联网)
 //
 // 只做 GET,不改任何配置、不部署、不写文件;--live 会向线上发少量只读请求。
 // 退出码:0 全部通过;1 有失败项(warn 不影响退出码)。
@@ -36,13 +37,38 @@ const parseCsp = (value) => {
   return directives
 }
 
-// CSP 主机匹配：精确主机,或 *.example.com(只覆盖子域,不覆盖裸域)
-const allows = (list, host) =>
+// CSP 主机匹配：精确主机,或 *.example.com(只覆盖子域,不覆盖裸域);协议也要一致
+const allows = (list, host, scheme = 'https') =>
   (list || []).some((source) => {
     const m = /^(https|wss):\/\/(\*\.)?([a-zA-Z0-9.-]+)$/.exec(source)
     if (!m) return false
-    return m[2] ? host.endsWith(`.${m[3]}`) : host === m[3]
+    if (m[1] !== scheme) return false
+    const h = String(host).toLowerCase()
+    const base = m[3].toLowerCase()
+    return m[2] ? h.endsWith(`.${base}`) : h === base
   })
+
+// ── 主机匹配自测(--self-test)────────────────────────────────────
+if (process.argv.includes('--self-test')) {
+  const cases = [
+    ['裸主机精确匹配', ['https://t.plnspttrs.net'], 't.plnspttrs.net', 'https', true],
+    ['裸主机不匹配子域', ['https://t.plnspttrs.net'], 'a.t.plnspttrs.net', 'https', false],
+    ['裸主机不匹配相似后缀', ['https://example.com'], 'evil-example.com', 'https', false],
+    ['通配符匹配子域', ['https://*.planespotters.net'], 't.planespotters.net', 'https', true],
+    ['通配符不匹配裸域', ['https://*.planespotters.net'], 'planespotters.net', 'https', false],
+    ['通配符不匹配相似后缀', ['https://*.example.com'], 'evilexample.com', 'https', false],
+    ['协议不同不放行', ['https://t.plnspttrs.net'], 't.plnspttrs.net', 'wss', false],
+  ]
+  let failed = 0
+  for (const [name, list, host, scheme, want] of cases) {
+    const got = allows(list, host, scheme)
+    const ok = got === want
+    if (!ok) failed++
+    console.log(`${ok ? '✓' : '✗'} ${name}: ${list[0]} vs ${scheme}://${host} → ${got}(期望 ${want})`)
+  }
+  console.log(`\n自测:${cases.length - failed} 通过,${failed} 失败`)
+  process.exit(failed ? 1 : 0)
+}
 
 // ── 红线与收口指令 ─────────────────────────────────────────────
 const BANNED_SCRIPT_SOURCES = ["'unsafe-inline'", "'unsafe-eval'", "'unsafe-hashes'", 'data:', 'blob:', '*', 'http:', 'https:']

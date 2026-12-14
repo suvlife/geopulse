@@ -70,15 +70,17 @@ export const ROUTES = [
 ]
 
 // 主要港口(用于可视化标记)
+// short:窄屏标签用的短名(中文,避免在 375/390 宽度被截成“丹戎帕…”);
+// major:低缩放时只保留的主要港口,减少标签互相碰撞与压住底图地名。
 export const PORTS = [
-  { name: '新加坡 Singapore', coord: [103.8, 1.26] },
-  { name: '巴生港 Port Klang', coord: [101.4, 3.0] },
-  { name: '丹戎帕拉帕斯 Tanjung Pelepas', coord: [103.55, 1.37] },
-  { name: '雅加达 Jakarta', coord: [106.85, -6.1] },
-  { name: '苏腊巴亚 Surabaya', coord: [112.7, -7.2] },
-  { name: '仰光 Yangon', coord: [96.15, 16.8] },
-  { name: '曼谷 Bangkok', coord: [100.5, 13.7] },
-  { name: '胡志明 Ho Chi Minh', coord: [106.7, 10.7] },
+  { name: '新加坡 Singapore', short: '新加坡', major: true, coord: [103.8, 1.26] },
+  { name: '巴生港 Port Klang', short: '巴生港', major: true, coord: [101.4, 3.0] },
+  { name: '丹戎帕拉帕斯 Tanjung Pelepas', short: '丹戎帕拉帕斯', major: false, coord: [103.55, 1.37] },
+  { name: '雅加达 Jakarta', short: '雅加达', major: true, coord: [106.85, -6.1] },
+  { name: '苏腊巴亚 Surabaya', short: '苏腊巴亚', major: false, coord: [112.7, -7.2] },
+  { name: '仰光 Yangon', short: '仰光', major: false, coord: [96.15, 16.8] },
+  { name: '曼谷 Bangkok', short: '曼谷', major: true, coord: [100.5, 13.7] },
+  { name: '胡志明 Ho Chi Minh', short: '胡志明', major: false, coord: [106.7, 10.7] },
 ]
 
 // 船型 → 颜色
@@ -95,6 +97,13 @@ export const SHIP_TYPE_COLORS = {
 export const SHIP_TYPE_LABELS = {
   cargo: '散货船', tanker: '油轮', container: '集装箱船',
   passenger: '客轮', fishing: '渔船', tug: '拖船', other: '其他',
+}
+
+// 船型的第二编码通道(像素尺寸):颜色之外按大小区分,色觉障碍用户也能分辨。
+// Layer 与 Legend 共用同一张表。
+export const SHIP_TYPE_SIZES = {
+  cargo: 22, tanker: 24, container: 26,
+  passenger: 24, fishing: 16, tug: 14, other: 18,
 }
 
 // ── 着色规则：航速色阶 / 国籍哈希（shipLayers 与 Legend 共用，避免两处漂移） ──

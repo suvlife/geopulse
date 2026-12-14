@@ -215,7 +215,7 @@ export default function SatellitePanel({
       />
 
       {selected ? (
-        <div className="detail-card" data-gp-detail role="group" aria-label="选中的卫星详情">
+        <div className="detail-card" data-gp-detail tabIndex={-1} role="group" aria-label="选中的卫星详情">
           <div className="detail-head">
             <span
               className="mag-badge"

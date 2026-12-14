@@ -313,9 +313,22 @@ describe('导航可抓取性', () => {
     expect(Object.keys(panels)).toEqual(modeIds)
   })
 
-  it('模式跟随地址栏片段(初始读取 + hashchange 监听)', () => {
+  it('模式跟随地址栏片段(初始读取走 parseHash + hashchange 监听 + 关闭指南保留模块 hash)', () => {
     expect(appSrc).toContain("useState(() => modeFromHash() || 'typhoon')")
     expect(appSrc).toContain("addEventListener('hashchange'")
+    // A-14 / A-15 / A-39：不再只锁上述两行字符串，锁住首帧 parseHash 与关闭指南恢复 moduleHref
+    const modeStart = appSrc.indexOf('function modeFromHash')
+    expect(modeStart).toBeGreaterThan(-1)
+    const modeBlock = appSrc.slice(modeStart, modeStart + 350)
+    expect(modeBlock).toMatch(/parseHash\(window\.location\.hash\)/)
+    expect(modeBlock).toMatch(/if \(route\?\.kind === 'module'\) return route\.to/)
+    expect(modeBlock).toMatch(/return legacyModeFromHash\(\)/)
+    const closeStart = appSrc.indexOf('const closeGuide = () =>')
+    expect(closeStart).toBeGreaterThan(-1)
+    const closeBlock = appSrc.slice(closeStart, closeStart + 450)
+    expect(closeBlock).toContain('moduleHref(mode)')
+    expect(closeBlock).not.toMatch(/replaceState\(null, '', window\.location\.pathname \+ window\.location\.search\)/)
+    // 首帧行为由 frontend-remediation-dom.test.jsx 的 <App/> SSR 真实渲染断言
   })
 })
 

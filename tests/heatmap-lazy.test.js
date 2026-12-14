@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
+import { getHeatmapLayerState } from '../src/layers/heatmapState.js'
 
 // 用可控替身顶替真实聚合层:验证"加载期间有占位、就绪后渲染真图层、失败可回退"
 vi.mock('@deck.gl/aggregation-layers', () => {
@@ -71,11 +72,30 @@ describe('quakeLayers 热力图按需加载', () => {
     expect(sub[0].props.getWeight(quakes[0])).toBe(Math.pow(2, quakes[0].mag))
   })
 
-  it('模块级缓存:并发/重复调用共用同一个 import Promise(只发一次请求)', () => {
+  it('模块级缓存:并发/重复调用共用同一个 import Promise(只发一次请求)', async () => {
+    expect(getHeatmapLayerState()).toBe('idle')
     const p1 = loadHeatmapLayer()
+    expect(getHeatmapLayerState()).toBe('loading')
     const p2 = loadHeatmapLayer()
     expect(p2).toBe(p1)
-    return p1.then((mod) => expect(mod.HeatmapLayer).toBeTypeOf('function'))
+    const mod = await p1
+    expect(mod.HeatmapLayer).toBeTypeOf('function')
+    expect(getHeatmapLayerState()).toBe('ready')
+  })
+
+  it('深度着色 + 热力占位/失败回退散点时保留 ≥70km 白色外圈层（图例与地图口径一致）', () => {
+    const mixed = [
+      ...quakes,
+      { id: 'deep', coord: [122, 22], depth: 70, mag: 4.8, time: 3 },
+    ]
+    const layers = buildQuakeLayers({ quakes: mixed, colorBy: 'depth', heatmap: true })
+    const layer = layers[0]
+    layer.state = { HeatmapLayer: null }
+    const sub = layer.renderLayers()
+    const ids = sub.map((l) => l.id)
+    expect(ids).toContain('quake-heat-placeholder')
+    expect(ids).toContain('quake-depth-rings')
+    expect(sub.find((l) => l.id === 'quake-depth-rings').props.data.map((q) => q.id)).toEqual(['deep'])
   })
 
   it('resetHeatmapLoader 之后允许重新加载', async () => {
@@ -97,11 +117,14 @@ describe('quakeLayers 热力图按需加载', () => {
     vi.doMock('@deck.gl/aggregation-layers', () => {
       throw new Error('chunk 404')
     })
+    const freshState = await import('../src/layers/heatmapState.js')
     const fresh = await import('../src/layers/quakeLayers.js')
     const layer = fresh.buildQuakeLayers({ quakes, colorBy: 'mag', heatmap: true })[0]
     layer.state = { HeatmapLayer: null }
     const p1 = fresh.loadHeatmapLayer()
+    expect(freshState.getHeatmapLayerState()).toBe('loading')
     await expect(p1).rejects.toThrow()
+    expect(freshState.getHeatmapLayerState()).toBe('failed')
     expect(errSpy).toHaveBeenCalled()
     expect(layer.renderLayers()[0].id).toBe('quake-heat-placeholder')
     // 失败后清空缓存 → 下次切换热力图会重试

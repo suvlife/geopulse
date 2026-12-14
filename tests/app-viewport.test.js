@@ -76,9 +76,46 @@ describe('卫星数据换新与后台刷新', () => {
     expect(block).not.toMatch(/flyTo|fitBounds|scrollIntoView|\.focus\(/)
   })
 
-  it('模式镜头 effect 不依赖卫星数据，后台升级不会带动镜头', () => {
+  it('模式镜头 effect 只依赖 mode（A-04），台风/卫星数据到达不会带动镜头', () => {
     const m = src.match(/useEffect\(\(\) => \{\s*flyToMode\(mode\)\s*\}, \[([^\]]*)\]\)/)
     expect(m).toBeTruthy()
-    expect(m[1]).not.toMatch(/sat\./)
+    // 旧测试只断言不含 sat.*；现收紧为依赖数组必须恰好是 mode
+    expect(m[1].trim()).toBe('mode')
+    expect(src).not.toMatch(/flyToMode\([^)]*\)\s*\}, \[[^\]]*typhoon/)
+  })
+
+  it('台风数据到达用 previous-id ref 守卫且仅在台风模块内 fitBounds（A-04）', () => {
+    const start = src.indexOf('const prevTyphoonIdRef')
+    expect(start).toBeGreaterThan(-1)
+    const block = src.slice(start, start + 700)
+    expect(block).toContain('prevTyphoonIdRef')
+    expect(block).toMatch(/if \(mode !== 'typhoon' \|\| !typhoon \|\| id === prev\) return/)
+    expect(block).toMatch(/fitTyphoonBounds\(typhoon\)/)
+    expect(block).toMatch(/\}, \[mode, typhoon\?\.id, fitTyphoonBounds\]\)/)
+  })
+
+  it('关闭指南恢复模块 hash；skip link 聚焦主内容且不改写 hash（A-14 / A-15）', () => {
+    const closeStart = src.indexOf('const closeGuide = () =>')
+    expect(closeStart).toBeGreaterThan(-1)
+    const closeBlock = src.slice(closeStart, closeStart + 450)
+    expect(closeBlock).toContain('moduleHref(mode)')
+    expect(closeBlock).toMatch(/replaceState\(null, '', `\$\{window\.location\.pathname\}\$\{window\.location\.search\}\$\{href\}`\)/)
+    expect(closeBlock).not.toMatch(/replaceState\(null, '', window\.location\.pathname \+ window\.location\.search\)/)
+    const skipStart = src.indexOf('const onSkipToMain = useCallback')
+    expect(skipStart).toBeGreaterThan(-1)
+    const skipBlock = src.slice(skipStart, skipStart + 260)
+    expect(skipBlock).toMatch(/e\.preventDefault\?\.\(\)/)
+    expect(skipBlock).toMatch(/document\.getElementById\('gp-main'\)\?\.focus\?\.\(\)/)
+    expect(skipBlock).not.toMatch(/location\.hash|setMode/)
+    expect(src).toContain("useState(() => modeFromHash() || 'typhoon')")
+    expect(src).toMatch(/parseHash\(window\.location\.hash\)/)
+  })
+
+  it('署名条实测高度驱动图例避让；轮询按模式与可见性启用（A-26 / A-36）', () => {
+    expect(src).toContain("--gp-attrib-h")
+    expect(src).toMatch(/querySelector\?\.\('\.maplibregl-ctrl-attrib'\)/)
+    expect(src).toMatch(/observeEl\(root\.querySelector\('\.maplibregl-ctrl-bottom-right'\)\)/)
+    expect(src).toMatch(/useEarthquakes\(quakeParams\.range, mode === 'quake'\)/)
+    expect(src).toMatch(/useTyphoons\(mode === 'typhoon'\)/)
   })
 })

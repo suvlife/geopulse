@@ -14,7 +14,16 @@ id = "2167fdb496af412cafe56adb0c47b0d1"
 name = "AIS_HUB"
 class_name = "AISHub"
 
+[[durable_objects.bindings]]
+name = "TRAIL_HUB"
+class_name = "TrailHub"
+
+# v1 必须保留(生产已应用);v2 只新增 TrailHub,不迁移/删除 AISHub 与 TRAIL KV。
 [[migrations]]
 tag = "v1"
 new_sqlite_classes = ["AISHub"]
+
+[[migrations]]
+tag = "v2"
+new_sqlite_classes = ["TrailHub"]
 

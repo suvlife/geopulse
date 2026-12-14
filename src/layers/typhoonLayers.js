@@ -46,6 +46,8 @@ export function buildTyphoonLayers({ typhoon, timeIdx, agencies, onClickPoint, o
       getColor: (d) => [...catColor(d.to.cat), 230],
       getWidth: 3,
       widthUnits: 'pixels',
+      // 跨 ±180° 时按最短经度差绘制,避免出现横贯地图的长线(A-29)
+      wrapLongitude: true,
     }),
     new ScatterplotLayer({
       id: 'track-points',
@@ -79,6 +81,7 @@ export function buildTyphoonLayers({ typhoon, timeIdx, agencies, onClickPoint, o
           getDashArray: [7, 5],
           dashJustified: true,
           extensions: [dashExt],
+          wrapLongitude: true,
         }),
         new ScatterplotLayer({
           id: `fc-pts-${agency}`,

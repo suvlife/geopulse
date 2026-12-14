@@ -1,9 +1,10 @@
-import { useEffect, useRef } from 'react'
+import { useCallback, useEffect, useRef } from 'react'
 import { Deck, FlyToInterpolator } from '@deck.gl/core'
 import { getGlobeView, buildSatelliteLayers, resetSatelliteLayerCache } from '../layers/satelliteLayers.js'
 import { createFrameGate } from '../layers/frameGate.js'
 import { FOCUS_FLY_MS, planGlobeFocus } from '../layers/selectFocus.js'
 import { flyDuration } from '../utils/interaction.js'
+import { normalizeLongitude } from '../utils/geo.js'
 import { usePrefersReducedMotion } from './ui/hooks.js'
 
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => (
@@ -80,7 +81,9 @@ export default function SatelliteGlobe({
         maxZoom: 12,
         pitch: 10,
       },
-      controller: true,
+      // 键盘控制由本组件的 keydown 统一处理(方向键旋转/平移、+/- 缩放、Home 重置)。
+      // 关闭 deck 自带键盘控制器,避免同一按键被两个处理器同时消费(A-25)。
+      controller: { keyboard: false },
       layers: [],
       getTooltip,
       // 卫星点最小只有 1.5px 且每秒在动，deck 默认 pickingRadius=0 时点击很容易点空
@@ -139,6 +142,47 @@ export default function SatelliteGlobe({
       }
     }
   }, [positionsRef, frameRef, visibleGroupsRef])
+
+  // ── 键盘 / 可访问控制(A-25)────────────────────────────────────────
+  // 相机移动不重建 Deck:读当前 viewState → 改经/纬/缩放 → setProps。
+  const moveCamera = useCallback(({ dLon = 0, dLat = 0, dZoom = 0, reset = false } = {}) => {
+    const deck = deckRef.current
+    if (!deck) return
+    const vs = readGlobeViewState(deck)
+    const minZoom = vs.minZoom
+    const maxZoom = vs.maxZoom
+    const clamp = (v, a, b) => Math.min(b, Math.max(a, v))
+    const longitude = reset ? 116.4 : normalizeLongitude(vs.longitude + dLon)
+    const latitude = reset ? 39.9 : clamp(vs.latitude + dLat, -85, 85)
+    const zoom = reset ? 1.8 : clamp(vs.zoom + dZoom, minZoom, maxZoom)
+    deck.setProps({
+      initialViewState: {
+        ...vs,
+        longitude,
+        latitude,
+        zoom,
+        pitch: reset ? 10 : vs.pitch,
+        transitionDuration: 0,
+      },
+    })
+  }, [])
+
+  const onCanvasKeyDown = (e) => {
+    const step = e.shiftKey ? 12 : 4
+    let next = null
+    switch (e.key) {
+      case 'ArrowLeft': next = { dLon: -step }; break
+      case 'ArrowRight': next = { dLon: step }; break
+      case 'ArrowUp': next = { dLat: step }; break
+      case 'ArrowDown': next = { dLat: -step }; break
+      case '+': case '=': case 'PageUp': next = { dZoom: 0.5 }; break
+      case '-': case '_': case 'PageDown': next = { dZoom: -0.5 }; break
+      case 'Home': case '0': next = { reset: true }; break
+      default: return
+    }
+    e.preventDefault()
+    moveCamera(next)
+  }
 
   // 分组开关/选中/轨道/覆盖圈变化 → 强制重绘。
   // 不用依赖数组读 visibleGroupsRef.current(可变值放进 deps 不可靠),
@@ -204,11 +248,23 @@ export default function SatelliteGlobe({
   }, [selected?.id, focusNonce])
 
   return (
-    <canvas
-      ref={canvasRef}
-      role="img"
-      aria-label="交互式 3D 地球：可拖拽旋转、滚轮缩放，点击卫星查看档案"
-      style={{ position: 'absolute', inset: 0, width: '100%', height: '100%' }}
-    />
+    <>
+      <canvas
+        ref={canvasRef}
+        role="img"
+        tabIndex={0}
+        aria-label="交互式 3D 地球：可拖拽旋转、滚轮缩放，点击卫星查看档案；聚焦画布后可用方向键旋转、加号与减号或 PageUp/PageDown 缩放、Home 或 0 重置视角"
+        aria-describedby="gp-globe-kbd-help"
+        onKeyDown={onCanvasKeyDown}
+        style={{ position: 'absolute', inset: 0, width: '100%', height: '100%' }}
+      />
+      {/* 可见的键盘帮助与等价缩放/重置控件:隐藏 MapControls 时仍可键盘触达 */}
+      <p className="globe-kbd-help" id="gp-globe-kbd-help">键盘：方向键旋转 · +/- 缩放 · Home 重置</p>
+      <div className="globe-controls" role="group" aria-label="3D 地球控制">
+        <button type="button" className="globe-ctrl gp-focusable" aria-label="放大 3D 地球" title="放大" onClick={() => moveCamera({ dZoom: 0.5 })}>+</button>
+        <button type="button" className="globe-ctrl gp-focusable" aria-label="缩小 3D 地球" title="缩小" onClick={() => moveCamera({ dZoom: -0.5 })}>−</button>
+        <button type="button" className="globe-ctrl gp-focusable" aria-label="重置 3D 地球视角" title="重置视角" onClick={() => moveCamera({ reset: true })}>⟲</button>
+      </div>
+    </>
   )
 }

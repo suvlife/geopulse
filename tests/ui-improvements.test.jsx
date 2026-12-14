@@ -809,8 +809,8 @@ describe('R2-07 HelpPanel 对话框语义', () => {
   })
 })
 
-describe('R2-07 SatelliteGlobe canvas 语义', () => {
-  it('canvas 是 role=img 且有说明性 aria-label；不提供假键盘焦点的 tabIndex', () => {
+describe('R2-07 / A-25 SatelliteGlobe canvas 语义与键盘控制', () => {
+  it('canvas 是 role=img、可聚焦（tabindex=0），aria-label/describedby 说明键盘操作并有关联帮助与按钮', () => {
     const html = renderToStaticMarkup(
       <SatelliteGlobe
         positionsRef={{ current: [] }}
@@ -829,6 +829,21 @@ describe('R2-07 SatelliteGlobe canvas 语义', () => {
     const label = attr(canvas, 'aria-label') || ''
     expect(label).toMatch(/地球/)
     expect(label).toMatch(/拖拽|滚轮|点击卫星/)
-    expect(attr(canvas, 'tabindex')).toBeNull()
+    expect(label).toMatch(/方向键/)
+    expect(label).toMatch(/PageUp\/PageDown/)
+    expect(label).toMatch(/Home/)
+    // A-25：canvas 支持真实键盘控制后必须可聚焦；旧断言“不提供 tabIndex”已与实现冲突
+    expect(attr(canvas, 'tabindex')).toBe('0')
+    const describedBy = attr(canvas, 'aria-describedby')
+    expect(describedBy).toBeTruthy()
+    const help = html.match(new RegExp(`<p[^>]*id="${describedBy}"[^>]*>([\\s\\S]*?)</p>`))
+    expect(help, '键盘帮助文本').toBeTruthy()
+    expect(help[1]).toContain('方向键')
+    expect(help[1]).toContain('缩放')
+    expect(help[1]).toContain('重置')
+    const labels = buttonsOf(html).map((b) => attr(b.tag, 'aria-label'))
+    expect(labels.some((l) => l && l.includes('放大'))).toBe(true)
+    expect(labels.some((l) => l && l.includes('缩小'))).toBe(true)
+    expect(labels.some((l) => l && l.includes('重置'))).toBe(true)
   })
 })

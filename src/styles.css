@@ -43,10 +43,10 @@
   --warn: var(--gp-warn);
   --danger: var(--gp-danger);
 
-  /* 模块识别色(默认台风) */
-  --module: #ff8f4d;
-  --module-soft: rgba(255, 143, 77, 0.16);
-  --module-line: rgba(255, 143, 77, 0.5);
+  /* 模块识别色(默认台风);色值只存在于 tokens.css 的 --gp-mode-* */
+  --module: var(--gp-mode-typhoon);
+  --module-soft: var(--gp-mode-typhoon-soft);
+  --module-line: var(--gp-mode-typhoon-line);
 
   /* 间距 */
   --s-1: var(--gp-space-1);
@@ -99,23 +99,23 @@
    兜底:按 .tabs 内活动 tab 的位置推导(:has),tab 顺序即 台风/地震/航班/卫星/船舶。
    :has() 用 :where() 包住,把特异度压到 (0,1,0),保证 data-mode 永远优先;
    若交互专家调整 tab 顺序或新增模块,只要 App 仍写 data-mode 就不受影响。 */
-.app:where(:has(.tabs .tab:nth-child(1).active)) { --module: #ff8f4d; --module-soft: rgba(255, 143, 77, 0.16); --module-line: rgba(255, 143, 77, 0.5); }
-.app:where(:has(.tabs .tab:nth-child(2).active)) { --module: #ffd166; --module-soft: rgba(255, 209, 102, 0.16); --module-line: rgba(255, 209, 102, 0.5); }
-.app:where(:has(.tabs .tab:nth-child(3).active)) { --module: #5aa9ff; --module-soft: rgba(90, 169, 255, 0.18); --module-line: rgba(90, 169, 255, 0.55); }
-.app:where(:has(.tabs .tab:nth-child(4).active)) { --module: #b392ff; --module-soft: rgba(179, 146, 255, 0.18); --module-line: rgba(179, 146, 255, 0.55); }
-.app:where(:has(.tabs .tab:nth-child(5).active)) { --module: #3ed6a8; --module-soft: rgba(62, 214, 168, 0.16); --module-line: rgba(62, 214, 168, 0.5); }
-.app[data-mode="typhoon"]   { --module: #ff8f4d; --module-soft: rgba(255, 143, 77, 0.16);  --module-line: rgba(255, 143, 77, 0.5); }
-.app[data-mode="quake"]     { --module: #ffd166; --module-soft: rgba(255, 209, 102, 0.16); --module-line: rgba(255, 209, 102, 0.5); }
-.app[data-mode="flight"]    { --module: #5aa9ff; --module-soft: rgba(90, 169, 255, 0.18);  --module-line: rgba(90, 169, 255, 0.55); }
-.app[data-mode="satellite"] { --module: #b392ff; --module-soft: rgba(179, 146, 255, 0.18); --module-line: rgba(179, 146, 255, 0.55); }
-.app[data-mode="ship"]      { --module: #3ed6a8; --module-soft: rgba(62, 214, 168, 0.16);  --module-line: rgba(62, 214, 168, 0.5); }
+.app:where(:has(.tabs .tab:nth-child(1).active)) { --module: var(--gp-mode-typhoon); --module-soft: var(--gp-mode-typhoon-soft); --module-line: var(--gp-mode-typhoon-line); }
+.app:where(:has(.tabs .tab:nth-child(2).active)) { --module: var(--gp-mode-quake); --module-soft: var(--gp-mode-quake-soft); --module-line: var(--gp-mode-quake-line); }
+.app:where(:has(.tabs .tab:nth-child(3).active)) { --module: var(--gp-mode-flight); --module-soft: var(--gp-mode-flight-soft); --module-line: var(--gp-mode-flight-line); }
+.app:where(:has(.tabs .tab:nth-child(4).active)) { --module: var(--gp-mode-satellite); --module-soft: var(--gp-mode-satellite-soft); --module-line: var(--gp-mode-satellite-line); }
+.app:where(:has(.tabs .tab:nth-child(5).active)) { --module: var(--gp-mode-ship); --module-soft: var(--gp-mode-ship-soft); --module-line: var(--gp-mode-ship-line); }
+.app[data-mode="typhoon"]   { --module: var(--gp-mode-typhoon); --module-soft: var(--gp-mode-typhoon-soft); --module-line: var(--gp-mode-typhoon-line); }
+.app[data-mode="quake"]     { --module: var(--gp-mode-quake); --module-soft: var(--gp-mode-quake-soft); --module-line: var(--gp-mode-quake-line); }
+.app[data-mode="flight"]    { --module: var(--gp-mode-flight); --module-soft: var(--gp-mode-flight-soft); --module-line: var(--gp-mode-flight-line); }
+.app[data-mode="satellite"] { --module: var(--gp-mode-satellite); --module-soft: var(--gp-mode-satellite-soft); --module-line: var(--gp-mode-satellite-line); }
+.app[data-mode="ship"]      { --module: var(--gp-mode-ship); --module-soft: var(--gp-mode-ship-soft); --module-line: var(--gp-mode-ship-line); }
 
 /* PanelFrame 已把 data-mode 写在面板自身上:面板内的模块色以它为准,优先级高于从 .app 继承 */
-.panel[data-mode="typhoon"]   { --module: #ff8f4d; --module-soft: rgba(255, 143, 77, 0.16);  --module-line: rgba(255, 143, 77, 0.5); }
-.panel[data-mode="quake"]     { --module: #ffd166; --module-soft: rgba(255, 209, 102, 0.16); --module-line: rgba(255, 209, 102, 0.5); }
-.panel[data-mode="flight"]    { --module: #5aa9ff; --module-soft: rgba(90, 169, 255, 0.18);  --module-line: rgba(90, 169, 255, 0.55); }
-.panel[data-mode="satellite"] { --module: #b392ff; --module-soft: rgba(179, 146, 255, 0.18); --module-line: rgba(179, 146, 255, 0.55); }
-.panel[data-mode="ship"]      { --module: #3ed6a8; --module-soft: rgba(62, 214, 168, 0.16);  --module-line: rgba(62, 214, 168, 0.5); }
+.panel[data-mode="typhoon"]   { --module: var(--gp-mode-typhoon); --module-soft: var(--gp-mode-typhoon-soft); --module-line: var(--gp-mode-typhoon-line); }
+.panel[data-mode="quake"]     { --module: var(--gp-mode-quake); --module-soft: var(--gp-mode-quake-soft); --module-line: var(--gp-mode-quake-line); }
+.panel[data-mode="flight"]    { --module: var(--gp-mode-flight); --module-soft: var(--gp-mode-flight-soft); --module-line: var(--gp-mode-flight-line); }
+.panel[data-mode="satellite"] { --module: var(--gp-mode-satellite); --module-soft: var(--gp-mode-satellite-soft); --module-line: var(--gp-mode-satellite-line); }
+.panel[data-mode="ship"]      { --module: var(--gp-mode-ship); --module-soft: var(--gp-mode-ship-soft); --module-line: var(--gp-mode-ship-line); }
 
 /* ── 2. 基础 ─────────────────────────────────────────────────────── */
 *,
@@ -342,7 +342,9 @@ summary:focus-visible,
 
 .updated {
   min-width: 0;
-  max-width: 22ch;
+  /* 卫星顶栏状态曾固定在 22ch,会把“更新于 … · 正在刷新…”截成半句;
+     放宽到 38ch/30vw,仍保留 title 全文与窄屏紧凑状态(A-40) */
+  max-width: min(38ch, 30vw);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -546,12 +548,16 @@ summary:focus-visible,
 /* 署名是法律要求,不能为了"干净"压到看不清 */
 .map .maplibregl-ctrl-attrib,
 .map .maplibregl-ctrl-attrib.maplibregl-compact {
+  max-width: calc(100vw - var(--s-4));
   padding: 2px var(--s-1);
   background: var(--surface-1);
   border-radius: var(--r-1);
   color: var(--text-3);
-  font-size: var(--gp-fs-micro);
+  font-size: var(--gp-fs-label);
   line-height: 1.5;
+  /* 法律署名必须完整可读:允许换行,不得被固定宽度截成“© CAR”(A-26) */
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
 /* 内容入口(导航信息):数据来源 / 使用指南,浮在地图右上角(不占顶栏宽度,窄屏顶栏不溢出)。
@@ -590,6 +596,95 @@ summary:focus-visible,
 
 /* 桌面/平板:右下控件避开底部横条与横屏右侧刘海;手机规则在 §13 覆盖 bottom */
 .map .maplibregl-ctrl-bottom-right { right: var(--safe-r); bottom: var(--safe-b); }
+
+/* ── 全局错误边界(A-35):生产只显示通用说明,不暴露内部路径 ─────────── */
+.gp-error-boundary {
+  min-height: 100vh;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: var(--s-5);
+  background: var(--bg);
+  color: var(--text);
+}
+
+.gp-error-boundary > div {
+  max-width: 520px;
+  padding: var(--s-5);
+  border: 1px solid var(--border);
+  border-radius: var(--r-3);
+  background: var(--surface-solid);
+  box-shadow: var(--gp-shadow-lg);
+}
+
+.gp-error-boundary h1 {
+  margin-bottom: var(--s-3);
+  font-size: var(--gp-fs-display-sm);
+}
+
+.gp-error-boundary p {
+  color: var(--text-2);
+  line-height: 1.65;
+}
+
+.gp-error-boundary button {
+  margin-top: var(--s-4);
+  min-height: 44px;
+  padding: 0 var(--s-4);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-2);
+  background: var(--surface-2);
+  color: var(--text);
+}
+
+.gp-error-details { margin-top: var(--s-4); color: var(--text-2); font-size: var(--gp-fs-label); }
+.gp-error-details pre { margin-top: var(--s-2); white-space: pre-wrap; overflow-wrap: anywhere; }
+
+/* ── 3D 地球键盘帮助与等价控件(A-25)──────────────────────────────── */
+.globe-kbd-help {
+  position: absolute;
+  top: var(--s-3);
+  left: var(--s-3);
+  z-index: 12;
+  max-width: calc(100% - 160px);
+  padding: var(--s-1) var(--s-2);
+  border: 1px solid var(--border);
+  border-radius: var(--r-pill);
+  background: var(--surface-1);
+  color: var(--text-2);
+  font-size: var(--gp-fs-label);
+  line-height: 1.4;
+  pointer-events: none;
+}
+
+.globe-controls {
+  position: absolute;
+  top: calc(var(--s-3) + 44px);
+  right: var(--s-3);
+  z-index: 12;
+  display: flex;
+  flex-direction: column;
+  gap: var(--s-1);
+}
+
+.globe-ctrl {
+  width: 44px;
+  height: 44px;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--r-2);
+  background: var(--surface-1);
+  color: var(--text);
+  font-size: var(--gp-fs-title);
+  line-height: 1;
+  box-shadow: var(--shadow-1);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .globe-ctrl:hover { background: var(--surface-3); border-color: var(--border-strong); }
+}
+
+.globe-ctrl:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 
 /* deck.gl 悬浮提示:不拦截指针,字体跟随系统栈 */
 .deck-tooltip {
@@ -1500,10 +1595,15 @@ input[type='range']:focus-visible { outline-offset: 3px; border-radius: var(--r-
   /* 左上角地图控件行(横排,高 44px)的占位:图例展开时必须让出这段高度,内容可滚动 */
   :root {
     --map-ctrl-reserve: 72px;
-    /* 右下角 MapLibre 控件栈(比例尺 + 缩放 + 署名)上移到面板之上后,署名那一条占掉面板上方约 48px;
-       图例必须整条让出,否则收起态胶囊会压住署名(署名是法律要求,不能被遮住) */
+    /* 右下角 MapLibre 控件栈(比例尺 + 缩放 + 署名)上移到面板之上后,署名那一条占掉面板上方的高度;
+       实际高度由 App 的 ResizeObserver 实测写入 --gp-attrib-h,固定 48px 只是兜底。
+       图例必须整条让出,否则收起态胶囊会压住署名(署名是法律要求,不能被遮住)。 */
     --attrib-band: 48px;
   }
+
+  /* 子元素上的声明可以读到 App 写入的实测值(:root 的声明读不到后代变量);
+     再加 8px 间距,避免图例底边与署名条顶边在分数像素上相切/重叠 */
+  .app { --attrib-band: calc(max(48px, var(--gp-attrib-h, 0px)) + var(--s-2)); }
 
   .header { gap: var(--s-2); }
   .updated { display: none; }

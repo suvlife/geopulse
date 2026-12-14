@@ -23,10 +23,12 @@
   --gp-border: rgba(255, 255, 255, 0.11);
   --gp-border-strong: rgba(255, 255, 255, 0.24);
 
-  /* ── 文字：三级，正文 ≥4.5:1、次要 ≥3:1（含叠在亮底图上的最坏情况） ── */
+  /* ── 文字：三级都按普通文本 ≥4.5:1（含叠在亮底图上的最坏情况） ── */
+  /* A-37:--gp-text-3 用于 12px 小字,原先在“悬停@亮底图”上只有 4.37:1;
+     轻微提亮到 #9aa7c0 后 7 个背景全部 ≥4.5,暗底上的观感几乎不变。 */
   --gp-text: #eef2fb;
   --gp-text-2: #b6c0d4;
-  --gp-text-3: #93a0b9;
+  --gp-text-3: #9aa7c0;
 
   /* ── 强调与语义：一个冷色强调 + 一个暖色告警，语义色低饱和高可读 ──── */
   --gp-accent: #5aa9ff;      /* 焦点环 / 链接 / 进度 */
@@ -34,6 +36,25 @@
   --gp-ok: #3ddc84;
   --gp-warn: #ffc247;
   --gp-danger: #ff7b72;
+
+  /* ── 模块识别色：唯一色源（A-37）────────────────────────────────── */
+  /* styles.css 的 :has 兜底、.app[data-mode]、.panel[data-mode] 三处都只引用这些变量，
+     对比度脚本也从这里读取并对三个最终生效上下文逐一校验。 */
+  --gp-mode-typhoon: #ff8f4d;
+  --gp-mode-typhoon-soft: rgba(255, 143, 77, 0.16);
+  --gp-mode-typhoon-line: rgba(255, 143, 77, 0.5);
+  --gp-mode-quake: #ffd166;
+  --gp-mode-quake-soft: rgba(255, 209, 102, 0.16);
+  --gp-mode-quake-line: rgba(255, 209, 102, 0.5);
+  --gp-mode-flight: #5aa9ff;
+  --gp-mode-flight-soft: rgba(90, 169, 255, 0.18);
+  --gp-mode-flight-line: rgba(90, 169, 255, 0.55);
+  --gp-mode-satellite: #b392ff;
+  --gp-mode-satellite-soft: rgba(179, 146, 255, 0.18);
+  --gp-mode-satellite-line: rgba(179, 146, 255, 0.55);
+  --gp-mode-ship: #3ed6a8;
+  --gp-mode-ship-soft: rgba(62, 214, 168, 0.16);
+  --gp-mode-ship-line: rgba(62, 214, 168, 0.5);
 
   /* ── 圆角 ─────────────────────────────────────────────────────── */
   --gp-radius-sm: 6px;
@@ -71,7 +92,7 @@
   --gp-fs-sub: 13px;
   --gp-fs-body: 14px;
   --gp-fs-label: 12px;
-  --gp-fs-micro: 11px;
+  --gp-fs-micro: 12px;   /* A-40:移动端微标签不再低于 12px */
   /* 数值字阶：指标卡 / 台风名这类"大数字"，压缩布局下退到 sm */
   --gp-fs-display: 22px;
   --gp-fs-display-sm: 18px;

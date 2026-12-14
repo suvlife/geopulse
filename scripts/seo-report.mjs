@@ -6,6 +6,7 @@
 //   node scripts/seo-report.mjs --json          输出 JSON(供 CI 消费)
 //   node scripts/seo-report.mjs --dist <dir>    指定构建产物目录(默认 ./dist)
 //   node scripts/seo-report.mjs --headers <f>   指定 _headers 文件(默认 ./public/_headers)
+//   node scripts/seo-report.mjs --self-test     CSP 主机匹配语义自测(不读文件)
 //
 // 退出码:存在 FAIL 时为 1,否则为 0;WARN / INFO / SKIP 不影响退出码。
 //
@@ -24,14 +25,18 @@ import { readFileSync, existsSync, readdirSync } from 'node:fs'
 import { gzipSync, brotliCompressSync, constants as zlibConst } from 'node:zlib'
 import { join, relative, dirname, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
+// 首屏体积硬门禁的唯一事实来源:与 tests/first-screen-budget.mjs 共用同一基线,
+// 避免本脚本另写一份(原先 450 KB)与正式基线(2026-12-14 主控裁决 603.50 KB gzip /
+// 2085.50 KB raw)不一致而导致 CI 对已达标的产物判 FAIL。
+import { BASELINE_GZIP_KB, BASELINE_RAW_KB, measureFirstScreen } from '../tests/first-screen-budget.mjs'
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..')
-const USAGE = '用法: node scripts/seo-report.mjs [--json] [--dist <目录>] [--headers <文件>]'
+const USAGE = '用法: node scripts/seo-report.mjs [--json] [--self-test] [--dist <目录>] [--headers <文件>]'
 
 // ── 预算:首屏静态资源(gzip 后)────────────────────────────────
 const BUDGET = {
-  jsGzipWarn: 300 * 1024, // 首屏 JS(入口 + modulepreload + worker)合计超过即警告
-  jsGzipFail: 450 * 1024, // 超过即判 FAIL
+  // 450 KB 保留为优化建议阈值(仅 WARN),不再是硬门禁
+  jsGzipWarn: 450 * 1024,
   cssGzipWarn: 100 * 1024,
   htmlGzipWarn: 15 * 1024,
   requestsWarn: 10,
@@ -40,7 +45,7 @@ const BUDGET = {
 // ── 源码里扫不到、只能手工登记的运行时来源 ─────────────────────
 // Worker 返回给前端的资源地址不会出现在 src/ 里。Worker 换了图床,这里和 _headers 要同步改。
 const RUNTIME_ORIGINS = [
-  { scheme: 'https', host: 't.planespotters.net', directive: 'img-src', why: '航班照片缩略图(Worker /photo 透传 planespotters 的 CDN 地址)' },
+  { scheme: 'https', host: 't.plnspttrs.net', directive: 'img-src', why: '航班照片缩略图(Worker /photo 透传 planespotters 的真实 CDN 主机,不是 planespotters.net 子域)' },
 ]
 
 // ── 浏览器 API → Permissions-Policy 特性 ──────────────────────
@@ -68,11 +73,12 @@ const fmtTTL = (n) => (n >= 86400 ? `${n / 86400} 天` : n >= 3600 ? `${n / 3600
 const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 
 function parseArgs(argv) {
-  const opts = { dist: join(ROOT, 'dist'), headers: join(ROOT, 'public', '_headers'), json: false, help: false }
+  const opts = { dist: join(ROOT, 'dist'), headers: join(ROOT, 'public', '_headers'), json: false, help: false, selfTest: false }
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i]
     if (a === '--json') opts.json = true
     else if (a === '--help' || a === '-h') opts.help = true
+    else if (a === '--self-test') opts.selfTest = true
     else if (a === '--dist' || a === '--headers') {
       const v = argv[++i]
       if (!v) { console.error(`${a} 需要一个参数\n${USAGE}`); process.exit(2) }
@@ -281,18 +287,43 @@ function parseCsp(value) {
 const isCspToken = (t) => CSP_KEYWORDS.has(t) || NONCE_SRC_RE.test(t) || SCHEME_SRC_RE.test(t) || HOST_SRC_RE.test(t)
 const hostOf = (src) => src.match(HOST_SRC_RE)?.[2]?.replace(/^\*\./, '') ?? null
 
+// 解析 host-source:区分通配符与裸主机。CSP 语义下只有 *.example.com 覆盖子域,
+// 裸主机 example.com 只能精确匹配 example.com(不得用 endsWith('.example.com') 过宽匹配)。
+function parseHostSource(src) {
+  if (src === '*') return { scheme: null, spec: '*', wildcard: true, host: '*' }
+  const m = src.match(HOST_SRC_RE)
+  if (!m) return null
+  const spec = m[2].toLowerCase()
+  const wildcard = spec === '*' || spec.startsWith('*.')
+  const host = spec === '*' ? '*' : spec.replace(/^\*\./, '')
+  return { scheme: m[1] ? m[1].toLowerCase() : null, spec, wildcard, host }
+}
+
 // 单个来源是否放行某个 origin(忽略端口与路径)
 function cspAllows(src, { scheme, host }) {
   if (src === '*') return true
   if (SCHEME_SRC_RE.test(src)) return src === `${scheme}:`
-  const m = src.match(HOST_SRC_RE)
-  if (!m) return false
-  if (m[1] && m[1] !== scheme) return false
+  const p = parseHostSource(src)
+  if (!p) return false
+  if (p.scheme && p.scheme !== scheme) return false
+  if (p.host === '*') return true
   const h = host.toLowerCase()
-  const sh = m[2].toLowerCase()
-  if (sh === '*') return true
-  if (sh.startsWith('*.')) return h.endsWith(sh.slice(1))
-  return h === sh || h.endsWith(`.${sh}`)
+  // 通配符 *.example.com 匹配任意子域(不含裸域 example.com);裸主机只做精确匹配
+  if (p.spec.startsWith('*.')) return h.endsWith(p.spec.slice(1))
+  return h === p.host
+}
+
+// 模板主机族(如 rt${i}.map.gtimg.com → rt*.map.gtimg.com)是否被某条 CSP 来源整体覆盖:
+// 只有通配符来源(或 *)才覆盖整个主机族;裸主机或单个具体主机只能枚举覆盖部分成员。
+function cspSourceCoversTemplate(src, templateHost, scheme = 'https') {
+  if (src === '*') return true
+  const p = parseHostSource(src)
+  if (!p) return false
+  if (p.scheme && p.scheme !== scheme) return false
+  if (p.host === '*') return true
+  if (!p.wildcard) return false
+  const suffix = templateHost.slice(templateHost.lastIndexOf('*') + 1).toLowerCase()
+  return suffix.endsWith(`.${p.host}`)
 }
 
 function checkCsp(value, origins) {
@@ -337,9 +368,8 @@ function checkCsp(value, origins) {
       continue
     }
     // 模板主机族(如 rt${i}.map.gtimg.com):静态分析无法展开,只能看已列出哪些主机
-    const fixed = o.host.slice(o.host.lastIndexOf('*') + 1)
     const hosts = sources.map(hostOf).filter(Boolean)
-    const covering = hosts.filter((h) => fixed === h || fixed.endsWith(`.${h}`))
+    const covering = sources.filter((s) => cspSourceCoversTemplate(s, o.host, o.scheme || 'https'))
     if (covering.length) {
       add(S, 'pass', `${label} 已放行(${o.directive})`, `CSP 源 ${covering.join(' ')} · 引用处 ${where}`)
       continue
@@ -653,8 +683,16 @@ function analyzeFirstScreen(dist, html, doc, origins, csp) {
   }
 
   const parts = resources.filter((r) => r.size && JS_KINDS.includes(r.kind)).map((r) => `${r.kind} ${fmtKB(r.size.gzip)}`)
-  const jsLevel = js.gzip > BUDGET.jsGzipFail ? 'fail' : js.gzip > BUDGET.jsGzipWarn ? 'warn' : 'pass'
-  add(S, jsLevel, `首屏 JS gzip ${fmtKB(js.gzip)}(建议 ≤ ${fmtKB(BUDGET.jsGzipWarn)},上限 ${fmtKB(BUDGET.jsGzipFail)})`, parts.join(' + '))
+  // 首屏体积硬门禁直接复用 tests/first-screen-budget.mjs 的 measureFirstScreen,
+  // 保证与正式门禁脚本的测量口径(入口 + modulepreload)和基线完全一致,不另算一套。
+  const official = measureFirstScreen(dist)
+  const gzipKB = official ? official.gzipKB : js.gzip / 1024
+  const rawKB = official ? official.rawKB : js.raw / 1024
+  const warnKB = BUDGET.jsGzipWarn / 1024
+  const jsLevel = gzipKB > BASELINE_GZIP_KB ? 'fail' : gzipKB > warnKB ? 'warn' : 'pass'
+  add(S, jsLevel, `首屏门禁 gzip ${gzipKB.toFixed(2)} KB(优化目标 ≤ ${warnKB.toFixed(1)} KB,硬门禁 ≤ ${BASELINE_GZIP_KB} KB,口径同 tests/first-screen-budget.mjs)`, parts.join(' + '))
+  const rawOk = rawKB <= BASELINE_RAW_KB
+  add(S, rawOk ? 'pass' : 'fail', `首屏门禁 raw ${rawKB.toFixed(2)} KB(硬门禁 ≤ ${BASELINE_RAW_KB} KB)`, rawOk ? '' : '与 tests/first-screen-budget.mjs 的 2026-12-14 基线一致,不得上调')
   if (resources.some((r) => r.kind === 'worker' && r.size)) add(S, 'info', 'worker 是运行时加载的,不出现在 index.html 里', '地图初始化时就会下载,已计入首屏 JS')
   add(S, css.gzip > BUDGET.cssGzipWarn ? 'warn' : 'pass', `首屏 CSS gzip ${fmtKB(css.gzip)}(建议 ≤ ${fmtKB(BUDGET.cssGzipWarn)})`, '')
   add(S, htmlSize.gzip > BUDGET.htmlGzipWarn ? 'warn' : 'pass', `HTML gzip ${fmtKB(htmlSize.gzip)}(建议 ≤ ${fmtKB(BUDGET.htmlGzipWarn)})`, '')
@@ -710,6 +748,52 @@ function analyzeSourceFirstScreen(doc, origins) {
 
   checkBlocking(doc, 'index.html')
   checkPreconnect(doc, origins)
+}
+
+// ── CSP 主机匹配自测(--self-test)──────────────────────────────
+// 固定几条容易写错的语义,防止以后又把裸主机改成子域通配匹配。
+function runSelfTest() {
+  const origin = (scheme, host) => ({ scheme, host })
+  const allowCases = [
+    ['裸主机精确匹配', 'https://t.plnspttrs.net', origin('https', 't.plnspttrs.net'), true],
+    ['裸主机不得匹配子域', 'https://t.plnspttrs.net', origin('https', 'a.t.plnspttrs.net'), false],
+    ['裸主机不得匹配父域', 'https://t.plnspttrs.net', origin('https', 'plnspttrs.net'), false],
+    ['相似后缀不得误匹配', 'https://example.com', origin('https', 'evil-example.com'), false],
+    ['通配符匹配子域', 'https://*.plnspttrs.net', origin('https', 't.plnspttrs.net'), true],
+    ['通配符匹配多级子域', 'https://*.plnspttrs.net', origin('https', 'a.b.plnspttrs.net'), true],
+    ['通配符不匹配裸域', 'https://*.plnspttrs.net', origin('https', 'plnspttrs.net'), false],
+    ['通配符不匹配相似后缀', 'https://*.plnspttrs.net', origin('https', 'evilplnspttrs.net'), false],
+    ['协议必须一致', 'https://t.plnspttrs.net', origin('http', 't.plnspttrs.net'), false],
+    ['scheme 通配源', 'https:', origin('https', 'anything.example'), true],
+    ['全局 * 放行', '*', origin('https', 'anything.example'), true],
+  ]
+  const templateCases = [
+    ['通配符覆盖模板主机族', 'https://*.map.gtimg.com', 'rt*.map.gtimg.com', true],
+    ['上级通配符覆盖模板主机族', 'https://*.gtimg.com', 'rt*.map.gtimg.com', true],
+    ['裸域不覆盖模板主机族', 'https://map.gtimg.com', 'rt*.map.gtimg.com', false],
+    ['单个主机不覆盖整个模板族', 'https://rt0.map.gtimg.com', 'rt*.map.gtimg.com', false],
+    ['无关通配符不覆盖', 'https://*.example.com', 'rt*.map.gtimg.com', false],
+    ['协议不符不覆盖模板主机族', 'wss://*.map.gtimg.com', 'rt*.map.gtimg.com', false],
+    ['全局 * 覆盖模板主机族', '*', 'rt*.map.gtimg.com', true],
+  ]
+  let failed = 0
+  for (const [name, src, org, want] of allowCases) {
+    const got = cspAllows(src, org)
+    const ok = got === want
+    if (!ok) failed++
+    console.log(`${ok ? '✓' : '✗'} ${name}: ${src} vs ${org.scheme}://${org.host} → ${got}(期望 ${want})`)
+  }
+  for (const [name, src, host, want] of templateCases) {
+    const got = cspSourceCoversTemplate(src, host, 'https')
+    const ok = got === want
+    if (!ok) failed++
+    console.log(`${ok ? '✓' : '✗'} ${name}: ${src} vs ${host} → ${got}(期望 ${want})`)
+  }
+  const runtimeOk = RUNTIME_ORIGINS.some((r) => r.host === 't.plnspttrs.net' && r.directive === 'img-src')
+  if (!runtimeOk) failed++
+  console.log(`${runtimeOk ? '✓' : '✗'} RUNTIME_ORIGINS 登记真实照片主机 t.plnspttrs.net`)
+  console.log(`\n自测:${allowCases.length + templateCases.length + 1 - failed} 通过,${failed} 失败`)
+  process.exitCode = failed ? 1 : 0
 }
 
 // ── 可抓取性 ─────────────────────────────────────────────────
@@ -780,6 +864,7 @@ function printText(opts, mode, summary) {
 function main() {
   const opts = parseArgs(process.argv.slice(2))
   if (opts.help) { console.log(USAGE); return }
+  if (opts.selfTest) { runSelfTest(); return }
 
   const hasDist = existsSync(opts.dist)
   const mode = hasDist ? 'dist' : 'source'

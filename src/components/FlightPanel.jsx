@@ -108,7 +108,7 @@ export default function FlightPanel({
       />
 
       {sel ? (
-        <div className="detail-card" data-gp-detail role="group" aria-label="选中的航班详情">
+        <div className="detail-card" data-gp-detail tabIndex={-1} role="group" aria-label="选中的航班详情">
           <div className="detail-head">
             <span className="mag-badge" style={{ background: `rgb(${altColor(sel.altM).join(',')})`, minWidth: 'auto', padding: '4px 10px' }}>
               {sel.callsign}

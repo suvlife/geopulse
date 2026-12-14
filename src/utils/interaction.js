@@ -174,6 +174,49 @@ export function compactStatusText(status, mode = '') {
 }
 
 const timeText = (t) => (Number.isFinite(t) ? fmtTime(t) : null)
+// null/空串不能交给 Number():Number(null)=0 会伪造“0 秒”的年龄/等待
+const finiteOrNull = (v) => (v == null || v === '' || !Number.isFinite(Number(v)) ? null : Number(v))
+
+// ── Worker 响应头契约 → 可读来源说明（A-38）───────────────────────────
+// 航班:上游来源 + X-Cache / X-Stale / X-Stale-Age。只在一处(徽标来源)出现,
+// 不额外堆叠状态行。
+export function flightSourceText(source, { cache = null, stale = false, staleAgeMs = null } = {}) {
+  const base = source || COPY.flight.source
+  if (stale) {
+    const ageMs = finiteOrNull(staleAgeMs)
+    const age = ageMs != null ? fmtAgeZh(ageMs) : null
+    return `${base} · ${COPY.flight.sourceNote.stale(age)}`
+  }
+  if (cache === 'HIT') return `${base} · ${COPY.flight.sourceNote.cacheHit}`
+  return base
+}
+
+// 台风:Worker X-Source 区分主源 / 上一年度回退;X-Cache 命中或 stale 副本同样可见。
+export function typhoonOriginText(origin) {
+  if (!origin) return null
+  const note = COPY.typhoon.originNote
+  let text = origin.via === 'direct'
+    ? note.direct
+    : origin.source === 'fallback' ? note.fallback
+      : origin.source === 'primary' ? note.primary
+        : note.unknown
+  if (origin.stale) {
+    const ageMs = finiteOrNull(origin.staleAgeMs)
+    const age = ageMs != null ? fmtAgeZh(ageMs) : null
+    text += `（${note.stale(age)}）`
+  } else if (origin.cache === 'HIT') {
+    text += `（${note.cacheHit}）`
+  }
+  return text
+}
+
+// Retry-After → 可读等待时间,避免把裸秒数/英文头名展示给用户。
+export function retryAfterText(seconds) {
+  const s = Number(seconds)
+  if (!Number.isFinite(s) || s <= 0) return null
+  const fmt = s < 60 ? `${Math.round(s)} 秒` : s < 3600 ? `${Math.round(s / 60)} 分钟` : `${(s / 3600).toFixed(1)} 小时`
+  return fmt
+}
 
 /**
  * 状态 → 中文 microcopy。
@@ -479,8 +522,10 @@ export function describeTleReasons(input = {}) {
     : Number.isFinite(Number(droppedRaw)) && Number(droppedRaw) > 0 ? Number(droppedRaw) : 0
   const quarantineNote = droppedCount ? `（已隔离 ${droppedCount} 条）` : ''
   // 可选的星历年龄:给来源类备注补一句"仍在使用 N 小时前的快照"
-  const ageMs = Number.isFinite(Number(i.age ?? i.tleAge)) ? Number(i.age ?? i.tleAge) : null
+  const ageMs = finiteOrNull(i.age ?? i.tleAge)
   const ageSuffix = ageMs != null && ageMs >= 0 ? `（仍在使用 ${fmtAgeZh(ageMs)}前的快照）` : ''
+  // X-Stale-Age:边缘缓存里那份副本已经存放了多久(与星历本身年龄不同)
+  const staleAgeMs = finiteOrNull(i.workerStaleAgeMs ?? i.staleAgeMs)
 
   const items = []
   const unknown = []
@@ -492,7 +537,9 @@ export function describeTleReasons(input = {}) {
     if (!base) { unknown.push(code); return }
     const suffix = code === 'future-outliers-quarantined' && quarantineNote
       ? quarantineNote
-      : SOURCE_ISSUE_CODES.has(code) ? ageSuffix : ''
+      : code === 'worker-stale-copy' && staleAgeMs != null
+        ? `（该边缘副本已存放 ${fmtAgeZh(staleAgeMs)}）`
+        : SOURCE_ISSUE_CODES.has(code) ? ageSuffix : ''
     items.push({
       code,
       text: suffix ? `${base}${suffix}` : base,
@@ -502,6 +549,15 @@ export function describeTleReasons(input = {}) {
   for (const code of asCodeList(i.reasons ?? i.tleDegradedReasons)) push(code)
   for (const code of asCodeList(i.notes ?? i.tleSourceNotes)) push(code)
   if (droppedCount && !seen.has('future-outliers-quarantined')) push('future-outliers-quarantined')
+
+  // Retry-After:Worker / 上游明确要求的等待时间,进入可读原因列表(不裸露英文头名)。
+  const retryWait = retryAfterText(i.retryAfterS ?? i.tleRetryAfterS)
+  if (retryWait) {
+    items.push({
+      code: 'worker-retry-after',
+      text: `上游要求限流等待：建议等待约 ${retryWait}后再重试；也可点右上角 ⟳ 强制刷新`,
+    })
+  }
 
   const err = i.refreshError ?? i.tleRefreshError
   if (err) {
@@ -529,9 +585,9 @@ export function describeTleReasons(input = {}) {
 export function tleStatusCopy(input = {}) {
   const i = input || {}
   const count = Number.isFinite(Number(i.count)) ? Number(i.count) : 0
-  const now = Number.isFinite(Number(i.now)) ? Number(i.now) : Date.now()
-  const updatedAt = Number.isFinite(Number(i.updatedAt)) ? Number(i.updatedAt) : null
-  const tleAge = Number.isFinite(Number(i.tleAge)) ? Number(i.tleAge) : null
+  const now = finiteOrNull(i.now) ?? Date.now()
+  const updatedAt = finiteOrNull(i.updatedAt)
+  const tleAge = finiteOrNull(i.tleAge)
   const rawStatus = i.tleStatus ?? i.status
   const tleStatus = typeof rawStatus === 'string' ? rawStatus : null
   const rawSource = i.tleSource ?? i.source
@@ -542,7 +598,7 @@ export function tleStatusCopy(input = {}) {
   const refreshError = i.refreshError ?? i.tleRefreshError ?? null
   const loading = !!i.loading || tleStatus === 'loading'
   const refreshing = !!i.refreshing
-  const skew = Number.isFinite(Number(i.clockSkewMs)) ? Number(i.clockSkewMs) : null
+  const skew = finiteOrNull(i.clockSkewMs)
   const skewStale = skew != null && Math.abs(skew) > 60e3
 
   const info = describeTleReasons({
@@ -550,6 +606,8 @@ export function tleStatusCopy(input = {}) {
     notes: i.sourceNotes ?? i.tleSourceNotes,
     dropped: i.dropped ?? i.tleDropped,
     refreshError,
+    retryAfterS: i.retryAfterS ?? i.tleRetryAfterS,
+    workerStaleAgeMs: i.workerStaleAgeMs ?? i.staleAgeMs,
     age: tleAge,
   })
 
@@ -681,8 +739,11 @@ export function tleStatusCopy(input = {}) {
 
   let sourceLabel
   const snapshotFallback = info.items.some((it) => it.code === 'worker-source-snapshot')
+  const workerCache = typeof i.workerCache === 'string' ? i.workerCache.toUpperCase() : null
   if (tleSource === 'worker') {
     sourceLabel = snapshotFallback ? '数据来源：Worker 服务（站点构建快照兜底）' : '数据来源：Worker 服务'
+    // X-Cache 契约:回源进入来源说明;HIT / STALE 已由原因列表展示(含副本年龄),不重复堆叠。
+    if (!snapshotFallback && workerCache === 'MISS') sourceLabel += '（本次回源）'
   }
   else if (tleSource === 'local') sourceLabel = '数据来源：本地快照'
   else if (meta?.source === 'last-known-good') {
@@ -786,13 +847,14 @@ export function announceFor(status, { modeLabel = '', panelOpen = true } = {}) {
  * 数据从旧快照升级为新一份时，保持选中项指向新对象；确实消失时明确取消。
  * - candidates：面板列表（只含地平线以上的目标）
  * - exists    ：以完整星历为准的存在性探针（列表里没有 ≠ 数据里没有）
+ * - idOf      ：稳定 id 提取器（默认 norad / id；地震可传 q => q.id，船舶可传 mmsi）
  * 返回 { next, changed, cleared }
  */
-export function reconcileSelection(current, candidates, { exists = true } = {}) {
+export function reconcileSelection(current, candidates, { exists = true, idOf = (o) => o?.norad ?? o?.id } = {}) {
   if (!current) return { next: null, changed: false, cleared: false }
   const list = Array.isArray(candidates) ? candidates : []
-  const key = current.norad ?? current.id
-  const hit = list.find((c) => c && (c.norad ?? c.id) === key)
+  const key = idOf(current)
+  const hit = list.find((c) => c && idOf(c) === key)
   if (hit && hit !== current) return { next: hit, changed: true, cleared: false }
   if (!hit && exists === false) return { next: null, changed: true, cleared: true }
   return { next: current, changed: false, cleared: false }

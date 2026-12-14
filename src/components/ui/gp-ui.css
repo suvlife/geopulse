@@ -73,7 +73,7 @@
   position: absolute; right: 4px; top: 50%; transform: translateY(-50%);
   width: 28px; height: 28px; border-radius: 50%;
 }
-:where(.gp-legend-toggle) { display: block; margin: 0 0 6px auto; font-size: 11px; }
+:where(.gp-legend-toggle) { display: block; margin: 0 0 6px auto; font-size: var(--gp-fs-micro); }
 
 /* 地图控件簇：避开左下面板/图例与右下 MapLibre 控件（定位细节由 styles.css 决定） */
 :where(.gp-map-controls) {

@@ -237,7 +237,7 @@ export default function ShipPanel({
       />
 
       {selected ? (
-        <div className="detail-card" data-gp-detail role="group" aria-label="选中的船舶详情">
+        <div className="detail-card" data-gp-detail tabIndex={-1} role="group" aria-label="选中的船舶详情">
           <div className="detail-head">
             <span className="mag-badge" style={{ background: `rgb(${(SHIP_TYPE_COLORS[selected.type] || SHIP_TYPE_COLORS.other).join(',')})`, minWidth: 'auto', padding: '4px 10px' }}>
               {selected.name}

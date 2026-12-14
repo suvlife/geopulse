@@ -31,3 +31,32 @@ export const GROUP_LABELS = {
   weather: '气象 Weather',
   others: '其他 Others',
 }
+
+// 星座分组的基础半径(米)。保留给需要地理半径的调用方。
+export const GROUP_RADIUS_M = {
+  starlink: 18000,
+  oneweb: 22000,
+  stations: 100000,
+  gps: 35000,
+  beidou: 35000,
+  glonass: 35000,
+  galileo: 35000,
+  iridium: 24000,
+  weather: 30000,
+  others: 22000,
+}
+
+// 屏幕像素半径:颜色之外的第二编码通道(空间站最大、星链最小),不随缩放退化,
+// 保证图例里的“大小按星座分组”在任何缩放级别都成立。Layer 与 Legend 共用。
+export const GROUP_RADIUS_PX = {
+  starlink: 1.5,
+  oneweb: 2.2,
+  stations: 7,
+  gps: 3.5,
+  beidou: 3.5,
+  glonass: 3.5,
+  galileo: 3.5,
+  iridium: 2.6,
+  weather: 3,
+  others: 2.4,
+}

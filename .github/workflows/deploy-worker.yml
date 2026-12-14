@@ -14,19 +14,30 @@ concurrency:
   group: worker-deploy
   cancel-in-progress: false
 
+# 最小权限:部署只需要读取仓库内容;Cloudflare 凭据走 Secrets,不写回仓库
+permissions:
+  contents: read
+
 jobs:
   deploy:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      # Actions 固定到完整 commit SHA(2026-12-15 通过 git ls-remote 核对真实 tag 指向)
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           # 最新 wrangler 要求 Node >= 22.19（v20 会被直接拒绝）
           node-version: 22
-      # worker/ 是零依赖纯 JS（只用 Cloudflare 运行时 API），不需要 npm ci
+          cache: npm
+      - run: npm ci
+      # 部署前先跑 Worker / AIS / 航迹 / TLE 相关回归,坏 Worker 不得上线(A-08/A-39)
+      - name: Worker 回归测试
+        run: npm run test:worker
       - name: Install wrangler
-        run: npm install -g wrangler@latest
+        run: npm install -g wrangler@4.173.1
       - name: Deploy geopulse-api
         working-directory: worker
         run: wrangler deploy

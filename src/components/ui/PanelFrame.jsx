@@ -34,6 +34,8 @@ export default function PanelFrame({
   const sectionRef = useRef(null)
   const bodyRef = useRef(null)
   const toggleRef = useRef(null)
+  // 移动端抽屉把手的拖拽手势状态(指针事件,不依赖框架)
+  const dragRef = useRef({ active: false, startY: 0, moved: false, suppressClick: false })
   // 标题 id 与面板 id 采用 SEO 组的锚点约定:面板是 #<mode> 的落点,标题是 <mode>-title
   const titleId = `${mode}-title`
   const bodyId = `gp-panel-body-${mode}`
@@ -75,6 +77,20 @@ export default function PanelFrame({
     const body = bodyRef.current
     if (!section || !body) return
     const GAP = 8
+    // 键盘选中后焦点不能停留在已被滚出可视区的列表行(A-28):
+    // 滚动完成后把焦点移到详情区(tabindex=-1,preventScroll 避免二次滚动)。
+    // 地图点选(焦点在地图 canvas,不在面板内)不抢焦点。
+    let focusedDetail = false
+    const focusDetail = () => {
+      if (focusedDetail || typeof document === 'undefined') return
+      const detail = body.querySelector?.('[data-gp-detail]')
+      if (!detail) return
+      const active = document.activeElement
+      if (!active || !section.contains(active) || active === section) return
+      detail.setAttribute('tabindex', '-1')
+      detail.focus?.({ preventScroll: true })
+      focusedDetail = true
+    }
     const reveal = () => {
       const detail = body.querySelector?.('[data-gp-detail]')
       if (!detail) return
@@ -90,6 +106,7 @@ export default function PanelFrame({
       section.scrollTop += rect.top - top
     }
     reveal()
+    focusDetail()
 
     // 详情里的照片 / 航线 / 错误提示是异步到的：卡片一变高，浏览器的滚动锚定就会把面板
     // 滚过详情（实测选中航班后详情顶部被滚到面板上方约 100px，等于"点了看不到"）。
@@ -137,6 +154,48 @@ export default function PanelFrame({
     onEscape()
   }
 
+  // ── 抽屉把手手势(A-27)─────────────────────────────────────────────
+  // 向下拖 ≥28px 收起,向上拖 ≥28px 展开;不足阈值视为点击(切换)。触控目标 44px。
+  const SHEET_DRAG_THRESHOLD = 28
+  const onHandlePointerDown = (e) => {
+    if (!onToggle) return
+    if (e.pointerType === 'mouse' && e.button !== 0) return
+    const d = dragRef.current
+    d.active = true
+    d.startY = e.clientY
+    d.moved = false
+    try { e.currentTarget.setPointerCapture?.(e.pointerId) } catch { /* 旧浏览器 */ }
+  }
+  const onHandlePointerMove = (e) => {
+    const d = dragRef.current
+    if (!d.active) return
+    if (Math.abs(e.clientY - d.startY) >= 8) d.moved = true
+    // 阻止拖动时面板滚动/页面滚动;真正到阈值才在 pointerup 切换
+    if (d.moved) e.preventDefault?.()
+  }
+  const onHandlePointerEnd = (e) => {
+    const d = dragRef.current
+    if (!d.active) return
+    d.active = false
+    try { e.currentTarget.releasePointerCapture?.(e.pointerId) } catch { /* ignore */ }
+    const dy = e.clientY - d.startY
+    if (d.moved && Math.abs(dy) >= SHEET_DRAG_THRESHOLD) {
+      // 向下拖 = 收起(仅在展开时);向上拖 = 展开(仅在收起时)
+      if ((dy > 0 && open) || (dy < 0 && !open)) onToggle?.()
+      d.suppressClick = true
+    } else if (d.moved) {
+      // 小幅拖动不切换,也不要把随后的 click 当成一次新的选择
+      d.suppressClick = true
+    }
+  }
+  const onHandleClick = () => {
+    if (dragRef.current.suppressClick) {
+      dragRef.current.suppressClick = false
+      return
+    }
+    onToggle?.()
+  }
+
   return (
     <section
       ref={sectionRef}
@@ -150,8 +209,20 @@ export default function PanelFrame({
       data-live={status?.live === true ? 'true' : status?.live === false ? 'false' : undefined}
       onKeyDown={handleKeyDown}
     >
-      {/* 移动端抽屉把手：纯装饰，不占流（收起态的固定高度与可点区域都不变） */}
-      <span className="gp-sheet-handle" aria-hidden="true" />
+      {/* 移动端抽屉把手：可拖拽(阈值触发)的按钮,同时保留标题行“收起/展开”无障碍路径。
+          仅 ≤860 显示,不占流,不改变收起态固定高度。 */}
+      {onToggle && (
+        <button
+          type="button"
+          className="gp-sheet-handle gp-btn-reset"
+          aria-label={open ? `${shortTitle}面板：向下拖动收起，或点击收起` : `${shortTitle}面板：向上拖动展开，或点击展开`}
+          onPointerDown={onHandlePointerDown}
+          onPointerMove={onHandlePointerMove}
+          onPointerUp={onHandlePointerEnd}
+          onPointerCancel={() => { dragRef.current.active = false; dragRef.current.suppressClick = false }}
+          onClick={onHandleClick}
+        />
+      )}
       <div className="panel-title gp-panel-head">
         <h2 className="gp-panel-heading" id={titleId} tabIndex={-1}>
           {icon && <span className="gp-panel-icon" aria-hidden="true">{icon} </span>}

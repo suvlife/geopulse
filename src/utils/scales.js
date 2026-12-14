@@ -87,6 +87,26 @@ export const ALT_STOPS = [
   [12000, [210, 77, 255]],
 ]
 
+// 飞行高度的第二编码通道:图标像素尺寸随高度增加。
+// 颜色之外再用大小表达,色觉障碍用户也能区分高度层级。
+export const ALT_SIZE_STOPS = [
+  [0, 20], [3000, 22], [6000, 25], [9000, 28], [12000, 31],
+]
+
+export function altSize(m) {
+  if (m == null) return 16 // 地面/未知
+  if (m <= ALT_SIZE_STOPS[0][0]) return ALT_SIZE_STOPS[0][1]
+  for (let i = 1; i < ALT_SIZE_STOPS.length; i++) {
+    const [a, sa] = ALT_SIZE_STOPS[i - 1]
+    const [b, sb] = ALT_SIZE_STOPS[i]
+    if (m <= b) {
+      const t = (m - a) / (b - a)
+      return Math.round(sa + (sb - sa) * t)
+    }
+  }
+  return ALT_SIZE_STOPS[ALT_SIZE_STOPS.length - 1][1]
+}
+
 export function altColor(m) {
   if (m == null) return [150, 155, 170] // 地面/未知
   if (m <= ALT_STOPS[0][0]) return ALT_STOPS[0][1]

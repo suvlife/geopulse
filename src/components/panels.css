@@ -29,13 +29,30 @@
 .panel[data-tone='live'] .gp-panel-head .badge::before { background: currentColor; box-shadow: none; }
 .panel[data-tone='error'] .gp-panel-head .badge::before { border-radius: 1px; background: currentColor; box-shadow: none; }
 
-/* ── 2. 抽屉把手（纯装饰）与标题区 ──────────────────────────────────── */
+/* ── 2. 抽屉把手（可拖拽手势）与标题区 ─────────────────────────────── */
 .gp-sheet-handle { display: none; }
 
 @media (max-width: 860px) {
-  /* 绝对定位：不占流、不改收起态的固定高度，展开/收起的可点区域仍是标题行的开关 */
+  /* 44px 触控目标:整块透明按钮覆盖顶部中央,内部横条只是视觉提示。
+     绝对定位不占流,不改变收起态固定高度;标题行的“收起/展开”按钮仍是键盘路径。 */
   .gp-sheet-handle {
     display: block;
+    position: absolute;
+    top: 0;
+    left: 50%;
+    width: 88px;
+    height: 44px;
+    margin-left: -44px;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    z-index: 3;
+    touch-action: none;
+    cursor: grab;
+  }
+
+  .gp-sheet-handle::before {
+    content: "";
     position: absolute;
     top: 6px;
     left: 50%;
@@ -45,6 +62,13 @@
     border-radius: 999px;
     background: var(--gp-border-strong);
   }
+
+  .gp-sheet-handle:focus-visible {
+    outline: 2px solid var(--gp-accent);
+    outline-offset: -2px;
+    border-radius: var(--gp-radius-sm);
+  }
+
 
   /* 移动端抽屉标题吸顶：正文滚动时不盖过标题；收起态保持固定单行，不参与吸顶 */
   .panel:not(.gp-panel-collapsed) .gp-panel-head {

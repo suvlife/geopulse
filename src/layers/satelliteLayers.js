@@ -4,10 +4,15 @@ import { _GlobeView } from '@deck.gl/core'
 import { reuseLayer, stableFilter, endLayerCachePass, clearLayerCache } from './layerCache.js'
 // 常量表放在零依赖模块里:首屏(Legend / SatellitePanel)从那里取,
 // 不必为了两张表把 @deck.gl/geo-layers 拉进首屏 chunk。
-import { GROUP_COLORS, GROUP_LABELS } from './satelliteGroups.js'
+import { GROUP_COLORS, GROUP_LABELS, GROUP_RADIUS_PX } from './satelliteGroups.js'
 
 // 兼容既有导入方:仍从本文件 re-export,但首屏组件请直接用 satelliteGroups.js
-export { GROUP_COLORS, GROUP_LABELS }
+export { GROUP_COLORS, GROUP_LABELS, GROUP_RADIUS_PX }
+
+// 像素半径上下限必须是 number(A-30):deck.gl 把 radiusMinPixels/radiusMaxPixels
+// 声明为 uniform,传函数会被忽略或退化成 NaN。分组差异由 getRadius(米) 表达。
+export const SAT_RADIUS_MIN_PIXELS = 1.5
+export const SAT_RADIUS_MAX_PIXELS = 8
 
 // 地球纹理:Esri World Dark Gray(免费、无需 Key)
 // 原 CARTO dark_all 栅格现在返回 "API KEY REQUIRED" 水印,CelesTrak/OSM 之外最稳的免费暗色底图
@@ -192,16 +197,16 @@ export function buildSatelliteLayers({ satellites, selected, orbitPath, visibleG
         getPosition: (d) => [d.lon, d.lat, d.alt],
         getRadius: (d) => {
           if (d.id === selected?.id) return 0 // 选中点用高亮层
-          switch (d.group) {
-            case 'stations': return 100000
-            case 'starlink': return 18000
-            case 'gps': case 'beidou': case 'glonass': case 'galileo': return 35000
-            default: return 22000
-          }
+          return GROUP_RADIUS_PX[d.group] || GROUP_RADIUS_PX.others
         },
-        radiusUnits: 'meters',
-        radiusMinPixels: (d) => (d.group === 'starlink' ? 1 : 1.5),
-        radiusMaxPixels: (d) => (d.group === 'stations' ? 10 : 5),
+        // 像素半径 + 数值上下限:deck.gl 的 radiusMin/MaxPixels 是 number,不可传函数
+        radiusUnits: 'pixels',
+        radiusMinPixels: SAT_RADIUS_MIN_PIXELS,
+        radiusMaxPixels: SAT_RADIUS_MAX_PIXELS,
+        // 颜色之外的第二线索:描边让密集星点在暗底上仍可分辨
+        stroked: true,
+        getLineColor: [10, 14, 26, 180],
+        lineWidthMinPixels: 0.6,
         getFillColor: (d) => [...(GROUP_COLORS[d.group] || GROUP_COLORS.others), 220],
         updateTriggers: {
           getPosition: [frame],

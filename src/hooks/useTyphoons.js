@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState, useCallback } from 'react'
 import { windToCat } from '../utils/scales.js'
 import { buildSampleTyphoon } from '../data/sampleTyphoon.js'
+import { FRONTEND_TIMEOUTS } from './timeouts.js'
+import { readWorkerHeaders } from '../utils/responseHeaders.js'
 
 // istrongcloud 年度文件(active.json 已下线);直连优先,Worker 代理兜底
 // 跨年兜底:1 月时当年文件尚不存在,回看上一年
@@ -16,14 +18,20 @@ function listUrls(year = new Date().getFullYear()) {
 
 // 列表:当年文件可能"请求成功但数组为空"(年初无台风/休渔期),
 // 空数组不能当作成功直接返回,否则永远回看不到上一年,页面会错误降级演示数据
-export async function fetchList(signal) {
+export async function fetchList(signal, meta = null) {
   const y = new Date().getFullYear()
   let lastErr
   for (const year of [y, y - 1]) {
     try {
-      const list = await fetchFirst(listUrls(year), signal)
+      const yearMeta = meta ? {} : null
+      const list = await fetchFirst(listUrls(year), signal, FRONTEND_TIMEOUTS.typhoonList, yearMeta)
       const all = (Array.isArray(list) ? list : []).filter((t) => t.tfbh || t.ident)
-      if (all.length) return all
+      if (all.length) {
+        // X-Source(primary/fallback)与 X-Cache 随成功年份一起交给 UI,
+        // 让“回退到上一年度”这件事在来源说明里可观察。
+        if (meta && yearMeta) Object.assign(meta, yearMeta, { year })
+        return all
+      }
     } catch (e) {
       if (signal?.aborted) throw e
       lastErr = e
@@ -54,13 +62,21 @@ function abortAfter(signal, ms) {
   return AbortSignal.any ? AbortSignal.any([signal, timeout]) : signal
 }
 
-async function fetchFirst(urls, signal, timeout = 10000) {
+async function fetchFirst(urls, signal, timeout = FRONTEND_TIMEOUTS.typhoonList, meta = null) {
   let lastErr
   for (const u of urls) {
     try {
       const r = await fetch(u, { signal: abortAfter(signal, timeout) })
-      if (!r.ok) throw new Error(`${r.status}`)
-      return await r.json()
+      if (!r.ok) {
+        const err = new Error(`${r.status}`)
+        // Retry-After 属于 Worker 响应头契约；错误路径也解析出来，供上层判断是否等待
+        err.retryAfterS = readWorkerHeaders(r.headers).retryAfterS
+        throw err
+      }
+      const data = await r.json()
+      // DIRECT 是基地址,实际 URL 带 /${year}.json 或 /${id}.json,必须用 startsWith
+      if (meta) Object.assign(meta, { via: u.startsWith(DIRECT) ? 'direct' : 'worker' }, readWorkerHeaders(r.headers))
+      return data
     } catch (e) {
       if (signal?.aborted) throw e
       lastErr = e
@@ -175,12 +191,14 @@ function normalize(raw) {
   }
 }
 
-export function useTyphoons() {
+export function useTyphoons(enabled = true) {
   const [state, setState] = useState({
     typhoons: [],
     source: 'loading', // 'live' | 'history' | 'sample' | 'loading'
     error: null,
     updatedAt: null,
+    // Worker 响应头契约:X-Source(primary/fallback) / X-Cache / X-Stale
+    origin: null,
   })
   const seqRef = useRef(0)
   const ctrlRef = useRef(null)
@@ -192,7 +210,8 @@ export function useTyphoons() {
     ctrlRef.current = ctrl
 
     try {
-      const all = await fetchList(ctrl.signal)
+      const listMeta = {}
+      const all = await fetchList(ctrl.signal, listMeta)
       if (seq !== seqRef.current) return
 
       // 活跃台风优先;都结束了则按编号/结束时间取最近 2 个供回看
@@ -204,18 +223,31 @@ export function useTyphoons() {
       })
       const wanted = current.length ? current : sorted.slice(0, 2)
 
-      const details = await Promise.all(
+      // 每个详情请求独立 meta:并行请求不能写同一个可变对象(否则来源/缓存信号会互相覆盖)
+      const detailResults = await Promise.all(
         wanted.slice(0, 4).map(async (t) => {
+          const meta = {}
           try {
-            // 详情接口偶尔很慢(数秒到十几秒):6s 拿不到就换下一个台风,别拖住首屏
-            return normalize(await fetchFirst(detailUrls(t.tfbh ?? t.ident), ctrl.signal, 6000))
-          } catch { return null }
+            // Worker 详情最坏 9s;12s 预算避免在合法回源完成前 abort(A-11)
+            const raw = await fetchFirst(detailUrls(t.tfbh ?? t.ident), ctrl.signal, FRONTEND_TIMEOUTS.typhoonDetail, meta)
+            return { typhoon: normalize(raw), meta }
+          } catch { return { typhoon: null, meta } }
         })
       )
       if (seq !== seqRef.current) return
-      const typhoons = details.filter(Boolean)
+      const typhoons = detailResults.map((r) => r.typhoon).filter(Boolean)
       if (!typhoons.length) throw new Error('no-detail')
-      setState({ typhoons, source: current.length ? 'live' : 'history', error: null, updatedAt: Date.now() })
+      const detailMeta = detailResults.map((r) => r.meta).find((m) => m && (m.via || m.source || m.cache)) || {}
+      // 列表成功来源优先(direct/worker+primary/fallback);详情头只补充缓存信号
+      const origin = {
+        via: listMeta.via || detailMeta.via || null,
+        source: listMeta.source ?? detailMeta.source ?? null,
+        cache: listMeta.cache ?? detailMeta.cache ?? null,
+        stale: Boolean(listMeta.stale || detailMeta.stale),
+        staleAgeMs: listMeta.staleAgeMs ?? detailMeta.staleAgeMs ?? null,
+        year: listMeta.year ?? null,
+      }
+      setState({ typhoons, source: current.length ? 'live' : 'history', error: null, updatedAt: Date.now(), origin })
     } catch (e) {
       if (seq !== seqRef.current || e.name === 'AbortError') return
       // 定时刷新失败时保留上一份真实数据(只有首次失败才降级演示数据)
@@ -233,14 +265,27 @@ export function useTyphoons() {
     }
   }, [])
 
+  // A-36:只有当前模块激活时才轮询;页面隐藏时真正停掉定时器,回到前台立即补一次。
+  // 首次进入(包括从其他模块切回)按需刷新,不破坏首屏加载与演示降级;
+  // 若首次进入时页面已在后台,则等到可见再加载,不在隐藏标签页里打上游。
   useEffect(() => {
-    load()
-    const t = setInterval(load, 300000) // 5 分钟自动刷新
+    if (!enabled) return
+    let timer = null
+    const start = () => {
+      if (document.hidden) return
+      load()
+      if (!timer) timer = setInterval(() => { if (!document.hidden) load() }, 300000) // 5 分钟
+    }
+    const stop = () => { if (timer) { clearInterval(timer); timer = null } }
+    const onVisible = () => { if (document.hidden) stop(); else start() }
+    start()
+    document.addEventListener('visibilitychange', onVisible)
     return () => {
-      clearInterval(t)
+      stop()
+      document.removeEventListener('visibilitychange', onVisible)
       ctrlRef.current?.abort()
     }
-  }, [load])
+  }, [enabled, load])
 
   return { ...state, refresh: load }
 }

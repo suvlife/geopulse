@@ -12,21 +12,38 @@ concurrency:
   group: pages-deploy
   cancel-in-progress: false
 
+# 最小权限:部署只需要读取仓库内容;Cloudflare 凭据走 Secrets,不写回仓库
+permissions:
+  contents: read
+
 jobs:
   deploy:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      # Actions 固定到完整 commit SHA(2026-12-15 通过 git ls-remote 核对真实 tag 指向)
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          node-version: 20
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22 # 与 package.json engines.node >=22.19.0 及 wrangler 要求对齐
           cache: npm
       - run: npm ci
-      - run: npm test
       - run: npm audit --omit=dev --audit-level=critical
       - run: npm run build
-      - uses: cloudflare/wrangler-action@v3
+      # A-08:首屏预算在 build 之后显式运行;缺 dist 时脚本以非 0 退出(不允许 skip)
+      - name: 首屏体积预算(缺 dist 必须失败)
+        run: npm run check:budget
+      # 全量测试在 build 之后运行,让首屏预算测试也能读到真实 dist
+      - run: npm test
+      # 部署前 SEO / 对比度 / CSP 门禁(全部为仓库内零依赖脚本)
+      - run: npm run seo:report
+      - run: npm run seo:smoke
+      - run: npm run seo:meta-check
+      - run: npm run check:contrast
+      - run: npm run check:csp
+      - uses: cloudflare/wrangler-action@9acf94ace14e7dc412b076f2c5c20b8ce93c79cd # v3.15.0
         with:
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}

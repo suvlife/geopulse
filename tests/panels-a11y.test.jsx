@@ -21,6 +21,18 @@ const attr = (tag, name) => {
 
 const noop = () => {}
 
+// 徽标级断言：只查 >实时数据< 会漏掉 "USGS · 实时" 等带来源前缀的实时徽标（A-39）
+const titleBadgeOf = (html) => {
+  const m = html.match(/<span class="(badge[^"]*)">([^<]*)<\/span>/)
+  return m ? { cls: m[1], text: m[2] } : null
+}
+const expectNoLiveBadge = (html) => {
+  const badge = titleBadgeOf(html)
+  expect(badge, '面板缺少标题徽标').toBeTruthy()
+  expect(badge.cls).not.toMatch(/\blive\b/)
+  expect(badge.text.split('·').pop().trim()).not.toBe('实时')
+}
+
 const quake = { id: 'q1', mag: 5.2, place: '台湾花莲', depth: 10, time: NOW, coord: [121, 24], url: 'https://example.com', tsunami: false }
 const quake2 = { id: 'q2', mag: 3.1, place: '日本海', depth: 30, time: NOW - 3600e3, coord: [133, 40], url: 'https://example.com/2', tsunami: false }
 const flight = { hex: 'abc123', callsign: 'CA123', reg: 'B-1234', type: 'A320', coord: [116, 40], onGround: false, altM: 9000, speedKmh: 800, track: 90, vrateMs: 1, squawk: '1200', emergency: null, distKm: 12, time: NOW }
@@ -124,6 +136,7 @@ describe('state blocks', () => {
     expect(html).toContain('USGS 503')
     expect(html).toMatch(/<button[^>]*>重试<\/button>/)
     expect(html).not.toContain('实时数据')
+    expectNoLiveBadge(html)
   })
 
   it('says old data is not live when a refresh failed', () => {
@@ -131,6 +144,8 @@ describe('state blocks', () => {
     const html = renderFlight({ status, error: 'HTTP 500' })
     expect(html).toContain('不是实时数据')
     expect(html).not.toMatch(/>实时数据</)
+    expectNoLiveBadge(html)
+    expectNoLiveBadge(html)
   })
 
   it('renders a loading state instead of an empty list', () => {
@@ -295,6 +310,7 @@ describe('卫星状态诚实性', () => {
     expect(html).toContain('时钟')
     expect(html).toContain('超时')
     expect(html).not.toMatch(/>实时数据</)
+    expectNoLiveBadge(html)
   })
 
   it('stale 副本不显示实时徽标，并说明数据来源', () => {
@@ -304,6 +320,7 @@ describe('卫星状态诚实性', () => {
     })
     const html = renderSat({ status })
     expect(html).not.toMatch(/>实时数据</)
+    expectNoLiveBadge(html)
     expect(html).toContain('不是实时数据')
     expect(html).toContain('本地快照')
   })
@@ -329,6 +346,7 @@ describe('卫星：旧快照 + 后台更新', () => {
     const status = tleStatusCopy({ ...stale, refreshing: true })
     const html = renderSat({ status })
     expect(html).not.toMatch(/>实时数据</)
+    expectNoLiveBadge(html)
     expect(html).toContain('正在尝试')
     expect(html).toContain('data-status="snapshot-updating"')
     expect(html).not.toMatch(/<button[^>]*>重试<\/button>/)
@@ -339,6 +357,7 @@ describe('卫星：旧快照 + 后台更新', () => {
     const status = tleStatusCopy({ ...stale, refreshing: true, refreshError: 'HTTP 502' })
     const html = renderSat({ status })
     expect(html).not.toMatch(/>实时数据</)
+    expectNoLiveBadge(html)
     expect(html).toContain('更新失败')
     expect(html).toMatch(/<button[^>]*>重试<\/button>/)
   })

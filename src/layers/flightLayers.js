@@ -1,6 +1,6 @@
 import { IconLayer, LineLayer, ScatterplotLayer, PathLayer, TextLayer } from '@deck.gl/layers'
 import { PathStyleExtension } from '@deck.gl/extensions'
-import { altColor } from '../utils/scales.js'
+import { altColor, altSize } from '../utils/scales.js'
 import { destPoint } from '../utils/geo.js'
 
 const dashExt = new PathStyleExtension({ dash: true })
@@ -169,7 +169,8 @@ export function buildFlightLayers({ flights, trails, selectedHex, selectedRoute,
       pickable: true,
       getIcon: () => PLANE_ICON,
       getPosition: (d) => d.coord,
-      getSize: (d) => (d.hex === selectedHex ? 34 : d.onGround ? 16 : 24),
+      // 颜色 + 大小双编码高度:越高图标越大(地面/未知固定最小)
+      getSize: (d) => (d.hex === selectedHex ? 34 : d.onGround ? 14 : altSize(d.altM)),
       sizeUnits: 'pixels',
       getColor: (d) => (d.onGround ? [150, 155, 170, 180] : [...altColor(d.altM), 245]),
       getAngle: (d) => -(d.track || 0),

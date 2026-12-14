@@ -1,4 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
+import { FRONTEND_TIMEOUTS } from './timeouts.js'
+import { readWorkerHeaders } from '../utils/responseHeaders.js'
 
 // 航班位置统一走 Worker:主源 adsb.lol、备源 adsb.fi(均由 Worker 合并/缓存)
 // 浏览器直连 airplanes.live 已对非 feeder IP 返回 403,不再使用
@@ -27,8 +29,11 @@ export function sourceLabel(header, bodySource) {
   return raw && raw !== 'none' ? raw : null
 }
 
-// adsb.lol / adsb.fi 均为 readsb 格式
-export function normalize(d, fetchedAt) {
+// adsb.lol / adsb.fi 均为 readsb 格式。
+// cacheAgeMs:Worker 边缘缓存 HIT 时,响应体里的 data.now 是服务端抓取时刻,
+// 本地 Date.now() 可能已过去 180s;位置年龄必须把这段缓存停留算进去(A-01)。
+export function normalize(d, fetchedAt, cacheAgeMs = 0) {
+  const cachedS = Number.isFinite(Number(cacheAgeMs)) ? Math.max(0, Number(cacheAgeMs)) / 1000 : 0
   return (d.ac || [])
     .filter((a) => a.lat != null && a.lon != null && Math.abs(a.lat) <= 90 && Math.abs(a.lon) <= 180)
     .map((a) => {
@@ -36,6 +41,8 @@ export function normalize(d, fetchedAt) {
       const altFt = typeof a.alt_baro === 'number' ? a.alt_baro : null
       // seen_pos:距上一次位置更新的秒数,比“抓取时刻”更真实
       const ageS = Number.isFinite(a.seen_pos) ? Math.max(0, a.seen_pos) : 0
+      // 保留精确值用于 180s 过滤(四舍五入会把 180.4s 的旧位置放进来)
+      const effectiveAgeS = ageS + cachedS
       return {
         hex: a.hex,
         callsign: (a.flight || '').trim() || (a.r || '').trim() || a.hex.toUpperCase(),
@@ -51,8 +58,9 @@ export function normalize(d, fetchedAt) {
         squawk: a.squawk || '',
         emergency: emergencyOf(a),
         distKm: a.dst != null ? Math.round(a.dst * 1.852) : null,
+        // 时间戳与位置年龄使用同一口径(服务端抓取时刻 + 缓存停留),详情/轨迹不会互相矛盾
         time: fetchedAt - ageS * 1000,
-        posAgeS: Math.round(ageS),
+        posAgeS: effectiveAgeS,
       }
     })
     .filter((f) => f.posAgeS <= 180) // 超过 3 分钟未更新的位置不再展示
@@ -65,7 +73,10 @@ function signalWithTimeout(ctrl, ms) {
 }
 
 export function useFlights(center, enabled) {
-  const [state, setState] = useState({ flights: [], loading: false, error: null, updatedAt: null, source: null, trailsVersion: 0 })
+  const [state, setState] = useState({
+    flights: [], loading: false, error: null, updatedAt: null, source: null,
+    cache: null, stale: false, staleAgeMs: null, retryAfterS: null, trailsVersion: 0,
+  })
   const trailsRef = useRef(new Map()) // hex → [{coord, altM, time}]
   const centerRef = useRef(center)
   centerRef.current = center
@@ -81,7 +92,7 @@ export function useFlights(center, enabled) {
     const [lon, lat] = centerRef.current
     try {
       const r = await fetch(`${API}/flights?lat=${lat.toFixed(2)}&lon=${lon.toFixed(2)}&dist=250`, {
-        signal: signalWithTimeout(ctrl, 15000),
+        signal: signalWithTimeout(ctrl, FRONTEND_TIMEOUTS.flights),
       })
       if (seq !== seqRef.current) return
       if (!r.ok) throw new Error(`HTTP ${r.status}`)
@@ -89,9 +100,18 @@ export function useFlights(center, enabled) {
       if (seq !== seqRef.current) return
       if (data?.error) throw new Error(data.error)
 
-      const fetchedAt = Date.now()
-      const flights = normalize(data, fetchedAt)
-      const source = sourceLabel(r.headers.get('X-Source'), data?.source)
+      // 以响应体 data.now 为服务端抓取时刻(缺失/null 才回退本地时钟):
+      // 180s 边缘缓存 HIT 时,本地 Date.now() 会比真实抓取晚最多 3 分钟。
+      // Number(null) 会变成 0,必须显式排除 null/空串。
+      const rawNow = data?.now
+      const serverNow = rawNow == null || rawNow === '' ? NaN : Number(rawNow)
+      const localNow = Date.now()
+      // 服务端时钟超前时钳到本机当前时间,避免出现未来抓取时刻与负年龄
+      const fetchedAt = Number.isFinite(serverNow) ? Math.min(serverNow, localNow) : localNow
+      const cacheAgeMs = Math.max(0, localNow - fetchedAt)
+      const flights = normalize(data, fetchedAt, cacheAgeMs)
+      const signals = readWorkerHeaders(r.headers)
+      const source = sourceLabel(signals.source, data?.source)
 
       // 轨迹累积:每次轮询追加新位置,选中的飞机即可画出历史航路
       const trails = trailsRef.current
@@ -115,6 +135,11 @@ export function useFlights(center, enabled) {
         error: null,
         updatedAt: fetchedAt,
         source,
+        // Worker 响应头契约:X-Cache / X-Stale / X-Stale-Age / Retry-After
+        cache: signals.cache,
+        stale: signals.stale,
+        staleAgeMs: signals.staleAgeMs,
+        retryAfterS: signals.retryAfterS,
         trailsVersion: s.trailsVersion + 1,
       }))
     } catch (e) {

@@ -39,6 +39,19 @@ export const COPY = {
     globeRetry: '重新加载卫星地球',
     // 使用指南面板同样是按需懒加载的独立 chunk
     helpLoading: '使用指南加载中…',
+    // 地震热力图的懒加载状态说明(A-40):失败时图例必须回退到散点口径
+    heatmap: {
+      fallbackNote: '热力图模块加载失败，已回退为散点：颜色与圆圈大小 = 震级 · 扩散圈 = 24h 内 M4.5+',
+      fallbackNoteDepth: '热力图模块加载失败，已回退为散点：颜色 = 震源深度，圆圈大小 = 震级，白色外圈 = 深度 ≥70 km',
+      loadingNote: '热力图层加载中，当前地图以散点占位',
+    },
+    // 全局错误边界(A-35):生产只显示通用中文说明,不暴露调用栈/内部路径
+    errorBoundary: {
+      title: '页面遇到错误',
+      detail: '应用遇到意外问题。请刷新页面重试；已加载的设置不会丢失。',
+      reload: '刷新页面',
+      devTitle: '开发模式错误详情',
+    },
   },
 
   typhoon: {
@@ -52,6 +65,15 @@ export const COPY = {
       demo: (reason) => `实时数据源不可用：${reason}，当前显示演示数据，${RETRY}。`,
     },
     footnote: '数据源：中央气象台 / 浙江水利 / USGS · 信息仅供参考，请以官方预警为准',
+    // Worker X-Source / X-Cache 的可读来源说明（主源 / 上一年度回退 / 缓存副本）
+    originNote: {
+      direct: 'istrongcloud · 直连主源',
+      primary: 'istrongcloud · Worker 主源',
+      fallback: 'istrongcloud · 回退上一年度',
+      unknown: 'istrongcloud · 来源未知',
+      cacheHit: '边缘缓存',
+      stale: (age) => `陈旧副本${age ? `（${age}前）` : ''}`,
+    },
   },
 
   quake: {
@@ -85,6 +107,10 @@ export const COPY = {
       },
     },
     footnote: '数据源：adsb.lol / adsb.fi 社区 ADS-B 网络（免费）· 覆盖：视野中心 463km 半径（虚线圈），移动地图自动加载 · 60s 刷新（Worker 边缘缓存 180s，保护免费配额）· 选中飞机自动拉取服务端历史轨迹（KV 持续记录）+ 本地实时累积',
+    sourceNote: {
+      cacheHit: '边缘缓存',
+      stale: (age) => `陈旧副本${age ? `（${age}前）` : ''}`,
+    },
   },
 
   satellite: {
@@ -166,7 +192,9 @@ export function emergencyLabel(code) {
 }
 
 // 相对时间:刚刚 / N 秒前 / N 分钟前 / N 小时前 / N 天前
+// 非有限时间戳返回“—”,绝不输出“NaN 天前”(A-32)。
 export function timeAgo(t, now) {
+  if (!Number.isFinite(t) || !Number.isFinite(now)) return '—'
   const s = Math.max(0, Math.floor((now - t) / 1000))
   if (s < 5) return COPY.common.justNow
   if (s < 60) return `${s} 秒前`

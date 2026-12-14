@@ -1,6 +1,6 @@
 // GeoPulse 数据代理:统一 CORS + 边缘缓存,前端只访问本 Worker
 // /flights?lat=&lon=&dist=   实时航班(adsb.lol 主源,adsb.fi 备源,边缘缓存 180s)
-//                            缓存未命中时"搭便车"把区域内飞机位置记入 KV(写入节流 600s)
+//                            缓存未命中时"搭便车"把区域内飞机位置交给 TrailHub DO 串行记入 KV
 // /trail?icao24=&lat=&lon=   服务端历史轨迹(KV,只要有访客看过该区域就有积累)
 // /route?callsign=           航线信息:航司/起降机场(adsbdb,缓存 24h)
 // /photo?hex=                飞机照片(planespotters 要求合规 UA,必须代理,缓存 24h)
@@ -9,10 +9,14 @@
 // /tle?group= /satcat        卫星 TLE / 卫星档案(CelesTrak 主源 + 站点快照兜底,服务端代理)
 // /ais                       AIS WebSocket(aisstream,DO 单例复用,Key 仅存 Worker secret)
 
+import { prepareTrailPlanes, TRAIL_HUB_OBJECT_NAME } from './TrailHub.js'
+import { AIS_ERROR_CATEGORIES, AIS_DATA_KINDS } from './AISHub.js'
+
 const CORS = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Methods': 'GET, OPTIONS',
-  'Access-Control-Expose-Headers': 'X-Cache, X-Source, X-Stale, X-Stale-Age, X-Upstream-Error, X-Upstream-Name',
+  // Retry-After 必须在 CORS 白名单里,否则跨域前端读不到 503 去重响应的退避秒数(A-38)
+  'Access-Control-Expose-Headers': 'X-Cache, X-Source, X-Stale, X-Stale-Age, X-Upstream-Error, X-Upstream-Name, Retry-After',
   'Access-Control-Max-Age': '86400',
 }
 
@@ -33,7 +37,9 @@ const json = (obj, status = 200, extra = {}) =>
 // 可审计的上游计划(测试直接断言这些值,防止回退成硬编码 9000ms)。
 // /tle 与 /satcat 的上游响应是 2~3MB,CelesTrak 对数据中心 IP 常常需要 10s 以上,
 // 旧的 9000ms 硬超时会让 /tle 稳定返回 502 TimeoutError(线上实测 9.6s 即 502)。
+// /flights 的 9000ms 是每个源各自的预算,主源 + 备源最坏 18s(A-11 契约)。
 export const UPSTREAM = {
+  '/flights': { timeoutMs: 9000, attempts: 1, staleTtl: 0, retryDelayMs: 0 },
   '/route': { timeoutMs: 9000, attempts: 1, staleTtl: 0, retryDelayMs: 0 },
   '/photo': { timeoutMs: 9000, attempts: 1, staleTtl: 0, retryDelayMs: 0 },
   '/typhoon/list': { timeoutMs: 9000, attempts: 1, staleTtl: 0, retryDelayMs: 0 },
@@ -46,13 +52,23 @@ export const UPSTREAM = {
 // 否则前端等待上限会被拉长到不可接受(前端镜像常量见 src/hooks/tleStats.js)。
 export const TLE_FALLBACK_PLAN = { timeoutMs: 15000, attempts: 1, staleTtl: 604800, retryDelayMs: 0 }
 
+// /satcat 站点快照兜底(与 /tle 同款,但预算更短):前端 SATCAT_TIMEOUT_MS 仍覆盖
+// 30s×2+500ms 主源 + 12s 快照 = 72.5s < 75.5s(A-11/A-34)。
+export const SATCAT_FALLBACK_PLAN = { timeoutMs: 12000, attempts: 1, staleTtl: 604800, retryDelayMs: 0 }
+
 // 单个上游计划的最坏合法时延:超时 × 尝试 + 重试间隔
 export const upstreamWorstCaseMs = (plan) =>
   plan.timeoutMs * Math.max(1, plan.attempts || 1)
   + (plan.retryDelayMs || 0) * (Math.max(1, plan.attempts || 1) - 1)
 
-// /tle 全链路(主源 + 备用源)最坏时延:前端等待上限必须覆盖它(tests/tle-budget.test.js 锁定)
+// 各端点全链路最坏时延:前端超时常量(src/hooks/timeouts.js)必须覆盖这些值
 export const tleWorstCaseMs = () => upstreamWorstCaseMs(UPSTREAM['/tle']) + upstreamWorstCaseMs(TLE_FALLBACK_PLAN)
+export const satcatWorstCaseMs = () => upstreamWorstCaseMs(UPSTREAM['/satcat']) + upstreamWorstCaseMs(SATCAT_FALLBACK_PLAN)
+// 主源失败或空结果后还会再打备源,两份预算都要计入
+export const flightsWorstCaseMs = () => upstreamWorstCaseMs(UPSTREAM['/flights']) + upstreamWorstCaseMs(UPSTREAM['/flights'])
+// 台风列表主源失败会回退上一年文件,两份 9s 计划
+export const typhoonListWorstCaseMs = () => upstreamWorstCaseMs(UPSTREAM['/typhoon/list']) + upstreamWorstCaseMs(UPSTREAM['/typhoon/list'])
+export const typhoonDetailWorstCaseMs = () => upstreamWorstCaseMs(UPSTREAM['/typhoon/detail'])
 
 const DEDUP_RE = /has not updated|too many requests/i
 const delay = (ms) => (ms > 0 ? new Promise((r) => setTimeout(r, ms)) : Promise.resolve())
@@ -71,12 +87,15 @@ export function countTleRecords(text) {
   return n
 }
 
-const staleCopy = (body, contentType, staleTtl) => new Response(body, {
+// stale 副本同时保留最近一次成功回源的来源,陈旧兜底时仍能如实显示
+// “primary/fallback + 上游名”,而不是丢掉 X-Source/X-Upstream-Name(A-38)。
+const staleCopy = (body, contentType, staleTtl, sourceHeaders = {}) => new Response(body, {
   status: 200,
   headers: {
     'Content-Type': contentType,
     'Cache-Control': `public, max-age=${staleTtl}`,
     'X-Stored-At': String(Date.now()),
+    ...sourceHeaders,
   },
 })
 
@@ -88,6 +107,10 @@ async function cachedProxy(upstreamUrl, ttl, ctx, opts = {}) {
     minBytes = 0,
     minRecords = 0,
     plan = { timeoutMs: 9000, attempts: 1, staleTtl: 0, retryDelayMs: 0 },
+    // 浏览器侧 Cache-Control 与内部边缘 TTL 分离(A-07):
+    // /tle 面向浏览器必须 no-cache(强制刷新/普通刷新都回源校验),
+    // 但写入 caches.default 的副本仍用 ttl(7200s)控制边缘 TTL。
+    browserCacheControl = null,
     // 多源回退:每个源可自带 contentType / minBytes / minRecords / plan / asStale。
     //   asStale=true 的源(站点构建快照)只写 stale 副本、响应显式标 STALE,
     //   绝不冒充"新鲜回源",也不污染 2h 的新鲜缓存。
@@ -100,6 +123,7 @@ async function cachedProxy(upstreamUrl, ttl, ctx, opts = {}) {
   if (hit) {
     const out = new Response(hit.body, hit)
     out.headers.set('X-Cache', 'HIT')
+    if (browserCacheControl) out.headers.set('Cache-Control', browserCacheControl)
     Object.entries(CORS).forEach(([k, v]) => out.headers.set(k, v))
     return out
   }
@@ -167,8 +191,8 @@ async function cachedProxy(upstreamUrl, ttl, ctx, opts = {}) {
       }
 
       const ct = (up.headers.get('content-type') || '').toLowerCase()
-      if (target.contentType === 'application/json' && ct.includes('text/html')) {
-        // 上游把错误页/维护页当 200 返回时,不要污染缓存
+      if (ct.includes('text/html')) {
+        // 上游把错误页/维护页当 200 返回时,不要污染缓存(/tle、/satcat 的大响应尤其要防)
         lastCode = 'UPSTREAM_BAD_BODY'
         lastErr = 'upstream returned html'
         lastStatus = up.status
@@ -204,11 +228,13 @@ async function cachedProxy(upstreamUrl, ttl, ctx, opts = {}) {
 
       const sourceHeader = target.index === 0 ? 'primary' : 'fallback'
 
+      const sourceHeaders = { 'X-Source': sourceHeader, 'X-Upstream-Name': target.name }
+
       if (target.asStale) {
         // 兜底源(站点构建快照):只写 stale 副本,响应显式标 STALE + 上游失败原因码。
         // 这保证"有 stale 兜底机制却永远没有副本"的空壳状态不再出现:
-        // 只要站点快照可达,/tle 就一定有一份可用副本,并且绝不冒充实时回源。
-        if (staleKey) ctx.waitUntil(cache.put(staleKey, staleCopy(body, target.contentType, plan.staleTtl)))
+        // 只要站点快照可达,/tle、/satcat 就一定有一份可用副本,并且绝不冒充实时回源。
+        if (staleKey) ctx.waitUntil(cache.put(staleKey, staleCopy(body, target.contentType, plan.staleTtl, sourceHeaders)))
         return new Response(body, {
           status: 200,
           headers: {
@@ -229,7 +255,7 @@ async function cachedProxy(upstreamUrl, ttl, ctx, opts = {}) {
         status: 200,
         headers: {
           'Content-Type': target.contentType,
-          'Cache-Control': `public, max-age=${ttl}`,
+          'Cache-Control': browserCacheControl || `public, max-age=${ttl}`,
           'X-Content-Type-Options': 'nosniff',
           ...CORS,
           'X-Cache': 'MISS',
@@ -237,9 +263,23 @@ async function cachedProxy(upstreamUrl, ttl, ctx, opts = {}) {
           'X-Upstream-Name': target.name,
         },
       })
-      if (ttl >= 60) ctx.waitUntil(cache.put(cacheKey, res.clone()))
+      // 写入 caches.default 的副本必须单独构造:浏览器侧 no-cache 不能连带把边缘 TTL 变成 0
+      if (ttl >= 60) {
+        const cached = new Response(body, {
+          status: 200,
+          headers: {
+            'Content-Type': target.contentType,
+            'Cache-Control': `public, max-age=${ttl}`,
+            'X-Content-Type-Options': 'nosniff',
+            ...CORS,
+            'X-Cache': 'MISS',
+            ...sourceHeaders,
+          },
+        })
+        ctx.waitUntil(cache.put(cacheKey, cached))
+      }
       // 任何一次成功回源都必须落下 stale 副本(兜底语义的前提是有副本)
-      if (staleKey) ctx.waitUntil(cache.put(staleKey, staleCopy(body, target.contentType, plan.staleTtl)))
+      if (staleKey) ctx.waitUntil(cache.put(staleKey, staleCopy(body, target.contentType, plan.staleTtl, sourceHeaders)))
       return res
     }
   }
@@ -254,6 +294,9 @@ async function cachedProxy(upstreamUrl, ttl, ctx, opts = {}) {
       out.headers.set('X-Stale', '1')
       out.headers.set('X-Stale-Age', String(storedAt ? Math.max(0, Math.round((Date.now() - storedAt) / 1000)) : 0))
       out.headers.set('X-Upstream-Error', lastCode)
+      // 旧版本存下的 stale 副本没有来源头:明确标记为 stale,不要伪造 primary/fallback
+      if (!out.headers.get('X-Source')) out.headers.set('X-Source', 'stale')
+      if (!out.headers.get('X-Upstream-Name')) out.headers.set('X-Upstream-Name', 'stale')
       out.headers.set('Cache-Control', 'no-store')
       Object.entries(CORS).forEach(([k, v]) => out.headers.set(k, v))
       return out
@@ -285,45 +328,63 @@ const TLE_MIN_BYTES = 10000
 // active 组完整星历约 1.5 万条;低于 5000 条基本可以断定响应被截断或上游异常
 const TLE_ACTIVE_MIN_RECORDS = 5000
 
+// /satcat 站点快照与主源使用同一格式/体积守卫(约 6 万行 CSV,远大于 100 kB)
+const SATCAT_CONTENT_TYPE = 'text/csv; charset=utf-8'
+const SATCAT_MIN_BYTES = 100000
+
 const GRID = (v) => Math.round(v * 2) / 2
 
-// 搭便车记录:把一次上游响应里的飞机位置追加进该网格的 KV 轨迹
-// KV 免费额度 1000 写/天 → 每网格写入节流 600s(单格 ≈ 144 写/天),
-// 只记最近 150 架、空结果不写,避免触发配额上限
-const TRAIL_WRITE_MS = 600000
-async function recordTrails(env, cell, planes, now) {
-  if (!planes?.length) return
+// 搭便车记录:把一次上游响应里的飞机位置交给单例 TrailHub DO,
+// 由 DO 串行执行 get→merge→put 并维护全局每日写入预算(A-31)。
+// KV 键名/格式/600s 节流/150 架/60 点/6h TTL 均保持不变,旧航迹继续可读。
+// 无 binding(本地测试/自建未配 DO)时明确跳过并只打印一次固定诊断,绝不无预算直写 KV。
+let trailHubUnboundLogged = false
+export async function recordTrails(env, cell, planes, now) {
+  if (!Array.isArray(planes) || !planes.length) return
+  let prepared
   try {
-    const key = `trail:${cell}`
-    const existing = (await env.TRAILS.get(key, 'json')) || { updated: 0, planes: {} }
-    if (now - existing.updated < TRAIL_WRITE_MS) return
-    const cutoff = now - 6 * 3600e3
-    const ts = Math.round(now / 1000)
-    const near = planes
-      .filter((a) => a.hex && Number.isFinite(a.lat) && Number.isFinite(a.lon)
-        && Math.abs(a.lat) <= 90 && Math.abs(a.lon) <= 180)
-      .sort((a, b) => (a.dst ?? 1e9) - (b.dst ?? 1e9))
-      .slice(0, 150)
-    for (const a of near) {
-      const altM = a.alt_baro === 'ground' ? 0 : typeof a.alt_baro === 'number' ? Math.round(a.alt_baro * 0.3048) : null
-      const arr = existing.planes[a.hex] || []
-      arr.push([ts, +(+a.lon).toFixed(3), +(+a.lat).toFixed(3), altM])
-      existing.planes[a.hex] = arr.slice(-60) // 每机最多 60 点(10 分钟间隔 ≈ 10 小时航路)
+    prepared = prepareTrailPlanes(planes)
+  } catch {
+    console.warn('trail_prepare_failed')
+    return
+  }
+  if (!prepared.length) return
+  const hub = env?.TRAIL_HUB
+  if (!hub || typeof hub.idFromName !== 'function' || typeof hub.get !== 'function') {
+    if (!trailHubUnboundLogged) {
+      trailHubUnboundLogged = true
+      console.warn('trail_hub_unbound', { cell })
     }
-    for (const [hex, arr] of Object.entries(existing.planes)) {
-      const kept = arr.filter((pt) => pt[0] * 1000 > cutoff)
-      if (kept.length) existing.planes[hex] = kept
-      else delete existing.planes[hex]
+    return
+  }
+  try {
+    const id = hub.idFromName(TRAIL_HUB_OBJECT_NAME)
+    const res = await hub.get(id).fetch('https://trail-hub.internal/record', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ cell, now, planes: prepared }),
+    })
+    if (!res.ok) {
+      console.warn('trail_hub_request_failed', { status: res.status })
+      return
     }
-    existing.updated = now
-    await env.TRAILS.put(key, JSON.stringify(existing), { expirationTtl: 21600 })
-  } catch { /* KV 配额耗尽等失败静默跳过,不影响主响应 */ }
+    const out = await res.json().catch(() => null)
+    if (out && out.ok === false) {
+      console.warn('trail_record_rejected', { reason: out.skipped || out.error || 'unknown' })
+    }
+  } catch (e) {
+    // 只记录错误类别,不记录机号/坐标明细;主响应已经返回,这里不能抛出
+    console.warn('trail_hub_error', { name: typeof e?.name === 'string' ? e.name : 'Error' })
+  }
 }
 
 const FLIGHT_UA = 'GeoPulse/1.0 (aircraft tracker; +https://geopulse.guofeng.me)'
 
 async function fetchAircraft(url, fallbackUrl) {
-  const res = await fetch(url, { headers: { 'User-Agent': FLIGHT_UA }, signal: AbortSignal.timeout(9000) })
+  const res = await fetch(url, {
+    headers: { 'User-Agent': FLIGHT_UA },
+    signal: AbortSignal.timeout(UPSTREAM['/flights'].timeoutMs),
+  })
   if (!res.ok) throw new Error(`${url.includes('adsb.fi') ? 'adsb.fi' : 'adsb.lol'} ${res.status}`)
   const data = await res.json()
   const ac = Array.isArray(data?.ac) ? data.ac : Array.isArray(data?.aircraft) ? data.aircraft : []
@@ -406,7 +467,42 @@ const AIS_ORIGIN_OK = (origin) =>
   /^https:\/\/([a-z0-9-]+\.)?geopulse\.pages\.dev$/.test(origin) ||
   /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin)
 
+const AIS_ERROR_CATEGORY_SET = new Set(AIS_ERROR_CATEGORIES)
+const AIS_DATA_KIND_SET = new Set(AIS_DATA_KINDS)
+const safeInt = (v, max = Number.MAX_SAFE_INTEGER) =>
+  (Number.isFinite(v) ? Math.max(0, Math.min(max, Math.floor(v))) : 0)
+
+// /ais/status 的显式白名单(A-09):即使 DO 未来多返回字段,
+// 公开响应也只会包含这些稳定字段;lastError 只含类别+时间戳,原始报文永不外泄。
+export function sanitizeAisStatus(raw, keyConfigured = false) {
+  const r = raw && typeof raw === 'object' ? raw : {}
+  const err = r.lastError
+  const lastError = err && typeof err === 'object'
+    && AIS_ERROR_CATEGORY_SET.has(err.category) && Number.isFinite(err.at)
+    ? { category: err.category, at: Math.floor(err.at) }
+    : null
+  return {
+    keyConfigured: Boolean(keyConfigured || r.keyConfigured),
+    clients: safeInt(r.clients, 1000),
+    connecting: Boolean(r.connecting),
+    retry: safeInt(r.retry, 100),
+    reconnectInMs: safeInt(r.reconnectInMs, 24 * 3600e3),
+    upstream: Number.isFinite(r.upstream) && r.upstream >= 0 && r.upstream <= 3 ? r.upstream : null,
+    subscribed: Boolean(r.subscribed),
+    msgEvents: safeInt(r.msgEvents),
+    validMessages: safeInt(r.validMessages),
+    errorFrames: safeInt(r.errorFrames),
+    invalidFrames: safeInt(r.invalidFrames),
+    decodeErrors: safeInt(r.decodeErrors),
+    consecutiveErrors: safeInt(r.consecutiveErrors, 1000),
+    firstType: AIS_DATA_KIND_SET.has(r.firstType) ? r.firstType : null,
+    lastError,
+    lastMessageAt: Number.isFinite(r.lastMessageAt) ? r.lastMessageAt : null,
+  }
+}
+
 export { AISHub } from './AISHub.js'
+export { TrailHub } from './TrailHub.js'
 
 export default {
   async fetch(request, env, ctx) {
@@ -447,14 +543,22 @@ export default {
         `https://data.istrongcloud.com/v2/data/complex/${year}.json`,
         300,
         ctx,
-        { fallbackUrl: `https://data.istrongcloud.com/v2/data/complex/${year - 1}.json`, minBytes: 100 }
+        {
+          fallbackUrl: `https://data.istrongcloud.com/v2/data/complex/${year - 1}.json`,
+          minBytes: 100,
+          // 主源 9s + 上一年回退 9s = 18s;前端台风列表超时必须 ≥ 这个预算(A-11)
+          plan: UPSTREAM['/typhoon/list'],
+        }
       )
     }
 
     if (p === '/typhoon/detail') {
       const id = url.searchParams.get('id') || ''
       if (!/^[A-Za-z0-9_-]{1,20}$/.test(id)) return json({ error: 'bad id' }, 400)
-      return cachedProxy(`https://data.istrongcloud.com/v2/data/complex/${id}.json`, 300, ctx, { minBytes: 100 })
+      return cachedProxy(`https://data.istrongcloud.com/v2/data/complex/${id}.json`, 300, ctx, {
+        minBytes: 100,
+        plan: UPSTREAM['/typhoon/detail'],
+      })
     }
 
     // 卫星 TLE/档案:CelesTrak 对浏览器 Origin 请求返回 403,必须服务端代理。
@@ -484,24 +588,62 @@ export default {
       }
       return cachedProxy(
         `https://celestrak.org/NORAD/elements/gp.php?GROUP=${group}&FORMAT=tle`,
-        7200, // 2h,与 CelesTrak 数据更新周期一致
+        7200, // 内部边缘 TTL 2h,与 CelesTrak 数据更新周期一致
         ctx,
-        { contentType: TLE_CONTENT_TYPE, minBytes: TLE_MIN_BYTES, plan: UPSTREAM['/tle'], sources }
+        {
+          contentType: TLE_CONTENT_TYPE,
+          minBytes: TLE_MIN_BYTES,
+          plan: UPSTREAM['/tle'],
+          sources,
+          // 浏览器侧不缓存(no-cache):手动 ⟳/普通刷新都会回源校验,
+          // 但边缘 caches.default 仍按 7200s 命中(A-07)
+          browserCacheControl: 'no-cache',
+        }
       )
     }
 
+    // 卫星档案:CelesTrak satcat.csv 同样常被数据中心 IP 拒绝/超时。
+    // 降级链与 /tle 一致:主源 → 站点构建快照(只写 stale 副本,显式 STALE)
+    // → 边缘 stale 副本 → 502 + 原因码;绝不用旧副本冒充新鲜回源(A-34)。
     if (p === '/satcat') {
+      const satcatUrl = 'https://celestrak.org/pub/satcat.csv'
+      const satcatSources = [{
+        name: 'celestrak',
+        url: satcatUrl,
+        contentType: SATCAT_CONTENT_TYPE,
+        minBytes: SATCAT_MIN_BYTES,
+      }, {
+        name: 'snapshot',
+        url: `${snapshotOrigin(env)}/data/satcat.csv`,
+        contentType: SATCAT_CONTENT_TYPE,
+        minBytes: SATCAT_MIN_BYTES,
+        asStale: true,
+        plan: SATCAT_FALLBACK_PLAN,
+      }]
       return cachedProxy('https://celestrak.org/pub/satcat.csv', 86400, ctx, {
-        contentType: 'text/csv; charset=utf-8',
-        minBytes: 100000,
+        contentType: SATCAT_CONTENT_TYPE,
+        minBytes: SATCAT_MIN_BYTES,
         plan: UPSTREAM['/satcat'],
+        sources: satcatSources,
       })
     }
 
-    // 运维诊断:AIS 上游连接状态(不含 Key),用于判断是 Key 失效还是边缘 IP 被拒
+    // 运维诊断:AIS 上游连接状态(仅稳定类别/计数,不含 Key、原始错误、订阅报文)
     if (p === '/ais/status') {
-      const id = env.AIS_HUB.idFromName('global-v5')
-      return env.AIS_HUB.get(id).fetch(new Request('https://ais.internal/status'))
+      if (!env.AIS_HUB || typeof env.AIS_HUB.idFromName !== 'function') {
+        return json({ error: 'AIS status unavailable', code: 'AIS_HUB_UNBOUND' }, 503, { 'Cache-Control': 'no-store' })
+      }
+      try {
+        const id = env.AIS_HUB.idFromName('global-v5')
+        const res = await env.AIS_HUB.get(id).fetch(new Request('https://ais.internal/status'))
+        if (!res.ok) {
+          return json({ error: 'AIS status unavailable', code: 'AIS_STATUS_UNAVAILABLE' }, 502, { 'Cache-Control': 'no-store' })
+        }
+        const raw = await res.json().catch(() => null)
+        return json(sanitizeAisStatus(raw, Boolean(env.AIS_API_KEY)), 200, { 'Cache-Control': 'no-store' })
+      } catch {
+        return json({ error: 'AIS status unavailable', code: 'AIS_STATUS_UNAVAILABLE' }, 502, { 'Cache-Control': 'no-store' })
+      }
     }
 
     // AIS 实时流代理:Durable Object 单例共享一条 aisstream 连接(免费账号仅 1 并发)
@@ -510,6 +652,9 @@ export default {
       if (request.headers.get('Upgrade') !== 'websocket') return json({ error: 'expect websocket' }, 426)
       if (!AIS_ORIGIN_OK(request.headers.get('Origin'))) return json({ error: 'origin not allowed' }, 403)
       if (!env.AIS_API_KEY) return json({ error: 'AIS_API_KEY not set' }, 500)
+      if (!env.AIS_HUB || typeof env.AIS_HUB.idFromName !== 'function') {
+        return json({ error: 'AIS_HUB not configured' }, 503)
+      }
       const id = env.AIS_HUB.idFromName('global-v5')
       return env.AIS_HUB.get(id).fetch(request)
     }

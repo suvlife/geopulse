@@ -82,12 +82,28 @@ export function measureFirstScreen(distDir) {
   }
 }
 
+/** 纯函数判定:同时检查 gzip 与 raw 两项预算,并拒绝空/无法度量的 dist(A-08) */
+export function evaluateBudget(m) {
+  const valid = Boolean(m && Array.isArray(m.entry) && m.entry.length > 0
+    && Array.isArray(m.files) && m.files.length > 0
+    && Number.isFinite(m.gzipKB) && Number.isFinite(m.rawKB))
+  if (!valid) return { valid: false, ok: false, overGzip: false, overRaw: false }
+  const overGzip = m.gzipKB > BASELINE_GZIP_KB
+  const overRaw = m.rawKB > BASELINE_RAW_KB
+  return { valid: true, ok: !overGzip && !overRaw, overGzip, overRaw }
+}
+
 const isMain = process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)
 if (isMain) {
   const distDir = resolve(process.argv[2] || process.env.GEOPULSE_DIST || 'dist')
   const m = measureFirstScreen(distDir)
   if (!m) {
     console.error(`[first-screen] 找不到 ${join(distDir, 'index.html')},请先构建(本脚本不触发构建)`)
+    process.exit(2)
+  }
+  const verdict = evaluateBudget(m)
+  if (!verdict.valid) {
+    console.error(`[first-screen] 无法从 ${distDir}/index.html 解析出任何首屏入口/modulepreload,拒绝判定通过`)
     process.exit(2)
   }
   const pad = (s, n) => String(s).padStart(n)
@@ -98,9 +114,17 @@ if (isMain) {
   console.log(`  ${pad((m.rawBytes / 1024).toFixed(2), 9)} kB raw  ${pad((m.gzipBytes / 1024).toFixed(2), 8)} kB gzip  首屏合计`)
   console.log(`  旧基线(db3a416): ${PREVIOUS_BASELINE_RAW_KB} kB raw / ${PREVIOUS_BASELINE_GZIP_KB} kB gzip`)
   console.log(`  当前阈值(2026-12-14 UI 改造，主控裁决): ${BASELINE_RAW_KB} kB raw / ${BASELINE_GZIP_KB} kB gzip`)
-  const over = m.gzipKB > BASELINE_GZIP_KB
-  console.log(over
-    ? `  ✗ 超出基线 ${(m.gzipKB - BASELINE_GZIP_KB).toFixed(2)} kB gzip`
-    : `  ✓ 在基线内(余量 ${(BASELINE_GZIP_KB - m.gzipKB).toFixed(2)} kB gzip)`)
-  process.exit(over ? 1 : 0)
+  if (verdict.overRaw) {
+    console.log(`  ✗ 超出 raw 预算 ${(m.rawKB - BASELINE_RAW_KB).toFixed(2)} kB`)
+  }
+  if (verdict.overGzip) {
+    console.log(`  ✗ 超出 gzip 预算 ${(m.gzipKB - BASELINE_GZIP_KB).toFixed(2)} kB`)
+  }
+  if (verdict.ok) {
+    console.log(
+      `  ✓ 在预算内(raw 余量 ${(BASELINE_RAW_KB - m.rawKB).toFixed(2)} kB, ` +
+      `gzip 余量 ${(BASELINE_GZIP_KB - m.gzipKB).toFixed(2)} kB)`
+    )
+  }
+  process.exit(verdict.ok ? 0 : 1)
 }

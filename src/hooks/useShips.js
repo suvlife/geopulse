@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { generateShips, advanceShips } from '../utils/shipSim.js'
 import { mmsiCountry } from '../data/shipData.js'
 import { COPY } from '../copy.js'
+import { shipRetryDelayMs, SHIP_RETRY_LIMIT } from './shipBackoff.js'
 
 // 数据模式:'demo'(模拟航道演示) | 'live'(真实 AIS,经 Worker 代理)
 // aisstream 免费账号禁止浏览器直连/在客户端保存 Key;
@@ -141,8 +142,6 @@ export function useShips(enabled, bbox = null) {
         }, 30000)
       }
       ws.onmessage = async (e) => {
-        armWatchdog()
-        markLive()
         try {
           // aisstream 消息是二进制(Blob/ArrayBuffer),需转文本;复用同一个 decoder
           let text
@@ -156,16 +155,25 @@ export function useShips(enabled, bbox = null) {
             text = String(e.data)
           }
           const msg = JSON.parse(text)
-          const type = msg.MessageType
+          const type = msg?.MessageType
+          const body = type ? msg.Message?.[type] : null
+          // A-10:上游 error 帧/缺 MessageType/未知类型/结构不完整/非法位置的帧
+          // 一律不得刷新 watchdog、不得 markLive()/清零重连计数;
+          // 连续无效帧由 watchdog + 重连退避最终切演示数据。
+          if (msg?.error != null || body?.error != null) return
+          if (!type || !body || typeof body !== 'object') return
           if (POS_TYPES.has(type)) {
             const pr = msg.Message?.[type]
-            if (!pr) return
+            if (!pr || !Number.isFinite(Number(pr.UserID)) || Number(pr.UserID) <= 0) return
             const meta = msg.MetaData || {}
             const mmsi = String(pr.UserID)
             // AIS 的“不可用”哨兵值(纬度 91 / 经度 181)以及 (0,0) 不能上图
             if (!Number.isFinite(pr.Latitude) || !Number.isFinite(pr.Longitude)) return
             if (Math.abs(pr.Latitude) > 90 || Math.abs(pr.Longitude) > 180) return
             if (pr.Latitude === 0 && pr.Longitude === 0) return
+            // 通过结构 / MMSI / 坐标校验后才是有效 AIS 消息(容量上限不影响存活性)
+            armWatchdog()
+            markLive()
             if (!shipsRef.current.has(mmsi) && shipsRef.current.size >= MAX_SHIPS) return
             const existing = shipsRef.current.get(mmsi)
             const pending = pendingStaticRef.current.get(mmsi)
@@ -197,7 +205,9 @@ export function useShips(enabled, bbox = null) {
             if (!existing) shipsRef.current.set(mmsi, ship)
           } else if (type === 'ShipStaticData') {
             const sd = msg.Message?.ShipStaticData
-            if (!sd) return
+            if (!sd || !Number.isFinite(Number(sd.UserID)) || Number(sd.UserID) <= 0) return
+            armWatchdog()
+            markLive()
             const mmsi = String(sd.UserID)
             const st = {
               name: nameClean(sd.Name) || undefined,
@@ -214,7 +224,9 @@ export function useShips(enabled, bbox = null) {
           } else if (type === 'StaticDataReport') {
             // Class B 静态信息分 A/B 两包:A 包船名,B 包呼号/船型/尺寸
             const sd = msg.Message?.StaticDataReport
-            if (!sd) return
+            if (!sd || !Number.isFinite(Number(sd.UserID)) || Number(sd.UserID) <= 0) return
+            armWatchdog()
+            markLive()
             const mmsi = String(sd.UserID)
             const st = {}
             if (sd.ReportA) st.name = nameClean(sd.ReportA.Name) || undefined
@@ -240,8 +252,9 @@ export function useShips(enabled, bbox = null) {
         const noData = !!ctrl.noData
         ctrl.noData = false
         retryRef.current++
-        const delay = Math.min(30000, 2000 * Math.pow(1.5, retryRef.current))
-        if (retryRef.current > 6) {
+        // 首次约 3s、每次 ×1.5、最长约 22.8s(与 sources/HelpPanel 同一常量来源)
+        const delay = shipRetryDelayMs(retryRef.current)
+        if (retryRef.current > SHIP_RETRY_LIMIT) {
           // 降级文案由 copy.js 生成,面板按 mode 用提示样式展示
           setError(COPY.ship.degraded.demo(COPY.ship.degraded.reasons.retries))
           initDemo()

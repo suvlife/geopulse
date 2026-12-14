@@ -26,7 +26,7 @@ const SPEEDS = [1, 2, 4]
 export default function TyphoonPanel({
   typhoons, activeId, setActiveId, typhoon,
   timeIdx, setTimeIdx, playing, setPlaying, speed, setSpeed,
-  agencies, setAgencies, source, error, now,
+  agencies, setAgencies, source, origin = null, error, now,
   updatedAt = null, status = null, open = true, onToggle = null, onRetry = null,
   revealKey = null,
 }) {
@@ -66,6 +66,7 @@ export default function TyphoonPanel({
         mode="typhoon"
         title="台风追踪"
         icon="🌀"
+        source={origin}
         status={panelStatus}
         open={open}
         onToggle={onToggle}
@@ -92,6 +93,7 @@ export default function TyphoonPanel({
       mode="typhoon"
       title="台风追踪"
       icon="🌀"
+      source={origin}
       status={panelStatus}
       open={open}
       onToggle={onToggle}
@@ -119,7 +121,7 @@ export default function TyphoonPanel({
       </div>
 
       {/* 点选路径点后，台风面板里「当前观测点」的读数就是要展示的详情 */}
-      <div className="stat-grid" data-gp-detail>
+      <div className="stat-grid" data-gp-detail tabIndex={-1} role="group" aria-label="当前台风观测点详情">
         <div className="stat-card">
           <div className="stat-value">{current.wind}<span className="unit"> m/s</span></div>
           <div className="stat-label">中心风速</div>

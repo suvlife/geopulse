@@ -3,6 +3,9 @@
   "private": true,
   "version": "0.1.0",
   "type": "module",
+  "engines": {
+    "node": ">=22.19.0"
+  },
   "scripts": {
     "predev": "node scripts/fetch-tle.mjs",
     "dev": "vite",
@@ -10,7 +13,13 @@
     "build": "vite build",
     "preview": "vite preview",
     "test": "vitest run",
-    "seo:smoke": "node scripts/seo-smoke.mjs"
+    "test:worker": "vitest run tests/tle-worker.test.js tests/tle-worker-headers.test.js tests/flights.test.js tests/ships.test.js tests/worker-remediation.test.js",
+    "seo:smoke": "node scripts/seo-smoke.mjs",
+    "seo:report": "node scripts/seo-report.mjs",
+    "seo:meta-check": "node scripts/seo-meta-check.mjs",
+    "check:budget": "node tests/first-screen-budget.mjs dist",
+    "check:contrast": "node scripts/check-contrast-tokens.mjs --quiet",
+    "check:csp": "node scripts/csp-check.mjs"
   },
   "dependencies": {
     "@deck.gl/aggregation-layers": "^9.0.36",

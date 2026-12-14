@@ -4,11 +4,12 @@
  *
  * 口径
  *   · 色值全部从 src/styles/tokens.css 的 :root 读取（--gp-*），不从这里写死；
- *   · 模块识别色（.app[data-mode] 的 --module）与少量组件字面色从 src/styles.css 读取，
- *     读不到就报错退出（防止样式改了、校验还报旧数）；
+ *   · 模块识别色同样只从 tokens 的 --gp-mode-* 读取；并在 styles.css 校验
+ *     :has 兜底、.app[data-mode]、.panel[data-mode] 三个最终生效选择器都指向同一令牌，
+ *     任一处漂移就报错退出（防止样式改了、校验还报旧数）；
  *   · 半透明表面按浏览器默认合成方式先叠到"最坏底色"上再算：
  *       暗底图 = --gp-bg；亮底图 = 纯白（卫星影像 / 浅色底图最坏情况）。
- *   · 判定线：正文与链接 4.5:1；次要/微标签文字 3:1（同时报告是否达到 4.5:1）；
+ *   · 判定线：正文、链接与普通小字一律 4.5:1（A-37：--gp-text-3 不再降格到 3:1）；
  *     描边只报告不判定（它们不是识别控件的唯一线索）。
  *
  * 用法
@@ -100,12 +101,14 @@ function token(name) {
   return c
 }
 
+const MODE_IDS = ['typhoon', 'quake', 'flight', 'satellite', 'ship']
 const REQUIRED = [
   '--gp-bg', '--gp-bg-elev', '--gp-surface', '--gp-surface-2', '--gp-border', '--gp-border-strong',
   '--gp-text', '--gp-text-2', '--gp-text-3', '--gp-accent', '--gp-accent-2', '--gp-ok', '--gp-warn',
   '--gp-danger', '--gp-radius-sm', '--gp-radius-md', '--gp-radius-lg', '--gp-shadow-sm', '--gp-shadow-md',
   '--gp-shadow-lg', '--gp-space-1', '--gp-space-2', '--gp-space-3', '--gp-space-4', '--gp-space-5',
   '--gp-space-6', '--gp-font-sans', '--gp-font-mono', '--gp-dur-fast', '--gp-dur-base',
+  ...MODE_IDS.map((id) => `--gp-mode-${id}`),
 ]
 const missing = REQUIRED.filter((t) => !(t in tokens))
 if (missing.length) {
@@ -113,15 +116,43 @@ if (missing.length) {
   process.exit(2)
 }
 
-/* 模块识别色：从 styles.css 的 .app[data-mode] 规则里读 */
-const moduleColors = {}
-for (const m of stylesCss.matchAll(/\.app\[data-mode="([a-z]+)"\]\s*\{\s*--module:\s*(#[0-9a-f]{3,8})/gi)) {
-  moduleColors[m[1]] = parseColor(m[2])
+/* 模块识别色：唯一色源在 tokens.css；styles.css 三个最终生效上下文必须都引用同一令牌 */
+const modeToken = (id, suffix = '') => {
+  const name = `--gp-mode-${id}${suffix}`
+  if (!(name in tokens)) {
+    console.error(`tokens.css 缺少模块色令牌 ${name}`)
+    process.exit(2)
+  }
+  return name
 }
-if (Object.keys(moduleColors).length < 5) {
-  console.error('styles.css 里没有读全五个模块的 --module 色')
+const failSelector = (msg) => {
+  console.error(`styles.css 模块色选择器校验失败：${msg}`)
   process.exit(2)
 }
+const SELECTOR_CONTEXTS = [
+  ['app', (id) => `.app[data-mode="${id}"]`],
+  ['panel', (id) => `.panel[data-mode="${id}"]`],
+  ['has', (id) => `.app:where(:has(.tabs .tab:nth-child(${MODE_IDS.indexOf(id) + 1}).active))`],
+]
+for (const [, selectorOf] of SELECTOR_CONTEXTS) {
+  for (const id of MODE_IDS) {
+    const escaped = selectorOf(id).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    // 同一选择器可能出现多次,只有最后一条规则是“最终生效”的;必须校验最后一条。
+    const matches = [...stylesCss.matchAll(new RegExp(`${escaped}\\s*\\{([^}]*)\\}`, 'g'))]
+    if (!matches.length) failSelector(`找不到 ${selectorOf(id)} 的规则`)
+    const decl = matches[matches.length - 1][1]
+    for (const suffix of ['', '-soft', '-line']) {
+      const tok = modeToken(id, suffix)
+      if (!new RegExp(`${suffix ? `--module-${suffix.replace('-', '')}` : '--module'}:\\s*var\\(\\s*${tok}\\s*\\)`).test(decl)) {
+        failSelector(`${selectorOf(id)} 的最终生效 --module${suffix} 未指向 ${tok}`)
+      }
+    }
+    // 若还有后置的裸色值 --module 覆盖,最终生效值就不再来自 token
+    const laterHex = [...stylesCss.matchAll(new RegExp(`${escaped}\\s*\\{\\s*--module:\\s*#`, 'g'))]
+    if (laterHex.length) failSelector(`${selectorOf(id)} 仍有裸色值 --module（色值必须只来自 tokens）`)
+  }
+}
+const moduleColors = Object.fromEntries(MODE_IDS.map((id) => [id, token(modeToken(id))]))
 
 /* 组件字面色：必须真的出现在 styles.css 里，否则说明样式改了而校验没跟上 */
 function literal(hex, where) {
@@ -156,7 +187,8 @@ const add = (fgName, fg, bgName, bgColor, required, note = '') =>
 const TEXT = [
   ['--gp-text', 4.5, '正文'],
   ['--gp-text-2', 4.5, '次要正文'],
-  ['--gp-text-3', 3, '次要/微标签'],
+  // A-37:--gp-text-3 用于 11–12px 普通小字,按 WCAG AA 普通文本要求 4.5:1
+  ['--gp-text-3', 4.5, '次要/微标签'],
 ]
 for (const [name, required, note] of TEXT) {
   for (const [bgName, bgColor] of Object.entries(CONTEXTS)) {
@@ -177,11 +209,14 @@ for (const [name, required, note] of ACCENTS) {
   }
 }
 
-/* 模块色：作为填充时上面压深墨（活动 tab / 播放键 / 跳转链接），作为文字时压在面板上 */
+/* 模块色：作为填充时上面压深墨（活动 tab / 播放键 / 跳转链接），作为文字/图标时压在面板上。
+   三个最终生效上下文（.app / .panel / :has 兜底）共用同一令牌，这里对所有模块逐一校验。 */
 const ink = literal('#05080f', '--ink')
 for (const [mode, color] of Object.entries(moduleColors)) {
   add(`深墨 on --module(${mode})`, ink, '模块色实底', color, 4.5, '活动 tab 文字')
-  add(`--module(${mode}) on 面板@亮底图`, color, '面板@亮底图', panelBright, 3, '模块色图标/箭头')
+  for (const bgName of ['面板@亮底图', '面板@暗底图', '卡片@亮底图', '卡片@暗底图']) {
+    add(`--module(${mode}) on ${bgName}`, color, bgName, CONTEXTS[bgName], 3, '模块色图标/箭头')
+  }
 }
 
 /* 组件组合：字面色压在各自的浅色底上（底再叠到亮底图上） */
@@ -200,7 +235,7 @@ add('--gp-warn on .badge.demo', token('--gp-warn'), '.badge.demo@亮底图',
   onBright('rgba(255, 194, 71, 0.12)'), 4.5, '演示徽标')
 add('--gp-danger on .badge.error', token('--gp-danger'), '.badge.error@亮底图',
   onBright('rgba(255, 90, 90, 0.14)'), 4.5, '错误徽标')
-add('--gp-text-3 on 禁用地图控件', token('--gp-text-3'), '--gp-bg-elev', elev, 3, '禁用态仍可读')
+add('--gp-text-3 on 禁用地图控件', token('--gp-text-3'), '--gp-bg-elev', elev, 4.5, '禁用态仍可读')
 
 /* 只报告不判定：描边 */
 const info = [
@@ -266,7 +301,7 @@ if (asJson) {
   const text3Strong = text3.filter((r) => r.ratio >= 4.5).length
   console.log('')
   console.log(`小计：${judged.length - failed.length}/${judged.length} 个组合达标；不达标 ${failed.length} 个；仅报告 ${results.length - judged.length} 个`)
-  console.log(`其中 --gp-text-3（要求 3:1）在 ${text3Strong}/${text3.length} 个背景上达到 4.5:1`)
+  console.log(`其中 --gp-text-3（要求 4.5:1）在 ${text3Strong}/${text3.length} 个背景上达标`)
   if (failed.length) {
     console.log('不达标组合：')
     for (const r of failed) {

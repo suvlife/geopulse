@@ -1,6 +1,7 @@
 import { CompositeLayer } from '@deck.gl/core'
 import { ScatterplotLayer } from '@deck.gl/layers'
 import { magColor, depthColor, magRadius, HEAT_COLORS } from '../utils/scales.js'
+import { setHeatmapLayerState, resetHeatmapState } from './heatmapState.js'
 
 // ── 热力图按需加载 ───────────────────────────────────────────────
 // @deck.gl/aggregation-layers(HeatmapLayer)只在 quakeParams.heatmap=true 时用得到,
@@ -11,10 +12,16 @@ let heatmapPromise = null
 
 export function loadHeatmapLayer() {
   if (!heatmapPromise) {
+    setHeatmapLayerState('loading')
     heatmapPromise = import('@deck.gl/aggregation-layers').then(
-      (mod) => mod,
+      (mod) => {
+        // Legend / App 订阅同一状态:只有真正拿到 HeatmapLayer 才算 ready
+        setHeatmapLayerState('ready')
+        return mod
+      },
       (err) => {
         heatmapPromise = null // 允许下次切换热力图时重试
+        setHeatmapLayerState('failed')
         console.error('[quakeLayers] 热力图模块加载失败,回退散点显示', err)
         throw err
       }
@@ -26,6 +33,7 @@ export function loadHeatmapLayer() {
 /** 清掉模块级缓存(测试 / HMR 用) */
 export function resetHeatmapLoader() {
   heatmapPromise = null
+  resetHeatmapState()
 }
 
 // 复合图层:chunk 未就绪时渲染散点占位,就绪后换成真正的 HeatmapLayer。
@@ -34,6 +42,8 @@ class LazyHeatmapLayer extends CompositeLayer {
   initializeState() {
     this._disposed = false
     this.state = { HeatmapLayer: null }
+    // 进入 deck 生命周期才真正发起加载;图例据此显示“加载中/回退”
+    if (!heatmapPromise) setHeatmapLayerState('loading')
     loadHeatmapLayer().then(
       (mod) => {
         // 异步回调可能晚于 finalize(用户已切走),此时不能再碰 deck 状态
@@ -51,9 +61,12 @@ class LazyHeatmapLayer extends CompositeLayer {
 
   renderLayers() {
     const { HeatmapLayer } = this.state
-    const { id, data, getPosition, getWeight, radiusPixels, intensity, colorRange, placeholderProps } = this.props
+    const { id, data, getPosition, getWeight, radiusPixels, intensity, colorRange, placeholderProps, placeholderExtraProps } = this.props
     if (!HeatmapLayer) {
-      return placeholderProps ? [new ScatterplotLayer(placeholderProps)] : []
+      const out = placeholderProps ? [new ScatterplotLayer(placeholderProps)] : []
+      // 按深度着色时,失败/加载中的散点占位同样要带深度外圈,否则图例与地图不一致
+      if (placeholderExtraProps) out.push(new ScatterplotLayer(placeholderExtraProps))
+      return out
     }
     return [
       new HeatmapLayer({ id: `${id}-impl`, data, getPosition, getWeight, radiusPixels, intensity, colorRange }),
@@ -83,6 +96,24 @@ export function buildQuakeLayers({ quakes, colorBy, heatmap, onClick }) {
     onClick,
     updateTriggers: { getFillColor: [colorBy] },
   }
+  // 深度 ≥70km 的中深源白色外圈:颜色之外的第二编码通道
+  const deep = colorBy === 'depth'
+    ? quakes.filter((q) => Number.isFinite(q.depth) && q.depth >= 70)
+    : []
+  const depthRingProps = deep.length ? {
+    id: 'quake-depth-rings',
+    data: deep,
+    pickable: false,
+    getPosition: (d) => d.coord,
+    getRadius: (d) => magRadius(d.mag) * 1000,
+    radiusUnits: 'meters',
+    filled: false,
+    stroked: true,
+    getLineColor: [255, 255, 255, 150],
+    lineWidthMinPixels: 1.8,
+    updateTriggers: { getRadius: [] },
+  } : null
+
   if (heatmap) {
     return [
       new LazyHeatmapLayer({
@@ -95,10 +126,17 @@ export function buildQuakeLayers({ quakes, colorBy, heatmap, onClick }) {
         colorRange: HEAT_COLORS,
         // chunk 加载期间(通常 <300ms)先渲染散点,避免地图空白
         placeholderProps: { ...scatterProps, id: 'quake-heat-placeholder' },
+        placeholderExtraProps: depthRingProps,
       }),
     ]
   }
-  return [new ScatterplotLayer(scatterProps)]
+  const layers = [new ScatterplotLayer(scatterProps)]
+  // 按深度着色时,颜色是深度的唯一通道:给 ≥70km 的中深源加白色外圈,
+  // 用“有无外圈/外圈粗细”提供不依赖色相的冗余编码(色觉障碍用户可辨)。
+  if (colorBy === 'depth' && depthRingProps) {
+    layers.push(new ScatterplotLayer(depthRingProps))
+  }
+  return layers
 }
 
 // 动画图层：由 rAF 循环直接驱动，不经过 React 渲染
