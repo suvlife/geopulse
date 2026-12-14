@@ -198,6 +198,22 @@ export class AISHub {
     }
   }
 
+  // 下游客户端断开/发送失败共用:摘除客户端;最后一个访客离开后关闭上游,
+  // 避免 DO 空转计费(下次连接重新建立),沿用旧行为不排程重连。
+  dropClient(client) {
+    this.clients.delete(client)
+    this.clientBox.delete(client)
+    if (this.clients.size) return
+    this.clearOpenTimer()
+    this.connecting = false
+    this.subscribed = false
+    if (this.upstream) {
+      const ws = this.upstream
+      this.upstream = null
+      try { ws.close() } catch {}
+    }
+  }
+
   // 主动摘除旧连接引用并立即排程,不依赖 close 回调最终到达(避免空转/延迟重连)。
   teardownUpstream(ws, code, reason) {
     if (this.upstream !== ws) return
@@ -343,8 +359,7 @@ export class AISHub {
         for (const c of this.clients) {
           if (pos && !inBox(pos[0], pos[1], this.clientBox.get(c))) continue
           try { c.send(data) } catch {
-            this.clients.delete(c)
-            this.clientBox.delete(c)
+            this.dropClient(c)
           }
         }
       })
@@ -413,19 +428,7 @@ export class AISHub {
     this.clients.add(server)
     this.clientBox.set(server, null)
 
-    const drop = () => {
-      this.clients.delete(server)
-      this.clientBox.delete(server)
-      // 最后一个访客离开后关闭上游,避免 DO 空转计费;下次连接重新建立
-      if (!this.clients.size && this.upstream) {
-        const ws = this.upstream
-        this.clearOpenTimer()
-        this.upstream = null
-        this.subscribed = false
-        this.connecting = false
-        try { ws.close() } catch {}
-      }
-    }
+    const drop = () => this.dropClient(server)
     server.addEventListener('close', drop)
     server.addEventListener('error', drop)
 

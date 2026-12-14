@@ -52,8 +52,11 @@ export function resolveFlightTiming(dataNow, localNow, headerCacheAgeMs = null) 
 // 本地 Date.now() 可能已过去 180s;位置年龄必须把这段缓存停留算进去(A-01)。
 export function normalize(d, fetchedAt, cacheAgeMs = 0) {
   const cachedS = Number.isFinite(Number(cacheAgeMs)) ? Math.max(0, Number(cacheAgeMs)) / 1000 : 0
-  return (d.ac || [])
-    .filter((a) => a.lat != null && a.lon != null && Math.abs(a.lat) <= 90 && Math.abs(a.lon) <= 180)
+  return (Array.isArray(d?.ac) ? d.ac : [])
+    // 防御 Worker 旧缓存/异常代理中的 null、非对象或越界元素,避免 normalize 抛错
+    .filter((a) => a && typeof a === 'object'
+      && a.lat != null && a.lon != null
+      && Math.abs(a.lat) <= 90 && Math.abs(a.lon) <= 180)
     .map((a) => {
       const onGround = a.alt_baro === 'ground'
       const altFt = typeof a.alt_baro === 'number' ? a.alt_baro : null
@@ -62,10 +65,12 @@ export function normalize(d, fetchedAt, cacheAgeMs = 0) {
       // 保留精确值用于 180s 过滤(四舍五入会把 180.4s 的旧位置放进来)
       const effectiveAgeS = ageS + cachedS
       return {
-        hex: a.hex,
-        callsign: (a.flight || '').trim() || (a.r || '').trim() || a.hex.toUpperCase(),
-        reg: (a.r || '').trim(),
-        type: (a.t || '').trim(),
+        hex: typeof a.hex === 'string' ? a.hex : '',
+        callsign: (typeof a.flight === 'string' ? a.flight : '').trim()
+          || (typeof a.r === 'string' ? a.r : '').trim()
+          || (typeof a.hex === 'string' ? a.hex.toUpperCase() : ''),
+        reg: (typeof a.r === 'string' ? a.r : '').trim(),
+        type: (typeof a.t === 'string' ? a.t : '').trim(),
         coord: [a.lon, a.lat],
         onGround,
         altM: onGround ? null : altFt != null ? Math.round(altFt * 0.3048) : null,

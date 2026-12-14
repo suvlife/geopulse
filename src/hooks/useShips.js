@@ -58,6 +58,7 @@ export function createShipStream({
   initDemo,
   setMode,
   setError,
+  setShips,
   wsRef,
   WebSocketImpl = WebSocket,
   connectTimeoutMs = SHIP_CONNECT_TIMEOUT_MS,
@@ -105,12 +106,19 @@ export function createShipStream({
     }
 
     let gotData = false
+    let justLive = false
+    const syncShips = () => {
+      if (typeof setShips === 'function') setShips([...shipsRef.current.values()])
+    }
     const markLive = () => {
       if (gotData) return
       gotData = true
+      justLive = true
       retryRef.current = 0
       setMode('live')
       setError(null)
+      // demo → live 恢复:立即清掉 React 里的旧演示船,避免 mode=live + 演示船同屏
+      syncShips()
     }
 
     ws.binaryType = 'arraybuffer' // aisstream 发二进制消息
@@ -225,6 +233,10 @@ export function createShipStream({
           const existing = shipsRef.current.get(mmsi)
           if (existing) applyStatic(existing, st)
           else rememberStatic(mmsi, st)
+        }
+        if (justLive) {
+          justLive = false
+          syncShips()
         }
       } catch { /* 单条消息解析失败忽略 */ }
     }
@@ -346,7 +358,7 @@ export function useShips(enabled, bbox = null) {
     if (!enabled) return
     // 用 controller 实例隔离每次连接:StrictMode 双渲染时旧实例 stop 后不会影响新实例
     const controller = createShipStream({
-      shipsRef, pendingStaticRef, wsRef, rememberStatic, sendViewport, initDemo, setMode, setError,
+      shipsRef, pendingStaticRef, wsRef, rememberStatic, sendViewport, initDemo, setMode, setError, setShips,
     })
     controllerRef.current = controller
     controller.start()

@@ -25,14 +25,26 @@ export async function fetchList(signal, meta = null) {
   // 当年列表是否成功取得(即使是空数组):只有核实过当年列表,UI 才能断言“当前无活跃台风”;
   // 当年请求失败/抛错、只回退到上一年度成功时必须保持 false。
   let currentYearOk = false
+  let fallbackCandidate = null
   for (const year of [y, y - 1]) {
     try {
       const yearMeta = meta ? {} : null
       const list = await fetchFirst(listUrls(year), signal, FRONTEND_TIMEOUTS.typhoonList, yearMeta)
       const isArray = Array.isArray(list)
       const all = (isArray ? list : []).filter((t) => t.tfbh || t.ident)
-      if (year === y && isArray) currentYearOk = true
+      const isCurrent = year === y
+      // Worker 已回退上一年度(X-Source: fallback)不能算当年核实成功
+      const fromFallback = isCurrent && yearMeta?.source === 'fallback'
+      // 当年核实成功:数组 + 非 fallback + 内容有效(空数组或至少一条含 tfbh/ident 的记录)
+      const contentValid = isArray && (list.length === 0 || all.length > 0)
+      if (isCurrent && isArray && !fromFallback && contentValid) currentYearOk = true
       if (all.length) {
+        if (fromFallback) {
+          // 当年 Worker 回退上一年度的结果先保留为候选,继续尝试真正上一年度;
+          // 不把它当当年结果,currentYearOk 保持 false,实际回退年记为 y - 1。
+          if (!fallbackCandidate) fallbackCandidate = { all, yearMeta }
+          continue
+        }
         // X-Source(primary/fallback)与 X-Cache 随成功年份一起交给 UI,
         // 让“回退到上一年度”这件事在来源说明里可观察。
         if (meta && yearMeta) Object.assign(meta, yearMeta, { year, currentYearOk })
@@ -45,6 +57,10 @@ export async function fetchList(signal, meta = null) {
       }
       lastErr = e
     }
+  }
+  if (fallbackCandidate) {
+    if (meta) Object.assign(meta, fallbackCandidate.yearMeta, { year: y - 1, currentYearOk: false })
+    return fallbackCandidate.all
   }
   const err = lastErr || new Error('empty-list')
   if (retryAfterS != null) {

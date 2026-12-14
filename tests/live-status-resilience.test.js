@@ -6,6 +6,7 @@ import worker, { UPSTREAM, flightsWorstCaseMs } from '../worker/worker.js'
 import { AISHub, AIS_OPEN_TIMEOUT_MS } from '../worker/AISHub.js'
 import { createShipStream, SHIP_CONNECT_TIMEOUT_MS } from '../src/hooks/useShips.js'
 import { fetchList, buildTyphoonOrigin } from '../src/hooks/useTyphoons.js'
+import { normalize } from '../src/hooks/useFlights.js'
 import { statusCopy, STATUS, resolveDataStatus } from '../src/utils/interaction.js'
 import { FRONTEND_TIMEOUTS } from '../src/hooks/timeouts.js'
 import { shipRetryDelayMs, SHIP_RETRY_LIMIT } from '../src/hooks/shipBackoff.js'
@@ -390,6 +391,93 @@ describe('Worker /flights 韧性边界', () => {
     expect(await second.res.json()).toMatchObject({ ac: [], source: 'none' })
   })
 
+  it('跨层 R1：Worker 过滤非法飞机元素并缓存有效项；全无效继续备源；前端 normalize 不抛错', async () => {
+    const valid = plane('abc123')
+    const backupValid = plane('def456')
+    const mixedRaw = [
+      null,
+      {},
+      { hex: 'badlat', lat: 91, lon: 121 },
+      { hex: 'badlon', lat: 31, lon: 181 },
+      { hex: '', lat: 31, lon: 121 },
+      { hex: 'nonnum', lat: '31', lon: 121 },
+      { hex: 'badflight', lat: 31, lon: 121, flight: 123 },
+      valid,
+    ]
+
+    // 混合有效+无效：仅保留有效元素，缓存与前端 normalize 都安全
+    {
+      const cache = makeCache()
+      const calls = []
+      globalThis.fetch = async (input) => {
+        calls.push(String(input))
+        return flightsJson(mixedRaw)
+      }
+      const { res } = await callWorker('/flights?lat=31&lon=121&dist=250', { cache, env: {} })
+      expect(calls).toHaveLength(1)
+      expect(res.status).toBe(200)
+      expect(res.headers.get('X-Source')).toBe('adsb.lol')
+      const body = await res.json()
+      expect(body.ac).toEqual([valid])
+      expect(body.source).toBe('adsb.lol')
+      const cached = [...cache.store.values()][0]
+      expect(cached).toBeTruthy()
+      expect((await cached.clone().json()).ac).toEqual([valid])
+      expect(() => normalize(body, body.now)).not.toThrow()
+      const normalized = normalize(body, body.now)
+      expect(normalized).toHaveLength(1)
+      expect(normalized[0].hex).toBe('abc123')
+    }
+
+    // 主源 {ac:[null]} 全无效：继续请求备源并采用备源中的有效元素
+    {
+      const cache = makeCache()
+      const calls = []
+      globalThis.fetch = async (input) => {
+        const url = String(input)
+        calls.push(url)
+        if (url.includes('opendata.adsb.fi')) return flightsJson([null, {}, backupValid])
+        return flightsJson([null])
+      }
+      const { res } = await callWorker('/flights?lat=31&lon=121&dist=250', { cache, env: {} })
+      expect(calls).toHaveLength(2)
+      expect(calls[0]).toContain('api.adsb.lol')
+      expect(calls[1]).toContain('opendata.adsb.fi')
+      expect(res.status).toBe(200)
+      expect(res.headers.get('X-Source')).toBe('adsb.fi')
+      const body = await res.json()
+      expect(body.ac).toEqual([backupValid])
+      expect(body.source).toBe('adsb.fi')
+      const cached = [...cache.store.values()][0]
+      expect((await cached.clone().json()).ac).toEqual([backupValid])
+      expect(() => normalize(body, body.now)).not.toThrow()
+      expect(normalize(body, body.now).map((f) => f.hex)).toEqual(['def456'])
+    }
+
+    // 主源 {ac:[{}]} 与备源 {ac:[null]} 都全无效：200 空结果、短缓存、无非法元素
+    {
+      const cache = makeCache()
+      const calls = []
+      globalThis.fetch = async (input) => {
+        const url = String(input)
+        calls.push(url)
+        if (url.includes('opendata.adsb.fi')) return flightsJson([null])
+        return flightsJson([{}])
+      }
+      const { res } = await callWorker('/flights?lat=32&lon=122&dist=250', { cache, env: {} })
+      expect(calls).toHaveLength(2)
+      expect(res.status).toBe(200)
+      expect(res.headers.get('X-Source')).toBe('none')
+      const body = await res.json()
+      expect(body).toMatchObject({ ac: [], source: 'none' })
+      const cached = [...cache.store.values()][0]
+      expect(cached?.headers.get('Cache-Control')).toBe('public, max-age=30')
+      expect((await cached.clone().json()).ac).toEqual([])
+      expect(() => normalize(body, body.now)).not.toThrow()
+      expect(normalize(body, body.now)).toEqual([])
+    }
+  })
+
   it('并发胜出中止 loser 不产生 unhandledRejection（fetch 与 body 两条中止路径、两边胜出）', async () => {
     const unhandled = []
     const onUnhandled = (reason) => { unhandled.push(reason) }
@@ -750,6 +838,96 @@ describe('AISHub 上游握手 open 超时与生命周期', () => {
     expect(vi.getTimerCount()).toBe(0)
   })
 
+  it('最后一个客户端 send 抛错：关闭上游、清理 openTimer、不排程重连；仍有健康客户端时上游保持', async () => {
+    vi.useFakeTimers()
+    globalThis.WebSocket = FakeWS
+
+    // 单客户端坏掉：先模拟真实 open 后再收到有效帧
+    {
+      const state = makeDOState()
+      const hub = new AISHub(state, { AIS_API_KEY: SECRET })
+      await state.blocked
+      const bad = makeDOClient()
+      bad.send = () => { throw new Error('client gone') }
+      hub.clients.add(bad)
+      hub.clientBox.set(bad, null)
+      await hub.connectUpstream()
+      const ws = FakeWS.instances.at(-1)
+      ws.open()
+      expect(hub.subscribed).toBe(true)
+      await ws.message(validAisFrame())
+      await Promise.allSettled(state.pending)
+      expect(hub.clients.size).toBe(0)
+      expect(hub.clientBox.size).toBe(0)
+      expect(hub.upstream).toBeNull()
+      expect(ws.readyState).toBe(3)
+      expect(hub.connecting).toBe(false)
+      expect(hub.subscribed).toBe(false)
+      expect(hub.retry).toBe(0)
+      expect(state.alarms).toHaveLength(0)
+      expect(vi.getTimerCount()).toBe(0)
+    }
+
+    // 仍在 CONNECTING（openTimer 尚未清理）时 send 抛错也必须清掉 timer
+    {
+      const state = makeDOState()
+      const hub = new AISHub(state, { AIS_API_KEY: SECRET })
+      await state.blocked
+      const bad = makeDOClient()
+      bad.send = () => { throw new Error('client gone') }
+      hub.clients.add(bad)
+      hub.clientBox.set(bad, null)
+      await hub.connectUpstream()
+      const ws = FakeWS.instances.at(-1)
+      expect(hub.connecting).toBe(true)
+      expect(vi.getTimerCount()).toBe(1)
+      await ws.message(validAisFrame())
+      expect(hub.upstream).toBeNull()
+      expect(ws.readyState).toBe(3)
+      expect(hub.connecting).toBe(false)
+      expect(vi.getTimerCount()).toBe(0)
+      expect(state.alarms).toHaveLength(0)
+      expect(hub.retry).toBe(0)
+      // 原 open timeout 时间点到达也不得触发 timeout/error/retry
+      vi.advanceTimersByTime(AIS_OPEN_TIMEOUT_MS)
+      await vi.advanceTimersByTimeAsync(0)
+      expect(hub.lastError).toBeNull()
+      expect(hub.retry).toBe(0)
+      expect(state.alarms).toHaveLength(0)
+      expect(vi.getTimerCount()).toBe(0)
+    }
+
+    // 还有健康客户端：只摘除坏客户端，上游保持打开并继续扇出
+    {
+      const state = makeDOState()
+      const hub = new AISHub(state, { AIS_API_KEY: SECRET })
+      await state.blocked
+      const bad = makeDOClient()
+      bad.send = () => { throw new Error('client gone') }
+      const good = makeDOClient()
+      hub.clients.add(bad)
+      hub.clients.add(good)
+      hub.clientBox.set(bad, null)
+      hub.clientBox.set(good, null)
+      await hub.connectUpstream()
+      const ws = FakeWS.instances.at(-1)
+      ws.open()
+      const frame = validAisFrame()
+      await ws.message(frame)
+      expect(hub.clients.has(bad)).toBe(false)
+      expect(hub.clientBox.has(bad)).toBe(false)
+      expect(hub.clients.has(good)).toBe(true)
+      expect(hub.clientBox.has(good)).toBe(true)
+      expect(hub.upstream).toBe(ws)
+      expect(ws.readyState).toBe(1)
+      expect(hub.subscribed).toBe(true)
+      expect(good.sent).toEqual([frame])
+      expect(hub.retry).toBe(0)
+      expect(state.alarms).toHaveLength(0)
+      expect(vi.getTimerCount()).toBe(0)
+    }
+  })
+
   it('未配置 AIS_API_KEY：关闭并清空客户端，不创建上游/socket timer/alarm', async () => {
     vi.useFakeTimers()
     globalThis.WebSocket = FakeWS
@@ -871,8 +1049,15 @@ const staticFrame = (over = {}) => JSON.stringify({
   },
 })
 
-const makeShipHarness = (WebSocketImpl, connectTimeoutMs = SHIP_CONNECT_TIMEOUT_MS) => {
-  const state = { modes: [], errors: [], demos: 0, viewports: 0, viewportSockets: [] }
+const makeShipHarness = (
+  WebSocketImpl,
+  connectTimeoutMs = SHIP_CONNECT_TIMEOUT_MS,
+  { passSetShips = true, customInitDemo = null } = {}
+) => {
+  const state = {
+    modes: [], errors: [], demos: 0, viewports: 0, viewportSockets: [],
+    ships: [], shipUpdates: [],
+  }
   const shipsRef = { current: new Map() }
   const pendingStaticRef = { current: new Map() }
   const wsRef = { current: null }
@@ -880,15 +1065,23 @@ const makeShipHarness = (WebSocketImpl, connectTimeoutMs = SHIP_CONNECT_TIMEOUT_
     const m = pendingStaticRef.current
     m.set(mmsi, { ...(m.get(mmsi) || {}), ...st })
   }
+  const setShips = (next) => {
+    state.ships = next
+    state.shipUpdates.push(next)
+  }
   const controller = createShipStream({
     shipsRef,
     pendingStaticRef,
     wsRef,
     rememberStatic,
     sendViewport: (ws) => { state.viewports++; state.viewportSockets.push(ws) },
-    initDemo: () => { state.demos++ },
+    initDemo: () => {
+      state.demos++
+      if (customInitDemo) customInitDemo({ state, shipsRef, setShips })
+    },
     setMode: (m) => state.modes.push(m),
     setError: (e) => state.errors.push(e),
+    ...(passSetShips ? { setShips } : {}),
     WebSocketImpl,
     connectTimeoutMs,
   })
@@ -1191,6 +1384,69 @@ describe('船舶前端 createShipStream 状态机边界', () => {
     expect(h.controller.retryRef.current).toBe(1)
   })
 
+  it('演示兜底 → 首个有效位置帧进入 live：setShips 同步清掉演示船；不传 setShips 仍兼容', async () => {
+    vi.useFakeTimers()
+    const Base = makeFakeBrowserWS()
+    let failOnce = true
+    class DemoThenWS extends Base {
+      constructor(url) {
+        if (failOnce) {
+          failOnce = false
+          throw new Error('constructor boom')
+        }
+        super(url)
+      }
+    }
+    const demoShip = { id: '900000001', mmsi: 900000001, name: 'DEMO SHIP', live: false, coord: [120, 20] }
+    const h = makeShipHarness(DemoThenWS, SHIP_CONNECT_TIMEOUT_MS, {
+      passSetShips: true,
+      customInitDemo: ({ state, shipsRef, setShips }) => {
+        shipsRef.current = new Map([[demoShip.id, demoShip]])
+        setShips([demoShip])
+        state.modes.push('demo')
+      },
+    })
+    h.controller.start()
+    expect(h.state.demos).toBe(1)
+    expect(h.state.modes).toContain('demo')
+    expect(h.state.ships.map((s) => s.id)).toEqual(['900000001'])
+    expect(DemoThenWS.instances).toHaveLength(0)
+
+    h.controller.refresh()
+    expect(DemoThenWS.instances).toHaveLength(1)
+    const ws = DemoThenWS.instances[0]
+    ws.open()
+    expect(h.state.modes).not.toContain('live')
+
+    const updatesBefore = h.state.shipUpdates.length
+    await ws.emitMessage(positionFrame({ UserID: 412345678 }))
+    expect(h.state.modes).toContain('live')
+    expect(h.controller.retryRef.current).toBe(0)
+    const liveUpdates = h.state.shipUpdates.slice(updatesBefore)
+    expect(liveUpdates.length).toBeGreaterThanOrEqual(1)
+    // 进入 live 后的每一次 setShips 都不得再带演示船；最新列表只含 live 船舶
+    for (const list of liveUpdates) {
+      expect(list.some((s) => s.id === '900000001')).toBe(false)
+    }
+    expect(h.state.ships.some((s) => s.id === '900000001')).toBe(false)
+    expect(h.state.ships.map((s) => s.id)).toEqual(['412345678'])
+    expect(h.state.ships.every((s) => s.live === true)).toBe(true)
+    expect(liveUpdates.at(-1).map((s) => s.id)).toEqual(['412345678'])
+
+    // 旧调用方不传 setShips：首帧仍应正常 live，不抛 TypeError
+    const Base2 = makeFakeBrowserWS()
+    const h2 = makeShipHarness(Base2, SHIP_CONNECT_TIMEOUT_MS, { passSetShips: false })
+    h2.shipsRef.current = new Map([[demoShip.id, demoShip]])
+    h2.controller.start()
+    const ws2 = Base2.instances[0]
+    ws2.open()
+    await expect(ws2.emitMessage(positionFrame({ UserID: 412345679 }))).resolves.toBeUndefined()
+    expect(h2.state.modes).toContain('live')
+    expect(h2.controller.retryRef.current).toBe(0)
+    expect(h2.shipsRef.current.has('412345679')).toBe(true)
+    expect(h2.state.shipUpdates).toEqual([])
+  })
+
   it('stop/cleanup 清理所有 timer 与 socket；旧事件不再推进重试或进入 live', async () => {
     vi.useFakeTimers()
     const FakeWS = makeFakeBrowserWS()
@@ -1283,6 +1539,22 @@ const yearFromTyphoonUrl = (url) => {
   return m ? Number(m[1]) : null
 }
 
+const snapshotResponse = async (res) => {
+  const body = await res.text()
+  return {
+    status: res.status,
+    statusText: res.statusText,
+    headers: [...res.headers.entries()],
+    body,
+  }
+}
+
+const replayResponse = (snap) => new Response(snap.body, {
+  status: snap.status,
+  statusText: snap.statusText,
+  headers: snap.headers,
+})
+
 describe('台风 currentYearOk / noActive 边界', () => {
   it('当年 direct 坏 JSON 但 Worker 成功返回数组：currentYearOk=true 且 via=worker', async () => {
     const cur = new Date().getFullYear()
@@ -1346,6 +1618,278 @@ describe('台风 currentYearOk / noActive 边界', () => {
     } finally {
       vi.unstubAllGlobals()
     }
+  })
+
+  it('跨层 R4：Worker /typhoon/list 当年失败回退上一年（X-Source: fallback）交给前端不得误判 currentYearOk；上一年也失败时保留候选', async () => {
+    const y = new Date().getFullYear()
+    const prevList = [
+      { tfbh: `${y - 1}30`, name: 'PREV TYPHOON ALPHA', is_current: 0, note: 'historical snapshot record for resilience test' },
+      { tfbh: `${y - 1}31`, name: 'PREV TYPHOON BETA', is_current: 0 },
+    ]
+    const prevBody = JSON.stringify(prevList)
+    expect(new TextEncoder().encode(prevBody).byteLength).toBeGreaterThan(100)
+
+    // 1) 真实调用 Worker fetch：当年上游 503，上一年成功 → 200 + X-Source: fallback
+    const cache = makeCache()
+    globalThis.caches = { default: cache.api }
+    const upstreamCalls = []
+    globalThis.fetch = async (input) => {
+      const u = String(input)
+      upstreamCalls.push(u)
+      if (u.endsWith(`/${y}.json`)) return new Response('current down', { status: 503 })
+      if (u.endsWith(`/${y - 1}.json`)) {
+        return new Response(prevBody, { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      throw new Error(`unexpected worker upstream ${u}`)
+    }
+    const pending = []
+    const wres = await worker.fetch(
+      new Request(`https://geopulse-api.guofeng.me/typhoon/list?year=${y}`),
+      {},
+      { waitUntil: (p) => { pending.push(p) } }
+    )
+    await Promise.allSettled(pending)
+    expect(wres.status).toBe(200)
+    expect(wres.headers.get('X-Source')).toBe('fallback')
+    expect(upstreamCalls).toHaveLength(2)
+    expect(upstreamCalls[0]).toContain(`/${y}.json`)
+    expect(upstreamCalls[1]).toContain(`/${y - 1}.json`)
+    expect(cache.store.size).toBe(1)
+    expect([...cache.store.values()][0].headers.get('X-Source')).toBe('fallback')
+    const snapshot = await snapshotResponse(wres)
+    expect(JSON.parse(snapshot.body)).toEqual(prevList)
+
+    const workerYearUrl = `https://geopulse-api.guofeng.me/typhoon/list?year=${y}`
+    const prevWorkerUrl = `https://geopulse-api.guofeng.me/typhoon/list?year=${y - 1}`
+    const directYear = `https://data.istrongcloud.com/v2/data/complex/${y}.json`
+    const directPrev = `https://data.istrongcloud.com/v2/data/complex/${y - 1}.json`
+
+    // 2) 浏览器当年直连失败、Worker 返回该真实 fallback 响应；真正上一年直连成功
+    {
+      const calls = []
+      globalThis.fetch = async (input) => {
+        const u = String(input)
+        calls.push(u)
+        if (u === directYear) throw new Error('direct current down')
+        if (u === workerYearUrl) return replayResponse(snapshot)
+        if (u === directPrev) {
+          return new Response(JSON.stringify(prevList), { status: 200, headers: { 'content-type': 'application/json' } })
+        }
+        throw new Error(`unexpected frontend fetch ${u}`)
+      }
+      const meta = {}
+      const list = await fetchList(null, meta)
+      expect(list).toEqual(prevList)
+      expect(calls).toEqual([directYear, workerYearUrl, directPrev])
+      expect(meta.currentYearOk).toBe(false)
+      expect(meta.year).toBe(y - 1)
+      expect(meta.via).toBe('direct')
+      const origin = buildTyphoonOrigin(meta, {})
+      expect(origin.currentYearOk).toBe(false)
+      const copy = statusCopy(STATUS.SNAPSHOT, {
+        module: 'typhoon', noActive: origin.currentYearOk === true,
+      })
+      expect(copy.headline).not.toContain('当前无活跃台风')
+      expect(copy.detail).not.toContain('当前没有活跃台风')
+    }
+
+    // 3) 真正上一年直连/Worker 也失败：仍保留 fallback 候选返回历史数据，currentYearOk=false
+    {
+      const calls = []
+      globalThis.fetch = async (input) => {
+        const u = String(input)
+        calls.push(u)
+        if (u === directYear) throw new Error('direct current down')
+        if (u === workerYearUrl) return replayResponse(snapshot)
+        if (u === directPrev) throw new Error('direct prev down')
+        if (u === prevWorkerUrl) return new Response('prev worker down', { status: 503 })
+        throw new Error(`unexpected frontend fetch ${u}`)
+      }
+      const meta = {}
+      const list = await fetchList(null, meta)
+      expect(list).toEqual(prevList)
+      expect(calls).toEqual([directYear, workerYearUrl, directPrev, prevWorkerUrl])
+      expect(meta.currentYearOk).toBe(false)
+      expect(meta.year).toBe(y - 1)
+      expect(meta.via).toBe('worker')
+      expect(meta.source).toBe('fallback')
+      const origin = buildTyphoonOrigin(meta, {})
+      expect(origin.currentYearOk).toBe(false)
+      expect(origin.source).toBe('fallback')
+      expect(origin.year).toBe(y - 1)
+      const copy = statusCopy(STATUS.SNAPSHOT, {
+        module: 'typhoon', noActive: origin.currentYearOk === true,
+        error: '刷新失败', retryAfterS: 60,
+      })
+      expect(copy.headline).not.toContain('当前无活跃台风')
+      expect(copy.headline).toContain('历史快照')
+    }
+  })
+
+  it('跨层：Worker /typhoon/list 当年合法 [] 返回 primary 200 并缓存、不请求上一年；前端 currentYearOk=true 并回看上一年', async () => {
+    const y = new Date().getFullYear()
+    const cache = makeCache()
+    globalThis.caches = { default: cache.api }
+    const upstreamCalls = []
+    globalThis.fetch = async (input) => {
+      const u = String(input)
+      upstreamCalls.push(u)
+      if (u.endsWith(`/${y}.json`)) {
+        return new Response('[]', { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      throw new Error(`previous year must not be requested: ${u}`)
+    }
+    const pending = []
+    const wres = await worker.fetch(
+      new Request(`https://geopulse-api.guofeng.me/typhoon/list?year=${y}`),
+      {},
+      { waitUntil: (p) => { pending.push(p) } }
+    )
+    await Promise.allSettled(pending)
+    expect(wres.status).toBe(200)
+    expect(wres.headers.get('X-Source')).toBe('primary')
+    expect(wres.headers.get('X-Cache')).toBe('MISS')
+    expect(upstreamCalls).toHaveLength(1)
+    expect(upstreamCalls[0]).toContain(`/${y}.json`)
+    const snapshot = await snapshotResponse(wres)
+    expect(JSON.parse(snapshot.body)).toEqual([])
+    expect(cache.store.size).toBe(1)
+    const cached = [...cache.store.values()][0]
+    expect(cached.headers.get('X-Source')).toBe('primary')
+    expect(cached.headers.get('Cache-Control')).toBe('public, max-age=300')
+    expect(await cached.clone().text()).toBe('[]')
+
+    // 二次 Worker 请求命中缓存，不访问上游
+    const hitCalls = []
+    globalThis.fetch = async (input) => { hitCalls.push(String(input)); throw new Error('HIT must not fetch') }
+    const hitPending = []
+    const wresHit = await worker.fetch(
+      new Request(`https://geopulse-api.guofeng.me/typhoon/list?year=${y}`),
+      {},
+      { waitUntil: (p) => { hitPending.push(p) } }
+    )
+    await Promise.allSettled(hitPending)
+    expect(wresHit.status).toBe(200)
+    expect(wresHit.headers.get('X-Cache')).toBe('HIT')
+    expect(wresHit.headers.get('X-Source')).toBe('primary')
+    expect(await wresHit.json()).toEqual([])
+    expect(hitCalls).toHaveLength(0)
+
+    // 前端：当年直连失败 → Worker 返回真实 primary [] → currentYearOk=true，随后回看上一年数据
+    const workerYearUrl = `https://geopulse-api.guofeng.me/typhoon/list?year=${y}`
+    const directYear = `https://data.istrongcloud.com/v2/data/complex/${y}.json`
+    const directPrev = `https://data.istrongcloud.com/v2/data/complex/${y - 1}.json`
+    const prevList = [{ tfbh: `${y - 1}29`, name: 'OLD TYPHOON', is_current: 0 }]
+    const frontendCalls = []
+    globalThis.fetch = async (input) => {
+      const u = String(input)
+      frontendCalls.push(u)
+      if (u === directYear) throw new Error('direct current down')
+      if (u === workerYearUrl) return replayResponse(snapshot)
+      if (u === directPrev) {
+        return new Response(JSON.stringify(prevList), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      throw new Error(`unexpected frontend fetch ${u}`)
+    }
+    const meta = {}
+    const list = await fetchList(null, meta)
+    expect(list).toEqual(prevList)
+    expect(frontendCalls).toEqual([directYear, workerYearUrl, directPrev])
+    expect(meta.currentYearOk).toBe(true)
+    expect(meta.year).toBe(y - 1)
+    expect(meta.via).toBe('direct')
+    const origin = buildTyphoonOrigin(meta, {})
+    expect(origin.currentYearOk).toBe(true)
+    expect(origin.year).toBe(y - 1)
+    const copy = statusCopy(STATUS.SNAPSHOT, {
+      module: 'typhoon', noActive: origin.currentYearOk === true,
+    })
+    expect(copy.headline).toContain('当前无活跃台风')
+    expect(copy.detail).toContain('以下为最近已停编的台风记录')
+  })
+
+  it('当年非空但全无效数组 + 上一年有效：currentYearOk=false、不误报（直连与跨层 Worker 主源）', async () => {
+    const y = new Date().getFullYear()
+    const invalid = [{ error: 'maintenance' }]
+    const prevList = [{ tfbh: `${y - 1}31`, name: 'OLD', is_current: 0 }]
+    const directYear = `https://data.istrongcloud.com/v2/data/complex/${y}.json`
+    const directPrev = `https://data.istrongcloud.com/v2/data/complex/${y - 1}.json`
+
+    // 直连当年返回非空但全无效数组
+    {
+      const calls = []
+      globalThis.fetch = async (input) => {
+        const u = String(input)
+        calls.push(u)
+        if (u === directYear) {
+          return new Response(JSON.stringify(invalid), { status: 200, headers: { 'content-type': 'application/json' } })
+        }
+        if (u === directPrev) {
+          return new Response(JSON.stringify(prevList), { status: 200, headers: { 'content-type': 'application/json' } })
+        }
+        throw new Error(`unexpected fetch ${u}`)
+      }
+      const meta = {}
+      const list = await fetchList(null, meta)
+      expect(list).toEqual(prevList)
+      expect(calls).toEqual([directYear, directPrev])
+      expect(meta.currentYearOk).toBe(false)
+      expect(meta.year).toBe(y - 1)
+      const origin = buildTyphoonOrigin(meta, {})
+      expect(origin.currentYearOk).toBe(false)
+      const copy = statusCopy(STATUS.SNAPSHOT, {
+        module: 'typhoon', noActive: origin.currentYearOk === true,
+      })
+      expect(copy.headline).not.toContain('当前无活跃台风')
+      expect(copy.detail).not.toContain('当前没有活跃台风')
+    }
+
+    // 跨层：Worker 上游当年返回超过 minBytes 的非空全无效数组，Worker 原样 200 primary；
+    // 前端仍不得把它当“当年核实成功”
+    const paddedInvalid = Array.from({ length: 4 }, (_, i) => ({
+      error: 'maintenance',
+      detail: `maintenance notice line ${i} `.repeat(4),
+    }))
+    const paddedBody = JSON.stringify(paddedInvalid)
+    expect(new TextEncoder().encode(paddedBody).byteLength).toBeGreaterThan(100)
+    const cache = makeCache()
+    globalThis.caches = { default: cache.api }
+    const workerYearUrl = `https://geopulse-api.guofeng.me/typhoon/list?year=${y}`
+    globalThis.fetch = async () => new Response(paddedBody, {
+      status: 200, headers: { 'content-type': 'application/json' },
+    })
+    const pending = []
+    const wres = await worker.fetch(
+      new Request(workerYearUrl),
+      {},
+      { waitUntil: (p) => { pending.push(p) } }
+    )
+    await Promise.allSettled(pending)
+    expect(wres.status).toBe(200)
+    expect(wres.headers.get('X-Source')).toBe('primary')
+    const snapshot = await snapshotResponse(wres)
+    expect(JSON.parse(snapshot.body)).toEqual(paddedInvalid)
+
+    globalThis.fetch = async (input) => {
+      const u = String(input)
+      if (u === directYear) throw new Error('direct current down')
+      if (u === workerYearUrl) return replayResponse(snapshot)
+      if (u === directPrev) {
+        return new Response(JSON.stringify(prevList), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      throw new Error(`unexpected fetch ${u}`)
+    }
+    const meta = {}
+    const list = await fetchList(null, meta)
+    expect(list).toEqual(prevList)
+    expect(meta.currentYearOk).toBe(false)
+    expect(meta.year).toBe(y - 1)
+    const origin = buildTyphoonOrigin(meta, {})
+    expect(origin.currentYearOk).toBe(false)
+    const copy = statusCopy(STATUS.SNAPSHOT, {
+      module: 'typhoon', noActive: origin.currentYearOk === true,
+    })
+    expect(copy.headline).not.toContain('当前无活跃台风')
   })
 
   it('当年非数组 / 双源坏 JSON / 双源 HTTP 失败后回退上一年成功：currentYearOk 必须为 false', async () => {

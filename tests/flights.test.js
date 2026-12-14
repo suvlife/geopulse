@@ -74,6 +74,14 @@ describe('normalize', () => {
     expect(normalize({}, fetchedAt)).toEqual([])
     expect(normalize({ ac: null }, fetchedAt)).toEqual([])
   })
+
+  it('tolerates null/non-object/malformed elements without throwing', () => {
+    expect(() => normalize(null, fetchedAt)).not.toThrow()
+    expect(normalize({ ac: [null, 42, {}, 'x'] }, fetchedAt)).toEqual([])
+    const [f] = normalize({ ac: [{ ...base, flight: 123, r: null, t: 0, hex: undefined }] }, fetchedAt)
+    expect(f.hex).toBe('')
+    expect(f.callsign).toBe('')
+  })
 })
 
 describe('sourceLabel', () => {

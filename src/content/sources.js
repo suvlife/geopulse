@@ -181,7 +181,7 @@ const SOURCE_LIST = [
     modules: ['ship'],
     access: 'Worker Durable Object 单例代理（Key 只存在 Worker secret，浏览器不直连上游）',
     realtime: 'stream',
-    refresh: '上游实时推送；浏览器握手超过 10 秒未完成或 30 秒没有消息就断开重连，退避约 3 秒起、每次 ×1.5、最长约 22.8 秒，连续失败超过 6 次切演示数据',
+    refresh: '上游实时推送；浏览器握手超过 10 秒未完成、Worker 上游握手超过 10 秒未完成或 30 秒没有消息就断开重连，退避约 3 秒起、每次 ×1.5、最长约 22.8 秒，连续失败超过 6 次切演示数据',
     fallback: '连续重连失败超过 6 次切到 400 艘演示船，之后要手动点右上角 ⟳ 才会重新连接',
     endpoints: [
       { via: 'worker', url: 'wss://geopulse-api.guofeng.me/ais', file: 'src/hooks/useShips.js' },
@@ -189,6 +189,7 @@ const SOURCE_LIST = [
     ],
     timings: [
       { label: '浏览器握手超时', value: 10000, unit: 'ms', file: 'src/hooks/useShips.js', code: 'SHIP_CONNECT_TIMEOUT_MS = 10000' },
+      { label: 'Worker 上游握手超时', value: 10000, unit: 'ms', file: 'worker/AISHub.js', code: 'AIS_OPEN_TIMEOUT_MS = 10000' },
       { label: '无消息看门狗', value: 30000, unit: 'ms', file: 'src/hooks/useShips.js', code: '}, 30000)' },
       { label: '首次重连等待', value: 3000, unit: 'ms', file: 'src/hooks/shipBackoff.js', code: 'SHIP_RETRY_INITIAL_MS = 3000' },
       { label: '重连退避倍率', value: 1.5, unit: '倍', file: 'src/hooks/shipBackoff.js', code: 'SHIP_RETRY_FACTOR = 1.5' },

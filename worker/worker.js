@@ -106,6 +106,8 @@ async function cachedProxy(upstreamUrl, ttl, ctx, opts = {}) {
     contentType = 'application/json',
     minBytes = 0,
     minRecords = 0,
+    // 仅 /typhoon/list 启用:合法的空数组 "[]" 即使小于 minBytes 也视为有效响应
+    allowEmptyArray = false,
     plan = { timeoutMs: 9000, attempts: 1, staleTtl: 0, retryDelayMs: 0 },
     // 浏览器侧 Cache-Control 与内部边缘 TTL 分离(A-07):
     // /tle 面向浏览器必须 no-cache(强制刷新/普通刷新都回源校验),
@@ -138,6 +140,7 @@ async function cachedProxy(upstreamUrl, ttl, ctx, opts = {}) {
     contentType: s.contentType ?? contentType,
     minBytes: s.minBytes ?? minBytes,
     minRecords: s.minRecords ?? minRecords,
+    allowEmptyArray: s.allowEmptyArray ?? allowEmptyArray,
     asStale: Boolean(s.asStale),
     plan: s.plan ?? plan,
     index,
@@ -211,10 +214,21 @@ async function cachedProxy(upstreamUrl, ttl, ctx, opts = {}) {
         continue outer
       }
       if (body.byteLength < target.minBytes) {
-        lastCode = 'UPSTREAM_BAD_BODY'
-        lastErr = `upstream too small (${body.byteLength})`
-        lastStatus = up.status
-        continue outer
+        let emptyArrayOk = false
+        if (target.allowEmptyArray) {
+          try {
+            const parsed = JSON.parse(new TextDecoder().decode(body))
+            emptyArrayOk = Array.isArray(parsed) && parsed.length === 0
+          } catch {
+            emptyArrayOk = false
+          }
+        }
+        if (!emptyArrayOk) {
+          lastCode = 'UPSTREAM_BAD_BODY'
+          lastErr = `upstream too small (${body.byteLength})`
+          lastStatus = up.status
+          continue outer
+        }
       }
       if (target.minRecords > 0) {
         const records = countTleRecords(new TextDecoder().decode(body))
@@ -380,6 +394,19 @@ export async function recordTrails(env, cell, planes, now) {
 
 const FLIGHT_UA = 'GeoPulse/1.0 (aircraft tracker; +https://geopulse.guofeng.me)'
 
+// 元素级校验:过滤 null/缺字段/坐标越界等异常元素,避免把非法项缓存 180s
+// 或让下游(前端 normalize / TrailHub)对非对象属性抛错。
+const isValidFlightAircraft = (a) => {
+  if (!a || typeof a !== 'object' || Array.isArray(a)) return false
+  if (typeof a.hex !== 'string' || !a.hex.trim()) return false
+  if (!Number.isFinite(a.lat) || Math.abs(a.lat) > 90) return false
+  if (!Number.isFinite(a.lon) || Math.abs(a.lon) > 180) return false
+  for (const key of ['flight', 'r', 't']) {
+    if (a[key] != null && typeof a[key] !== 'string') return false
+  }
+  return true
+}
+
 // 单次航班源请求:独立 AbortController + 可清理 timer(超时 9s,覆盖 fetch 与 body 读取)。
 // 满足 A-11:每个源每次尝试最多 9s;取消/超时/成功都清理 timer,不留悬挂句柄。
 function startFlightRequest(url, source) {
@@ -423,15 +450,16 @@ function startFlightRequest(url, source) {
         // 读取 body 阶段的网络中断/连接重置属于可重试网络错误
         return { ok: false, ac: null, source: null, retryable: true, error: `${source} network` }
       }
-      const ac = Array.isArray(data?.ac)
+      const rawAc = Array.isArray(data?.ac)
         ? data.ac
         : Array.isArray(data?.aircraft)
           ? data.aircraft
           : null
-      if (!ac) {
+      if (!rawAc) {
         // 200 但缺少合法数组:不得当作成功空结果缓存
         return { ok: false, ac: null, source: null, retryable: false, error: `${source} bad body` }
       }
+      const ac = rawAc.filter(isValidFlightAircraft)
       return {
         ok: true,
         ac,
@@ -698,6 +726,8 @@ export default {
         {
           fallbackUrl: `https://data.istrongcloud.com/v2/data/complex/${year - 1}.json`,
           minBytes: 100,
+          // 当年文件合法空数组 [] 是"无活跃台风"的正常状态,不能因 <100 字节回退上一年
+          allowEmptyArray: true,
           // 主源 9s + 上一年回退 9s = 18s;前端台风列表超时必须 ≥ 这个预算(A-11)
           plan: UPSTREAM['/typhoon/list'],
         }

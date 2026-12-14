@@ -20,7 +20,7 @@ import { TLE_POLICY } from '../src/hooks/tleStats.js'
 import { parseRetryAfter, readWorkerHeaders, NO_STORE } from '../src/utils/responseHeaders.js'
 import {
   flightSourceText, typhoonOriginText, retryAfterText, describeTleReasons, tleStatusCopy,
-  reconcileSelection,
+  reconcileSelection, statusCopy,
 } from '../src/utils/interaction.js'
 import {
   shipRetryDelayMs, SHIP_RETRY_INITIAL_MS, SHIP_RETRY_FACTOR, SHIP_RETRY_LIMIT, SHIP_RETRY_MAX_MS,
@@ -367,8 +367,8 @@ describe('船舶浏览器握手超时（A-10 补充）', () => {
     }
   }
 
-  const makeHarness = (WebSocketImpl, connectTimeoutMs = SHIP_CONNECT_TIMEOUT_MS) => {
-    const state = { modes: [], errors: [], demos: 0, viewports: 0 }
+  const makeHarness = (WebSocketImpl, connectTimeoutMs = SHIP_CONNECT_TIMEOUT_MS, { passSetShips = true } = {}) => {
+    const state = { modes: [], errors: [], demos: 0, viewports: 0, ships: [] }
     const shipsRef = { current: new Map() }
     const pendingStaticRef = { current: new Map() }
     const wsRef = { current: null }
@@ -383,6 +383,7 @@ describe('船舶浏览器握手超时（A-10 补充）', () => {
       initDemo: () => { state.demos++ },
       setMode: (m) => state.modes.push(m),
       setError: (e) => state.errors.push(e),
+      ...(passSetShips ? { setShips: (next) => { state.ships = next } } : {}),
       WebSocketImpl,
       connectTimeoutMs,
     })
@@ -578,6 +579,41 @@ describe('船舶浏览器握手超时（A-10 补充）', () => {
     expect(ws1.closeCalls).toBe(1)
     expect(ws2.closeCalls).toBe(1)
     expect(h2.controller.retryRef.current).toBe(1)
+  })
+
+  it('演示数据 → 首个有效帧进入 live 时立即同步 ships 状态，不残留演示船（无 setShips 时兼容）', async () => {
+    vi.useFakeTimers()
+    const h = makeHarness(FakeWebSocket)
+    // 模拟 initDemo 后处于演示模式：ref 与 React state 都有演示船
+    const demoShip = { id: '900000001', mmsi: 900000001, name: 'DEMO A', live: false, coord: [120, 20] }
+    h.shipsRef.current = new Map([[demoShip.id, demoShip]])
+    h.state.ships = [demoShip]
+    h.controller.start()
+    const ws = FakeWebSocket.instances[0]
+
+    ws.readyState = FakeWebSocket.OPEN
+    ws.onopen()
+    // 未收到有效帧前不得进入 live
+    expect(h.state.modes).not.toContain('live')
+    // onopen 清掉 demo ref，但在此之前 React 状态可能仍保留旧演示船（由首帧同步清理）
+    expect(h.shipsRef.current.size).toBe(0)
+
+    await ws.onmessage({ data: validPosition(777) })
+    expect(h.state.modes).toContain('live')
+    expect(h.controller.retryRef.current).toBe(0)
+    expect(h.state.ships.map((s) => s.id)).toEqual(['777'])
+    expect(h.state.ships.some((s) => s.id === '900000001')).toBe(false)
+    expect(h.state.ships.every((s) => s.live === true)).toBe(true)
+
+    // 旧调用方不传 setShips 也不得抛错
+    const hNoSetter = makeHarness(FakeWebSocket, SHIP_CONNECT_TIMEOUT_MS, { passSetShips: false })
+    hNoSetter.shipsRef.current = new Map([[demoShip.id, demoShip]])
+    hNoSetter.controller.start()
+    const ws2 = FakeWebSocket.instances.at(-1)
+    ws2.readyState = FakeWebSocket.OPEN
+    ws2.onopen()
+    await expect(ws2.onmessage({ data: validPosition(778) })).resolves.toBeUndefined()
+    expect(hNoSetter.state.modes).toContain('live')
   })
 
   it('连续失败超过 SHIP_RETRY_LIMIT 仍切演示数据，退避序列未被握手超时破坏', () => {
@@ -1444,6 +1480,90 @@ describe('台风 currentYearOk / noActive 口径', () => {
       const origin = buildTyphoonOrigin(meta, {})
       expect(origin.currentYearOk).toBe(false)
       expect(origin.year).toBe(cur - 1)
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('当年直连 503 + Worker 200 返回上一年数组（X-Source: fallback）→ currentYearOk/origin 均 false，statusCopy 不声称当前无活跃台风', async () => {
+    const cur = new Date().getFullYear()
+    const workerRes = (data, source) => ({
+      ok: true,
+      headers: { get: (k) => (k.toLowerCase() === 'x-source' ? source : null) },
+      json: async () => data,
+    })
+    const fetchStub = vi.fn(async (url) => {
+      const year = yearOf(url)
+      const direct = url.includes('istrongcloud')
+      if (year === cur) {
+        // 当年直连 503；Worker 回退到上一年度并标 X-Source: fallback
+        if (direct) return { ok: false, status: 503, headers: { get: () => null }, json: async () => null }
+        return workerRes([{ tfbh: `${cur - 1}31`, name: '上一年台风', is_current: 0 }], 'fallback')
+      }
+      // 真正上一年请求也失败（408/503），确保只用当年 Worker 的 fallback 候选
+      return { ok: false, status: 503, headers: { get: () => null }, json: async () => null }
+    })
+    vi.stubGlobal('fetch', fetchStub)
+    try {
+      const meta = {}
+      const list = await fetchList(null, meta)
+      expect(list).toHaveLength(1)
+      expect(meta.currentYearOk).toBe(false)
+      expect(meta.year).toBe(cur - 1)
+      expect(meta.via).toBe('worker')
+      expect(meta.source).toBe('fallback')
+      const origin = buildTyphoonOrigin(meta, {})
+      expect(origin.currentYearOk).toBe(false)
+      const copy = statusCopy('SNAPSHOT', {
+        module: 'typhoon', origin: 'worker-fallback', noActive: origin.currentYearOk === true,
+      })
+      expect(copy.headline).not.toContain('当前无活跃台风')
+      expect(copy.detail).not.toContain('当前没有活跃台风')
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('当年返回非空但全无效（如 [{error: maintenance}]）+ 上一年有效 → currentYearOk=false，不误判无活跃', async () => {
+    const cur = new Date().getFullYear()
+    vi.stubGlobal('fetch', vi.fn(async (url) => {
+      if (yearOf(url) === cur) return jsonRes([{ error: 'maintenance' }])
+      return jsonRes([{ tfbh: `${cur - 1}31`, name: '旧台风', is_current: 0 }])
+    }))
+    try {
+      const meta = {}
+      const list = await fetchList(null, meta)
+      expect(list).toHaveLength(1)
+      expect(meta.currentYearOk).toBe(false)
+      expect(meta.year).toBe(cur - 1)
+      const origin = buildTyphoonOrigin(meta, {})
+      expect(origin.currentYearOk).toBe(false)
+      expect(origin.year).toBe(cur - 1)
+      const copy = statusCopy('SNAPSHOT', {
+        module: 'typhoon', origin: 'direct', noActive: origin.currentYearOk === true,
+      })
+      expect(copy.headline).not.toContain('当前无活跃台风')
+      expect(copy.detail).not.toContain('当前没有活跃台风')
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('当年直连/主源空数组且上一年有效 → currentYearOk=true（不误判过去年列表）', async () => {
+    const cur = new Date().getFullYear()
+    const fetchStub = vi.fn(async (url) => jsonRes(
+      yearOf(url) === cur ? [] : [{ tfbh: `${cur - 1}31`, name: '旧台风', is_current: 0 }],
+    ))
+    vi.stubGlobal('fetch', fetchStub)
+    try {
+      const meta = {}
+      const list = await fetchList(null, meta)
+      expect(list).toHaveLength(1)
+      expect(meta.currentYearOk).toBe(true)
+      expect(meta.year).toBe(cur - 1)
+      expect(meta.via).toBe('direct')
+      expect(fetchStub.mock.calls.length).toBe(2) // 当年空数组后仍回退上一年取历史
+      expect(buildTyphoonOrigin(meta, {}).currentYearOk).toBe(true)
     } finally {
       vi.unstubAllGlobals()
     }

@@ -5,6 +5,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import { readFileSync } from 'node:fs'
 import * as workerModule from '../worker/worker.js'
+import { normalize } from '../src/hooks/useFlights.js'
 import {
   AISHub, classifyAisFrame, aisErrorCategory, AIS_OPEN_TIMEOUT_MS,
   AIS_ERROR_CATEGORIES, AIS_DATA_KINDS, AIS_MESSAGE_TYPES,
@@ -1399,13 +1400,53 @@ describe('A-38 Worker CORS / Retry-After 契约与 A-11 Budget 导出', () => {
     }
   })
 
-  it('Worker /typhoon/list 主源失败时回退上一年度文件', async () => {
+  it('Worker /typhoon/list 当年合法空数组 [] 返回 primary 200 并缓存,不请求上一年度', async () => {
+    vi.useFakeTimers()
+    try {
+      const t0 = 1_800_000_000_000
+      vi.setSystemTime(t0)
+      const cache = makeCache()
+      const year = new Date().getUTCFullYear()
+      const calls = stubFetch(async (url) => {
+        if (url.endsWith(`/${year}.json`)) {
+          return new Response('[]', { status: 200, headers: { 'content-type': 'application/json' } })
+        }
+        throw new Error(`previous year must not be requested: ${url}`)
+      })
+      const first = await callWorker('/typhoon/list', { cache })
+      expect(first.res.status).toBe(200)
+      expect(first.res.headers.get('X-Source')).toBe('primary')
+      expect(first.res.headers.get('X-Cache')).toBe('MISS')
+      expect(await first.res.json()).toEqual([])
+      expect(calls).toHaveLength(1)
+      expect(calls[0].url).toContain(`/${year}.json`)
+      const cached = cache.store.values().next().value
+      expect(cached?.headers.get('Cache-Control')).toBe('public, max-age=300')
+      expect(cached?.headers.get('X-Source')).toBe('primary')
+      expect(await cached.clone().json()).toEqual([])
+
+      // 命中边缘缓存:不再回源,不请求上一年度
+      const calls2 = stubFetch(async () => { throw new Error('HIT must not refetch') })
+      const second = await callWorker('/typhoon/list', { cache })
+      expect(second.res.status).toBe(200)
+      expect(second.res.headers.get('X-Cache')).toBe('HIT')
+      expect(second.res.headers.get('X-Source')).toBe('primary')
+      expect(await second.res.json()).toEqual([])
+      expect(calls2).toHaveLength(0)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('Worker /typhoon/list 小错误对象仍判 bad body 并回退上一年度文件', async () => {
     const cache = makeCache()
     const year = new Date().getUTCFullYear()
     const calls = stubFetch(async (url) => {
       if (url.endsWith(`/${year}.json`)) {
-        // 空数组:模拟年初当年文件为空,必须回退上一年度
-        return new Response(JSON.stringify([]), { status: 200, headers: { 'content-type': 'application/json' } })
+        // 非数组小 JSON 仍必须被 minBytes 拒绝并回退
+        return new Response(JSON.stringify({ error: 'maintenance' }), {
+          status: 200, headers: { 'content-type': 'application/json' },
+        })
       }
       if (url.endsWith(`/${year - 1}.json`)) {
         const payload = Array.from({ length: 10 }, (_, i) => ({
@@ -1703,6 +1744,123 @@ describe('航班回源修复:第二窗口并行重试主源与备源', () => {
     }
   })
 
+  it('Worker 过滤非法飞机元素:混合数据只保留有效项,缓存/recordTrails/前端 normalize 均安全', async () => {
+    const cache = makeCache()
+    const valid = plane('abc123')
+    const raw = [
+      null,
+      {},
+      { hex: 'badlat', lat: 91, lon: 121 },
+      { hex: 'badlon', lat: 31, lon: 181 },
+      { hex: '', lat: 31, lon: 121 },
+      { hex: 'nonnum', lat: '31', lon: 121 },
+      { hex: 'badflight', lat: 31, lon: 121, flight: 123 },
+      { hex: 'badarr', lat: 31, lon: 121, t: [] },
+      valid,
+    ]
+    let hubBody = null
+    const env = {
+      TRAIL_HUB: {
+        idFromName: () => 'id',
+        get: () => ({
+          fetch: async (_url, init) => {
+            hubBody = JSON.parse(init.body)
+            return Response.json({ ok: true })
+          },
+        }),
+      },
+    }
+    const calls = stubFetch(async () => jsonRes(raw))
+    const { res } = await callWorker('/flights?lat=31&lon=121&dist=250', { cache, env })
+    expect(res.status).toBe(200)
+    expect(res.headers.get('X-Source')).toBe('adsb.lol')
+    expect(calls).toHaveLength(1)
+    const body = await res.json()
+    expect(body.source).toBe('adsb.lol')
+    expect(body.ac).toEqual([valid])
+    expect(body.ac.every((a) => a && typeof a === 'object' && typeof a.hex === 'string')).toBe(true)
+    const cached = cache.store.values().next().value
+    expect((await cached.clone().json()).ac).toEqual([valid])
+    expect(hubBody.planes).toHaveLength(1)
+    expect(hubBody.planes[0][0]).toBe('abc123')
+    // Worker 返回体交给前端 normalize 不再抛错
+    expect(() => normalize(body, body.now)).not.toThrow()
+    const normalized = normalize(body, body.now)
+    expect(normalized).toHaveLength(1)
+    expect(normalized[0].hex).toBe('abc123')
+  })
+
+  it('主源全部元素无效按空结果继续备源;备源也全无效则返回 200 空结果', async () => {
+    // 主源 {ac:[null]} 全无效 → 尝试备源并采用有效备源
+    {
+      const cache = makeCache()
+      const calls = stubFetch(async (url) => {
+        if (url.includes('adsb.fi')) return jsonRes([plane('bbb222')])
+        return jsonRes([null])
+      })
+      const { res } = await callWorker('/flights?lat=31&lon=121&dist=250', { cache, env: {} })
+      expect(res.status).toBe(200)
+      expect(res.headers.get('X-Source')).toBe('adsb.fi')
+      const body = await res.json()
+      expect(body.source).toBe('adsb.fi')
+      expect(body.ac).toEqual([plane('bbb222')])
+      expect(calls).toHaveLength(2)
+      expect(calls[0].url).toContain('api.adsb.lol')
+      expect(calls[1].url).toContain('opendata.adsb.fi')
+    }
+    // 主源 {ac:[{}]}、备源 {ac:[null]} 都全无效 → 保持 200 空结果(短缓存 30s)
+    {
+      const cache = makeCache()
+      const calls = stubFetch(async (url) => {
+        if (url.includes('adsb.fi')) return jsonRes([null])
+        return jsonRes([{}])
+      })
+      const { res } = await callWorker('/flights?lat=32&lon=122&dist=250', { cache, env: {} })
+      expect(res.status).toBe(200)
+      expect(res.headers.get('X-Source')).toBe('none')
+      const body = await res.json()
+      expect(body).toEqual({ ac: [], source: 'none', now: expect.any(Number) })
+      expect(calls).toHaveLength(2)
+      const cached = cache.store.values().next().value
+      expect(cached?.headers.get('Cache-Control')).toBe('public, max-age=30')
+      expect((await cached.clone().json()).ac).toEqual([])
+    }
+  })
+
+  it('第二窗口主源重试全无效时等待备源结果,不被无效重试抢占', async () => {
+    vi.useFakeTimers()
+    try {
+      const cache = makeCache()
+      const calls = []
+      globalThis.fetch = (input, init) => {
+        const url = String(input)
+        const idx = calls.length
+        calls.push({ url, init })
+        if (idx === 0) return pendingUntilAbort(init)
+        if (url.includes('api.adsb.lol')) return Promise.resolve(jsonRes([null, {}]))
+        return new Promise((resolve, reject) => {
+          const signal = init?.signal
+          signal?.addEventListener('abort', () => reject(signal.reason ?? new Error('aborted')), { once: true })
+          setTimeout(() => resolve(jsonRes([plane('bbb222')])), 300)
+        })
+      }
+      const p = callWorker('/flights?lat=31&lon=121&dist=250', { cache, env: {} })
+      await vi.advanceTimersByTimeAsync(0)
+      await vi.advanceTimersByTimeAsync(9000)
+      expect(calls).toHaveLength(3)
+      await vi.advanceTimersByTimeAsync(300)
+      const { res } = await p
+      expect(res.status).toBe(200)
+      expect(res.headers.get('X-Source')).toBe('adsb.fi')
+      const body = await res.json()
+      expect(body.source).toBe('adsb.fi')
+      expect(body.ac).toEqual([plane('bbb222')])
+      expect(calls[2].init.signal.aborted).toBe(false)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it('第二窗口主源重试快速返回空数组时不抢走仍在进行的备源成功', async () => {
     vi.useFakeTimers()
     try {
@@ -1981,6 +2139,102 @@ describe('AIS 上游 WebSocket open 超时', () => {
       expect(ws1.readyState).toBe(3)
       expect(hub.retry).toBe(1)
       expect(state.alarms).toHaveLength(1)
+      expect(vi.getTimerCount()).toBe(0)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('最后客户端 send 抛错时关闭上游并清理 openTimer,不排程重连', async () => {
+    vi.useFakeTimers()
+    try {
+      globalThis.WebSocket = FakeWebSocket
+      const state = makeDOState()
+      const hub = new AISHub(state, { AIS_API_KEY: SECRET })
+      await state.blocked
+      const bad = makeClient()
+      bad.send = () => { throw new Error('client gone') }
+      hub.clients.add(bad)
+      hub.clientBox.set(bad, null)
+      await hub.connectUpstream()
+      const ws = FakeWebSocket.instances.at(-1)
+      await ws.open()
+      expect(hub.subscribed).toBe(true)
+      expect(ws.readyState).toBe(1)
+      const frame = JSON.stringify({
+        MessageType: 'PositionReport',
+        Message: { PositionReport: { UserID: 412345678, Latitude: 31, Longitude: 121 } },
+      })
+      await ws.message(frame)
+      expect(hub.clients.size).toBe(0)
+      expect(hub.clientBox.size).toBe(0)
+      expect(hub.upstream).toBeNull()
+      expect(ws.readyState).toBe(3)
+      expect(hub.connecting).toBe(false)
+      expect(hub.subscribed).toBe(false)
+      expect(hub.retry).toBe(0)
+      expect(state.alarms).toHaveLength(0)
+      expect(vi.getTimerCount()).toBe(0)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('仍有健康客户端时 send 抛错只摘除坏客户端,上游保持打开并继续扇出', async () => {
+    globalThis.WebSocket = FakeWebSocket
+    const state = makeDOState()
+    const hub = new AISHub(state, { AIS_API_KEY: SECRET })
+    await state.blocked
+    const bad = makeClient()
+    bad.send = () => { throw new Error('client gone') }
+    const good = makeClient()
+    hub.clients.add(bad)
+    hub.clients.add(good)
+    hub.clientBox.set(bad, null)
+    hub.clientBox.set(good, null)
+    await hub.connectUpstream()
+    const ws = FakeWebSocket.instances.at(-1)
+    await ws.open()
+    const frame = JSON.stringify({
+      MessageType: 'PositionReport',
+      Message: { PositionReport: { UserID: 412345678, Latitude: 31, Longitude: 121 } },
+    })
+    await ws.message(frame)
+    expect(hub.clients.has(bad)).toBe(false)
+    expect(hub.clientBox.has(bad)).toBe(false)
+    expect(hub.clients.has(good)).toBe(true)
+    expect(hub.clientBox.has(good)).toBe(true)
+    expect(good.sent).toEqual([frame])
+    expect(hub.upstream).toBe(ws)
+    expect(ws.readyState).toBe(1)
+    expect(ws.closeArgs).toBeNull()
+    expect(hub.retry).toBe(0)
+    expect(state.alarms).toHaveLength(0)
+  })
+
+  it('握手期间最后客户端离开:清理 timer、摘除并关闭上游,不排程重连', async () => {
+    vi.useFakeTimers()
+    try {
+      globalThis.WebSocket = FakeWebSocket
+      const state = makeDOState()
+      const hub = new AISHub(state, { AIS_API_KEY: SECRET })
+      await state.blocked
+      const client = makeClient()
+      hub.clients.add(client)
+      hub.clientBox.set(client, null)
+      await hub.connectUpstream()
+      const ws = FakeWebSocket.instances.at(-1)
+      expect(hub.upstream).toBe(ws)
+      expect(vi.getTimerCount()).toBeGreaterThan(0)
+      hub.dropClient(client)
+      expect(hub.clients.size).toBe(0)
+      expect(hub.clientBox.size).toBe(0)
+      expect(hub.upstream).toBeNull()
+      expect(ws.readyState).toBe(3)
+      expect(hub.connecting).toBe(false)
+      expect(hub.subscribed).toBe(false)
+      expect(hub.retry).toBe(0)
+      expect(state.alarms).toHaveLength(0)
       expect(vi.getTimerCount()).toBe(0)
     } finally {
       vi.useRealTimers()
