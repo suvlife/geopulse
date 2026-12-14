@@ -26,7 +26,8 @@ const SPEEDS = [1, 2, 4]
 export default function TyphoonPanel({
   typhoons, activeId, setActiveId, typhoon,
   timeIdx, setTimeIdx, playing, setPlaying, speed, setSpeed,
-  agencies, setAgencies, source, origin = null, error, now,
+  agencies, setAgencies, source, origin = null, noActive = null,
+  currentYearOk = null, originMeta = null, error, now,
   updatedAt = null, status = null, open = true, onToggle = null, onRetry = null,
   retryAfterS = null,
   revealKey = null,
@@ -35,6 +36,15 @@ export default function TyphoonPanel({
   const idx = typhoon ? Math.min(Math.max(timeIdx, 0), typhoon.track.length - 1) : 0
   const current = typhoon?.track[idx]
   const isLatest = typhoon && idx === typhoon.track.length - 1
+  // 与 App 的 typhoon status 同一口径:只有当年列表已成功核实(origin.currentYearOk === true)
+  // 才可断言“当前无活跃台风”;兜底调用也接收同一字段。
+  const effectiveNoActive = noActive === true
+    || (noActive == null && (
+      currentYearOk === true
+      || originMeta?.currentYearOk === true
+      || (origin && typeof origin === 'object' && origin.currentYearOk === true)
+    ))
+  const displayOrigin = typeof origin === 'string' ? origin : null
 
   const st = status ?? statusCopy(
     resolveDataStatus({
@@ -47,7 +57,10 @@ export default function TyphoonPanel({
       demo: source === 'sample',
       snapshot: source === 'history',
     }),
-    { module: 'typhoon', error: error ? errorReason(error) : null, updatedAt, now, retryAfterS },
+    {
+      module: 'typhoon', error: error ? errorReason(error) : null,
+      updatedAt, now, retryAfterS, noActive: effectiveNoActive,
+    },
   )
   // 徽标统一由 status.code 派生（实时 / 已停编 / 演示数据 / 加载中 / 非实时）
   const panelStatus = panelBadge(st, { words: TY_BADGE_WORDS })
@@ -67,7 +80,7 @@ export default function TyphoonPanel({
         mode="typhoon"
         title="台风追踪"
         icon="🌀"
-        source={origin}
+        source={displayOrigin}
         status={panelStatus}
         open={open}
         onToggle={onToggle}
@@ -94,7 +107,7 @@ export default function TyphoonPanel({
       mode="typhoon"
       title="台风追踪"
       icon="🌀"
-      source={origin}
+      source={displayOrigin}
       status={panelStatus}
       open={open}
       onToggle={onToggle}

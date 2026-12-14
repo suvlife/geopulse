@@ -350,6 +350,7 @@ export default function App() {
       }), {
         module: 'typhoon', error: ty.error ? errorReason(ty.error) : null,
         updatedAt: ty.updatedAt, now, retryAfterS: ty.retryAfterS,
+        noActive: ty.origin?.currentYearOk === true,
       }),
       quake: statusCopy(resolveDataStatus({
         loading: eq.loading, refreshing: eq.refreshing, error: eq.error,
@@ -381,6 +382,7 @@ export default function App() {
   }, [
     now,
     ty.source, ty.error, ty.typhoons.length, ty.updatedAt, ty.refreshing, ty.stale, ty.degraded, ty.retryAfterS,
+    ty.origin?.currentYearOk,
     eq.loading, eq.error, eq.updatedAt, eq.refreshing, eq.stale, eq.degraded, eq.quakes,
     fl.loading, fl.error, fl.updatedAt, fl.refreshing, fl.stale, fl.degraded, fl.flights.length,
     satStatus,
@@ -1096,7 +1098,8 @@ export default function App() {
       timeIdx={safeIdx} setTimeIdx={setTimeIdx}
       playing={playing} setPlaying={setPlaying} speed={speed} setSpeed={setSpeed}
       agencies={agencies} setAgencies={setAgencies}
-      source={ty.source} origin={typhoonOrigin} error={ty.error} now={now} updatedAt={ty.updatedAt}
+      source={ty.source} origin={typhoonOrigin} noActive={ty.origin?.currentYearOk === true}
+      error={ty.error} now={now} updatedAt={ty.updatedAt}
       retryAfterS={ty.retryAfterS}
       status={statuses.typhoon}
       open={panelOpen}

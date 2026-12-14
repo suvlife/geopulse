@@ -6,7 +6,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import { readFileSync } from 'node:fs'
 import * as workerModule from '../worker/worker.js'
 import {
-  AISHub, classifyAisFrame, aisErrorCategory,
+  AISHub, classifyAisFrame, aisErrorCategory, AIS_OPEN_TIMEOUT_MS,
   AIS_ERROR_CATEGORIES, AIS_DATA_KINDS, AIS_MESSAGE_TYPES,
 } from '../worker/AISHub.js'
 import {
@@ -1371,7 +1371,7 @@ describe('A-38 Worker CORS / Retry-After 契约与 A-11 Budget 导出', () => {
     expect(workerModule.tleWorstCaseMs()).toBe(75500)
   })
 
-  it('/flights 两个源各自使用 9s 信号预算:两个源都超时时共请求 2 次并返回 502', async () => {
+  it('/flights 首次超时后第二窗口并行重试主源与备源:两个源都超时时共请求 3 次并返回 502', async () => {
     // 缩小预算以便快速触发真实超时路径(不改变 shipped 值)
     const original = workerModule.UPSTREAM['/flights'].timeoutMs
     workerModule.UPSTREAM['/flights'].timeoutMs = 30
@@ -1385,10 +1385,15 @@ describe('A-38 Worker CORS / Retry-After 契约与 A-11 Budget 导出', () => {
       })
       const { res } = await callWorker('/flights?lat=31&lon=121&dist=250', { cache, env: {} })
       expect(res.status).toBe(502)
-      expect(calls).toHaveLength(2) // 主源 + 备源各一次
+      expect(calls).toHaveLength(3) // 主源首次 + 第二窗口的主源重试与备源
       expect(calls[0].url).toContain('api.adsb.lol')
-      expect(calls[1].url).toContain('opendata.adsb.fi')
+      expect(calls[1].url).toContain('api.adsb.lol')
+      expect(calls[2].url).toContain('opendata.adsb.fi')
       expect(calls.every((c) => c.init?.signal instanceof AbortSignal)).toBe(true)
+      const body = await res.json()
+      expect(body.error).toContain('adsb.lol')
+      expect(body.error).toContain('adsb.fi')
+      expect(cache.store.size).toBe(0) // 失败不写缓存
     } finally {
       workerModule.UPSTREAM['/flights'].timeoutMs = original
     }
@@ -1417,5 +1422,568 @@ describe('A-38 Worker CORS / Retry-After 契约与 A-11 Budget 导出', () => {
     expect(calls[0].url).toMatch(/istrongcloud.*\/v2\/data\/complex\/\d+\.json$/)
     expect(calls[1].url).toContain(`/${year - 1}.json`)
     expect(calls.every((c) => c.init?.headers?.['User-Agent'])).toBe(true)
+  })
+})
+
+/* ═══════════════════════════════════════════════════════════════
+ * 航班回源修复:主源首次失败后第二窗口并行重试 + 备源
+ * ═══════════════════════════════════════════════════════════════ */
+describe('航班回源修复:第二窗口并行重试主源与备源', () => {
+  const plane = (hex = 'abc123') => ({
+    hex, flight: 'CA123', lat: 31, lon: 121, alt_baro: 30000, gs: 400, track: 90, seen_pos: 1,
+  })
+  const jsonRes = (ac) => new Response(JSON.stringify({ ac }), {
+    status: 200,
+    headers: { 'content-type': 'application/json' },
+  })
+  const pendingUntilAbort = (init) => new Promise((_, reject) => {
+    const signal = init?.signal
+    if (signal?.aborted) return reject(signal.reason ?? new Error('aborted'))
+    signal?.addEventListener('abort', () => reject(signal.reason ?? new Error('aborted')), { once: true })
+  })
+
+  it('主源首次超时、主源重试成功且备源 403 → 200 X-Source=adsb.lol,请求主源两次+备源一次', async () => {
+    vi.useFakeTimers()
+    try {
+      const cache = makeCache()
+      const calls = []
+      globalThis.fetch = (input, init) => {
+        const url = String(input)
+        const idx = calls.length
+        calls.push({ url, init })
+        if (idx === 0) return pendingUntilAbort(init)
+        if (url.includes('adsb.fi')) return Promise.resolve(new Response('forbidden', { status: 403 }))
+        // 主源重试:第二窗口内 500ms 后成功;备源快速 403 不能抢先终止它
+        return new Promise((resolve, reject) => {
+          const signal = init?.signal
+          if (signal?.aborted) return reject(signal.reason ?? new Error('aborted'))
+          const timer = setTimeout(() => resolve(jsonRes([plane()])), 500)
+          signal?.addEventListener('abort', () => {
+            clearTimeout(timer)
+            reject(signal.reason ?? new Error('aborted'))
+          }, { once: true })
+        })
+      }
+      const p = callWorker('/flights?lat=31&lon=121&dist=250', { cache, env: {} })
+      await vi.advanceTimersByTimeAsync(0)
+      expect(calls).toHaveLength(1)
+      await vi.advanceTimersByTimeAsync(9000)
+      expect(calls).toHaveLength(3)
+      expect(calls[0].url).toContain('api.adsb.lol')
+      expect(calls[1].url).toContain('api.adsb.lol')
+      expect(calls[2].url).toContain('opendata.adsb.fi')
+      expect(calls[1].init.signal).not.toBe(calls[2].init.signal)
+      await vi.advanceTimersByTimeAsync(500)
+      const { res } = await p
+      expect(res.status).toBe(200)
+      expect(res.headers.get('X-Source')).toBe('adsb.lol')
+      const body = await res.json()
+      expect(body.ac).toHaveLength(1)
+      expect(body.source).toBe('adsb.lol')
+      expect(cache.store.size).toBe(1) // 成功才写缓存
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('主源首次超时、重试超时、备源第二窗口后段成功 → 200 X-Source=adsb.fi,总耗时约两个窗口', async () => {
+    vi.useFakeTimers()
+    try {
+      vi.setSystemTime(1_800_000_000_000)
+      const start = Date.now()
+      const cache = makeCache()
+      const calls = []
+      globalThis.fetch = (input, init) => {
+        const url = String(input)
+        const idx = calls.length
+        calls.push({ url, init })
+        if (idx === 0) return pendingUntilAbort(init)
+        if (url.includes('api.adsb.lol')) {
+          // 主源重试:模拟自身超时(在第二窗口内快速失败)
+          return new Promise((_, reject) => {
+            const signal = init?.signal
+            const timer = setTimeout(() => {
+              const err = new Error('The operation was aborted due to timeout')
+              err.name = 'TimeoutError'
+              reject(err)
+            }, 50)
+            signal?.addEventListener('abort', () => {
+              clearTimeout(timer)
+              reject(signal.reason ?? new Error('aborted'))
+            }, { once: true })
+          })
+        }
+        // 备源:第二窗口后段成功(8990ms < 单源 9000ms 预算)
+        return new Promise((resolve, reject) => {
+          const signal = init?.signal
+          const timer = setTimeout(() => resolve(jsonRes([plane('bbb222'), plane('ccc333')])), 8990)
+          signal?.addEventListener('abort', () => {
+            clearTimeout(timer)
+            reject(signal.reason ?? new Error('aborted'))
+          }, { once: true })
+        })
+      }
+      const p = callWorker('/flights?lat=31&lon=121&dist=250', { cache, env: {} })
+      await vi.advanceTimersByTimeAsync(0)
+      await vi.advanceTimersByTimeAsync(9000)
+      expect(calls).toHaveLength(3)
+      // 主源重试已超时,但备源仍在进行:必须继续等待而不是立即 502
+      await vi.advanceTimersByTimeAsync(100)
+      expect(calls).toHaveLength(3)
+      await vi.advanceTimersByTimeAsync(8900)
+      const { res } = await p
+      expect(res.status).toBe(200)
+      expect(res.headers.get('X-Source')).toBe('adsb.fi')
+      const body = await res.json()
+      expect(body.source).toBe('adsb.fi')
+      expect(body.ac).toHaveLength(2)
+      const elapsed = Date.now() - start
+      expect(elapsed).toBeGreaterThanOrEqual(17000)
+      expect(elapsed).toBeLessThanOrEqual(18000)
+      expect(calls.map((c) => (c.url.includes('api.adsb.lol') ? 'lol' : 'fi'))).toEqual(['lol', 'lol', 'fi'])
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('主源首次超时、重试超时、备源 403 → 502,不写缓存,错误包含两源原因', async () => {
+    vi.useFakeTimers()
+    try {
+      vi.setSystemTime(1_800_000_000_000)
+      const start = Date.now()
+      const cache = makeCache()
+      const calls = []
+      globalThis.fetch = (input, init) => {
+        const url = String(input)
+        calls.push({ url, init })
+        if (url.includes('adsb.fi')) return Promise.resolve(new Response('forbidden', { status: 403 }))
+        return pendingUntilAbort(init)
+      }
+      const p = callWorker('/flights?lat=31&lon=121&dist=250', { cache, env: {} })
+      let done = false
+      p.then(() => { done = true })
+      await vi.advanceTimersByTimeAsync(0)
+      await vi.advanceTimersByTimeAsync(9000)
+      expect(calls).toHaveLength(3)
+      // 备源 403 快速返回后,主源重试仍应继续等到自己的 9s 预算耗尽
+      await vi.advanceTimersByTimeAsync(8999)
+      expect(done).toBe(false)
+      await vi.advanceTimersByTimeAsync(1)
+      const { res } = await p
+      expect(res.status).toBe(502)
+      expect(res.headers.get('Cache-Control')).toBe('no-store')
+      const body = await res.json()
+      expect(body.error).toContain('adsb.lol')
+      expect(body.error).toContain('adsb.fi')
+      expect(body.error).toContain('timeout')
+      expect(body.error).toContain('403')
+      expect(body.error.indexOf('adsb.lol')).toBeLessThan(body.error.indexOf('adsb.fi'))
+      expect(cache.store.size).toBe(0)
+      const elapsed = Date.now() - start
+      expect(elapsed).toBeGreaterThanOrEqual(18000)
+      expect(elapsed).toBeLessThanOrEqual(18000)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('主源 HTTP 403/429 不重试主源,备源仍尝试', async () => {
+    for (const status of [403, 429]) {
+      const cache = makeCache()
+      const calls = stubFetch(async (url) => {
+        if (url.includes('adsb.fi')) return jsonRes([plane()])
+        return new Response('blocked', { status })
+      })
+      const { res } = await callWorker(`/flights?lat=31&lon=121&dist=250&status=${status}`, { cache, env: {} })
+      expect(res.status).toBe(200)
+      expect(res.headers.get('X-Source')).toBe('adsb.fi')
+      expect(calls).toHaveLength(2)
+      expect(calls[0].url).toContain('api.adsb.lol')
+      expect(calls[1].url).toContain('opendata.adsb.fi')
+    }
+  })
+
+  it('主源 5xx / 网络错误会重试主源(第二窗口并行),主源重试成功返回 adsb.lol', async () => {
+    for (const failure of ['503', 'network']) {
+      const cache = makeCache()
+      let primaryCalls = 0
+      const calls = stubFetch(async (url) => {
+        if (url.includes('adsb.fi')) return new Response('forbidden', { status: 403 })
+        primaryCalls++
+        if (primaryCalls === 1) {
+          if (failure === 'network') throw new TypeError('fetch failed')
+          return new Response('upstream error', { status: 503 })
+        }
+        return jsonRes([plane()])
+      })
+      const { res } = await callWorker(`/flights?lat=31&lon=121&dist=250&failure=${failure}`, { cache, env: {} })
+      expect(res.status).toBe(200)
+      expect(res.headers.get('X-Source')).toBe('adsb.lol')
+      expect(primaryCalls).toBe(2)
+      expect(calls).toHaveLength(3)
+      expect(calls.map((c) => (c.url.includes('api.adsb.lol') ? 'lol' : 'fi'))).toEqual(['lol', 'lol', 'fi'])
+    }
+  })
+
+  it('主源 200 非法 JSON / 缺少数组不算成功空结果:不重试主源,备源可补位,双源失败 502', async () => {
+    {
+      const cache = makeCache()
+      const calls = stubFetch(async (url) => {
+        if (url.includes('adsb.fi')) return jsonRes([plane()])
+        return new Response('not json', { status: 200, headers: { 'content-type': 'application/json' } })
+      })
+      const { res } = await callWorker('/flights?lat=31&lon=121&dist=250', { cache, env: {} })
+      expect(res.status).toBe(200)
+      expect(res.headers.get('X-Source')).toBe('adsb.fi')
+      expect(calls).toHaveLength(2)
+      expect(calls[0].url).toContain('api.adsb.lol')
+      expect(calls[1].url).toContain('opendata.adsb.fi')
+    }
+    {
+      const cache = makeCache()
+      const calls = stubFetch(async (url) => {
+        if (url.includes('adsb.fi')) return new Response('forbidden', { status: 403 })
+        return new Response(JSON.stringify({ error: 'maintenance' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      })
+      const { res } = await callWorker('/flights?lat=32&lon=122&dist=250', { cache, env: {} })
+      expect(res.status).toBe(502)
+      const body = await res.json()
+      expect(body.error).toContain('adsb.lol')
+      expect(body.error).toContain('adsb.fi')
+      expect(cache.store.size).toBe(0)
+      expect(calls).toHaveLength(2)
+    }
+  })
+
+  it('主源成功非空只请求一次', async () => {
+    const cache = makeCache()
+    const calls = stubFetch(async () => jsonRes([plane()]))
+    const { res } = await callWorker('/flights?lat=31&lon=121&dist=250', { cache, env: {} })
+    expect(res.status).toBe(200)
+    expect(res.headers.get('X-Source')).toBe('adsb.lol')
+    expect(calls).toHaveLength(1)
+    expect(calls[0].url).toContain('api.adsb.lol')
+  })
+
+  it('主源空 + 备源有数据仍用备源;主源空 + 备源失败保持 200 空结果', async () => {
+    // 主源空 + 备源有数据
+    {
+      const cache = makeCache()
+      const calls = stubFetch(async (url) => {
+        if (url.includes('adsb.fi')) return jsonRes([plane('fff999')])
+        return jsonRes([])
+      })
+      const { res } = await callWorker('/flights?lat=31&lon=121&dist=250', { cache, env: {} })
+      expect(res.status).toBe(200)
+      expect(res.headers.get('X-Source')).toBe('adsb.fi')
+      const body = await res.json()
+      expect(body.source).toBe('adsb.fi')
+      expect(body.ac).toHaveLength(1)
+      expect(calls).toHaveLength(2)
+    }
+    // 主源空 + 备源失败:保留主源空结果 200,不返回 502
+    {
+      const cache = makeCache()
+      const calls = stubFetch(async (url) => {
+        if (url.includes('adsb.fi')) return new Response('forbidden', { status: 403 })
+        return jsonRes([])
+      })
+      const { res } = await callWorker('/flights?lat=32&lon=122&dist=250', { cache, env: {} })
+      expect(res.status).toBe(200)
+      expect(res.headers.get('X-Source')).toBe('none')
+      const body = await res.json()
+      expect(body.ac).toEqual([])
+      expect(body.source).toBe('none')
+      expect(calls).toHaveLength(2)
+      const cached = cache.store.values().next().value
+      expect(cached?.headers.get('Cache-Control')).toBe('public, max-age=30')
+    }
+  })
+
+  it('第二窗口主源重试快速返回空数组时不抢走仍在进行的备源成功', async () => {
+    vi.useFakeTimers()
+    try {
+      const cache = makeCache()
+      const calls = []
+      globalThis.fetch = (input, init) => {
+        const url = String(input)
+        const idx = calls.length
+        calls.push({ url, init })
+        if (idx === 0) return pendingUntilAbort(init)
+        if (url.includes('api.adsb.lol')) return Promise.resolve(jsonRes([]))
+        return new Promise((resolve, reject) => {
+          const signal = init?.signal
+          signal?.addEventListener('abort', () => reject(signal.reason ?? new Error('aborted')), { once: true })
+          setTimeout(() => resolve(jsonRes([plane('ddd444')])), 500)
+        })
+      }
+      const p = callWorker('/flights?lat=31&lon=121&dist=250', { cache, env: {} })
+      await vi.advanceTimersByTimeAsync(0)
+      await vi.advanceTimersByTimeAsync(9000)
+      expect(calls).toHaveLength(3)
+      await vi.advanceTimersByTimeAsync(500)
+      const { res } = await p
+      expect(res.status).toBe(200)
+      expect(res.headers.get('X-Source')).toBe('adsb.fi')
+      const body = await res.json()
+      expect(body.ac).toHaveLength(1)
+      expect(calls[2].init.signal.aborted).toBe(false)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('第二窗口备源抢先成功时 abort 仍在进行的主源重试并清理 timer', async () => {
+    vi.useFakeTimers()
+    try {
+      const cache = makeCache()
+      const calls = []
+      let primaryRetryAbortCount = 0
+      let backupAborted = false
+      globalThis.fetch = (input, init) => {
+        const url = String(input)
+        const idx = calls.length
+        calls.push({ url, init })
+        const signal = init?.signal
+        if (idx === 0) return pendingUntilAbort(init)
+        if (url.includes('api.adsb.lol')) {
+          signal?.addEventListener('abort', () => { primaryRetryAbortCount++ }, { once: true })
+          return pendingUntilAbort(init)
+        }
+        return new Promise((resolve, reject) => {
+          signal?.addEventListener('abort', () => {
+            backupAborted = true
+            reject(signal.reason ?? new Error('aborted'))
+          }, { once: true })
+          setTimeout(() => resolve(jsonRes([plane()])), 100)
+        })
+      }
+      const p = callWorker('/flights?lat=31&lon=121&dist=250', { cache, env: {} })
+      await vi.advanceTimersByTimeAsync(0)
+      await vi.advanceTimersByTimeAsync(9000)
+      expect(calls).toHaveLength(3)
+      const primaryRetrySignal = calls[1].init.signal
+      const backupSignal = calls[2].init.signal
+      expect(primaryRetrySignal.aborted).toBe(false)
+      await vi.advanceTimersByTimeAsync(100)
+      const { res } = await p
+      await vi.advanceTimersByTimeAsync(0)
+      expect(res.status).toBe(200)
+      expect(res.headers.get('X-Source')).toBe('adsb.fi')
+      expect(primaryRetrySignal.aborted).toBe(true)
+      expect(primaryRetryAbortCount).toBe(1)
+      expect(backupSignal.aborted).toBe(false)
+      expect(backupAborted).toBe(false)
+      expect(vi.getTimerCount()).toBe(0)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('第二窗口主源重试先成功时 abort 仍在进行的备源并清理 timer', async () => {
+    vi.useFakeTimers()
+    try {
+      const cache = makeCache()
+      const calls = []
+      let backupAbortCount = 0
+      globalThis.fetch = (input, init) => {
+        const url = String(input)
+        const idx = calls.length
+        calls.push({ url, init })
+        const signal = init?.signal
+        if (idx === 0) return pendingUntilAbort(init)
+        if (url.includes('api.adsb.lol')) {
+          return new Promise((resolve, reject) => {
+            signal?.addEventListener('abort', () => reject(signal.reason ?? new Error('aborted')), { once: true })
+            setTimeout(() => resolve(jsonRes([plane()])), 50)
+          })
+        }
+        signal?.addEventListener('abort', () => { backupAbortCount++ }, { once: true })
+        return pendingUntilAbort(init)
+      }
+      const p = callWorker('/flights?lat=31&lon=121&dist=250', { cache, env: {} })
+      await vi.advanceTimersByTimeAsync(0)
+      await vi.advanceTimersByTimeAsync(9000)
+      await vi.advanceTimersByTimeAsync(50)
+      const { res } = await p
+      await vi.advanceTimersByTimeAsync(0)
+      expect(res.status).toBe(200)
+      expect(res.headers.get('X-Source')).toBe('adsb.lol')
+      expect(calls).toHaveLength(3)
+      expect(calls[2].init.signal.aborted).toBe(true)
+      expect(backupAbortCount).toBe(1)
+      expect(vi.getTimerCount()).toBe(0)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+})
+
+/* ═══════════════════════════════════════════════════════════════
+ * AIS 上游握手 open 超时
+ * ═══════════════════════════════════════════════════════════════ */
+describe('AIS 上游 WebSocket open 超时', () => {
+  it('常量基线:AIS_OPEN_TIMEOUT_MS = 10000', () => {
+    expect(AIS_OPEN_TIMEOUT_MS).toBe(10000)
+  })
+
+  it('open 永不触发时 10s 超时断开:lastError.category=timeout,retry/retryAt 递增并 setAlarm', async () => {
+    vi.useFakeTimers()
+    try {
+      vi.setSystemTime(1_800_000_000_000)
+      globalThis.WebSocket = FakeWebSocket
+      const state = makeDOState()
+      const hub = new AISHub(state, { AIS_API_KEY: SECRET })
+      await state.blocked
+      const client = makeClient()
+      hub.clients.add(client)
+      hub.clientBox.set(client, null)
+      await hub.connectUpstream()
+      const ws1 = FakeWebSocket.instances.at(-1)
+      expect(hub.upstream).toBe(ws1)
+      expect(hub.connecting).toBe(true)
+      expect(vi.getTimerCount()).toBeGreaterThan(0)
+
+      await vi.advanceTimersByTimeAsync(AIS_OPEN_TIMEOUT_MS - 1)
+      expect(hub.upstream).toBe(ws1)
+      expect(hub.connecting).toBe(true)
+      expect(ws1.readyState).toBe(0)
+      expect(hub.retry).toBe(0)
+      expect(state.alarms).toHaveLength(0)
+
+      await vi.advanceTimersByTimeAsync(1)
+      await vi.advanceTimersByTimeAsync(0)
+      expect(hub.upstream).toBeNull()
+      expect(hub.connecting).toBe(false)
+      expect(hub.subscribed).toBe(false)
+      expect(ws1.readyState).toBe(3)
+      expect(ws1.closeArgs).toEqual([1011, 'open timeout'])
+      expect(hub.lastError.category).toBe('timeout')
+      expect(Number.isFinite(hub.lastError.at)).toBe(true)
+      expect(hub.errorFrames).toBe(0) // 握手超时不是错误帧
+      expect(hub.retry).toBe(1)
+      expect(hub.retryAt).toBeGreaterThan(Date.now())
+      expect(state.alarms.at(-1)).toBe(hub.retryAt)
+      expect(vi.getTimerCount()).toBe(0)
+      const stored = await state.storage.get('ais:lastError')
+      expect(stored).toEqual({ category: 'timeout', at: hub.lastError.at })
+      expect(JSON.stringify([...state.map.entries()])).not.toContain(SECRET)
+      expect(allLoggedText()).not.toContain(SECRET)
+
+      // alarm 到点重连;第二次仍不 open 时退避继续递增
+      const firstRetryAt = hub.retryAt
+      await hub.alarm()
+      const ws2 = FakeWebSocket.instances.at(-1)
+      expect(ws2).not.toBe(ws1)
+      expect(hub.upstream).toBe(ws2)
+      await vi.advanceTimersByTimeAsync(AIS_OPEN_TIMEOUT_MS)
+      await vi.advanceTimersByTimeAsync(0)
+      expect(hub.upstream).toBeNull()
+      expect(ws2.readyState).toBe(3)
+      expect(hub.retry).toBe(2)
+      expect(hub.retryAt).toBeGreaterThan(firstRetryAt)
+      expect(state.alarms.at(-1)).toBe(hub.retryAt)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('open 成功清理 timer:后续 fake timer 推进不误断开连接', async () => {
+    vi.useFakeTimers()
+    try {
+      globalThis.WebSocket = FakeWebSocket
+      const state = makeDOState()
+      const hub = new AISHub(state, { AIS_API_KEY: SECRET })
+      await state.blocked
+      const client = makeClient()
+      hub.clients.add(client)
+      hub.clientBox.set(client, null)
+      await hub.connectUpstream()
+      const ws1 = FakeWebSocket.instances.at(-1)
+      await ws1.open()
+      expect(hub.subscribed).toBe(true)
+      expect(hub.upstream).toBe(ws1)
+      expect(vi.getTimerCount()).toBe(0)
+      await vi.advanceTimersByTimeAsync(AIS_OPEN_TIMEOUT_MS * 3)
+      await vi.advanceTimersByTimeAsync(0)
+      expect(hub.upstream).toBe(ws1)
+      expect(ws1.readyState).toBe(1)
+      expect(ws1.closeArgs).toBeNull()
+      expect(hub.retry).toBe(0)
+      expect(hub.lastError).toBeNull()
+      expect(state.alarms).toHaveLength(0)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('close 后清理 timer:重连的新连接不受旧 timer/迟到事件影响', async () => {
+    vi.useFakeTimers()
+    try {
+      globalThis.WebSocket = FakeWebSocket
+      const state = makeDOState()
+      const hub = new AISHub(state, { AIS_API_KEY: SECRET })
+      await state.blocked
+      const client = makeClient()
+      hub.clients.add(client)
+      hub.clientBox.set(client, null)
+      await hub.connectUpstream()
+      const ws1 = FakeWebSocket.instances.at(-1)
+      ws1.close() // 未 open 即关闭:FakeWebSocket 同步触发 close 监听
+      await vi.advanceTimersByTimeAsync(0)
+      expect(hub.upstream).toBeNull()
+      expect(hub.retry).toBe(1)
+      expect(state.alarms).toHaveLength(1)
+      expect(vi.getTimerCount()).toBe(0)
+
+      await hub.alarm()
+      const ws2 = FakeWebSocket.instances.at(-1)
+      expect(ws2).not.toBe(ws1)
+      // 旧连接迟到的 open/error 不得清理新连接 timer 或影响新连接状态
+      for (const fn of ws1.listeners.open) fn({})
+      for (const fn of ws1.listeners.error) fn({})
+      expect(hub.upstream).toBe(ws2)
+      expect(hub.retry).toBe(1)
+      expect(vi.getTimerCount()).toBeGreaterThan(0) // 新连接握手 timer 仍有效
+      await ws2.open()
+      expect(hub.upstream).toBe(ws2)
+      const retryBefore = hub.retry
+      await vi.advanceTimersByTimeAsync(AIS_OPEN_TIMEOUT_MS * 3)
+      await vi.advanceTimersByTimeAsync(0)
+      expect(hub.upstream).toBe(ws2)
+      expect(ws2.readyState).toBe(1)
+      expect(ws2.closeArgs).toBeNull()
+      expect(hub.retry).toBe(retryBefore)
+      expect(vi.getTimerCount()).toBe(0)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('error 在 open 前触发时清理 timer 并只排程一次重连', async () => {
+    vi.useFakeTimers()
+    try {
+      globalThis.WebSocket = FakeWebSocket
+      const state = makeDOState()
+      const hub = new AISHub(state, { AIS_API_KEY: SECRET })
+      await state.blocked
+      const client = makeClient()
+      hub.clients.add(client)
+      hub.clientBox.set(client, null)
+      await hub.connectUpstream()
+      const ws1 = FakeWebSocket.instances.at(-1)
+      ws1.error()
+      await vi.advanceTimersByTimeAsync(0)
+      expect(hub.upstream).toBeNull()
+      expect(ws1.readyState).toBe(3)
+      expect(hub.retry).toBe(1)
+      expect(state.alarms).toHaveLength(1)
+      expect(vi.getTimerCount()).toBe(0)
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })

@@ -204,6 +204,71 @@ describe('statusCopy', () => {
     expect(statusCopy(STATUS.SNAPSHOT_UPDATING, { module: 'typhoon' }).detail).not.toContain('失败')
   })
 
+  it('typhoon SNAPSHOT + noActive：当前无活跃台风回看文档；error 保留刷新失败与等待且不误导实时', () => {
+    const stripAllowedLive = (s) => s.replace(/非实时/g, '').replace(/不是实时数据/g, '')
+    const base = statusCopy(STATUS.SNAPSHOT, { module: 'typhoon', noActive: true })
+    expect(base.badge).toBe('历史快照')
+    expect(base.headline).toBe('当前无活跃台风 · 已停编回看（非实时）')
+    expect(base.detail).toContain('当前没有活跃台风')
+    expect(base.detail).toContain('以下为最近已停编的台风记录')
+    expect(base.detail).toContain('不是实时数据')
+    expect(base.detail).not.toContain('刷新失败')
+    expect(stripAllowedLive(`${base.headline}${base.detail}`)).not.toContain('实时')
+
+    const failed = statusCopy(STATUS.SNAPSHOT, {
+      module: 'typhoon', noActive: true,
+      error: '服务暂时不可用（HTTP 503）', retryAfterS: 1800,
+    })
+    expect(failed.headline).toBe('当前无活跃台风 · 已停编回看（非实时）')
+    expect(failed.detail).toContain('当前没有活跃台风')
+    expect(failed.detail).toContain('不是实时数据')
+    expect(failed.detail).toContain('刷新失败：服务暂时不可用（HTTP 503）')
+    expect(failed.detail).toContain('上游要求等待约 30 分钟后再试')
+    expect(failed.detail.split('服务暂时不可用（HTTP 503）').length - 1).toBe(1)
+    expect(`${failed.headline}${failed.detail}`).not.toMatch(/Retry-After|X-Cache/i)
+    expect(stripAllowedLive(`${failed.headline}${failed.detail}`)).not.toContain('实时')
+
+    const updating = statusCopy(STATUS.SNAPSHOT_UPDATING, {
+      module: 'typhoon', noActive: true,
+      error: '服务暂时不可用（HTTP 503）', retryAfterS: 45,
+    })
+    expect(updating.badge).toBe('历史快照')
+    expect(updating.headline).toContain('当前无活跃台风')
+    expect(updating.headline).toContain('非实时')
+    expect(updating.detail).toContain('当前没有活跃台风')
+    expect(updating.detail).toContain('不是实时数据')
+    expect(updating.detail).toContain('上次刷新失败：服务暂时不可用（HTTP 503）')
+    expect(updating.detail).toContain('上游要求等待约 45 秒后再试')
+    expect(stripAllowedLive(`${updating.headline}${updating.detail}`)).not.toContain('实时')
+    expect(statusCopy(STATUS.SNAPSHOT_UPDATING, { module: 'typhoon', noActive: true }).detail)
+      .not.toContain('失败')
+  })
+
+  it('typhoon SNAPSHOT noActive=false（往年回退/未核实）保留历史快照文案，不误报当前无活跃台风', () => {
+    for (const code of [STATUS.SNAPSHOT, STATUS.SNAPSHOT_UPDATING]) {
+      for (const ctx of [
+        { module: 'typhoon' },
+        { module: 'typhoon', noActive: false },
+        { module: 'typhoon', noActive: false, error: '服务暂时不可用（HTTP 503）', retryAfterS: 30 },
+      ]) {
+        const c = statusCopy(code, ctx)
+        expect(c.headline).toContain('历史快照')
+        expect(c.headline).toContain('非实时')
+        expect(`${c.headline}${c.detail}`).not.toContain('当前无活跃台风')
+        expect(`${c.headline}${c.detail}`).not.toContain('当前没有活跃台风')
+      }
+    }
+    // 非 typhoon 模块即使误传 noActive 也保持历史快照文案
+    for (const code of [STATUS.SNAPSHOT, STATUS.SNAPSHOT_UPDATING]) {
+      const other = statusCopy(code, { module: 'quake', noActive: true })
+      expect(other.headline).toContain('历史快照')
+      expect(other.detail).toBe(code === STATUS.SNAPSHOT
+        ? '当前展示的是历史记录，不是实时数据。'
+        : '当前显示的是已有快照，不是实时数据；正在后台尝试获取更新。')
+      expect(`${other.headline}${other.detail}`).not.toContain('当前无活跃台风')
+    }
+  })
+
   it('tolerates missing context', () => {
     expect(() => statusCopy(STATUS.READY)).not.toThrow()
     expect(() => statusCopy(undefined)).not.toThrow()

@@ -226,7 +226,7 @@ export function retryAfterText(seconds) {
 export function statusCopy(status, ctx = {}) {
   const {
     error = null, updatedAt = null, now = Date.now(), module: mod = null,
-    detail: detailOverride = null, retryAfterS = null,
+    detail: detailOverride = null, retryAfterS = null, noActive = false,
   } = ctx || {}
   const code = TONES[status] ? status : 'unknown'
   const tone = TONES[code] || 'muted'
@@ -286,18 +286,33 @@ export function statusCopy(status, ctx = {}) {
       break
     case STATUS.SNAPSHOT:
       badge = '历史快照'
-      headline = '历史快照（非实时）'
-      // 历史快照的后台刷新失败不得静默:原因写进 detail,同时保留“非实时”事实
-      detail = detailOverride || (error
-        ? `当前展示的是历史记录，不是实时数据；刷新失败：${error}。${waitNote}`
-        : '当前展示的是历史记录，不是实时数据。')
+      if (mod === 'typhoon' && noActive === true) {
+        // 仅当当年列表已成功核实（即使为空）却无 is_current=1 时，才可断言“当前无活跃台风”
+        headline = '当前无活跃台风 · 已停编回看（非实时）'
+        detail = detailOverride || (error
+          ? `当前没有活跃台风，以下为最近已停编的台风记录，不是实时数据。刷新失败：${error}。${waitNote}`
+          : '当前没有活跃台风，以下为最近已停编的台风记录，不是实时数据。')
+      } else {
+        headline = '历史快照（非实时）'
+        // 历史快照的后台刷新失败不得静默:原因写进 detail,同时保留“非实时”事实
+        detail = detailOverride || (error
+          ? `当前展示的是历史记录，不是实时数据；刷新失败：${error}。${waitNote}`
+          : '当前展示的是历史记录，不是实时数据。')
+      }
       break
     case STATUS.SNAPSHOT_UPDATING:
       badge = '历史快照'
-      headline = '历史快照（非实时）· 正在尝试获取更新数据…'
-      detail = error
-        ? `当前显示的是已有快照，不是实时数据；正在后台尝试获取更新，上次刷新失败：${error}。${waitNote}`
-        : '当前显示的是已有快照，不是实时数据；正在后台尝试获取更新。'
+      if (mod === 'typhoon' && noActive === true) {
+        headline = '当前无活跃台风 · 已停编回看（非实时）· 正在尝试获取更新数据…'
+        detail = error
+          ? `当前没有活跃台风，以下为最近已停编的台风记录，不是实时数据；正在后台尝试获取更新，上次刷新失败：${error}。${waitNote}`
+          : '当前没有活跃台风，以下为最近已停编的台风记录，不是实时数据；正在后台尝试获取更新。'
+      } else {
+        headline = '历史快照（非实时）· 正在尝试获取更新数据…'
+        detail = error
+          ? `当前显示的是已有快照，不是实时数据；正在后台尝试获取更新，上次刷新失败：${error}。${waitNote}`
+          : '当前显示的是已有快照，不是实时数据；正在后台尝试获取更新。'
+      }
       break
     default:
       break

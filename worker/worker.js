@@ -380,16 +380,137 @@ export async function recordTrails(env, cell, planes, now) {
 
 const FLIGHT_UA = 'GeoPulse/1.0 (aircraft tracker; +https://geopulse.guofeng.me)'
 
-async function fetchAircraft(url, fallbackUrl) {
-  const res = await fetch(url, {
-    headers: { 'User-Agent': FLIGHT_UA },
-    signal: AbortSignal.timeout(UPSTREAM['/flights'].timeoutMs),
+// 单次航班源请求:独立 AbortController + 可清理 timer(超时 9s,覆盖 fetch 与 body 读取)。
+// 满足 A-11:每个源每次尝试最多 9s;取消/超时/成功都清理 timer,不留悬挂句柄。
+function startFlightRequest(url, source) {
+  const controller = new AbortController()
+  const timeoutMs = UPSTREAM['/flights'].timeoutMs
+  let timedOut = false
+  let cancelled = false
+  const timer = setTimeout(() => {
+    timedOut = true
+    controller.abort()
+  }, timeoutMs)
+  const promise = (async () => {
+    try {
+      const res = await fetch(url, {
+        headers: { 'User-Agent': FLIGHT_UA },
+        signal: controller.signal,
+      })
+      if (!res.ok) {
+        const status = res.status
+        return {
+          ok: false,
+          ac: null,
+          source: null,
+          // 仅超时/网络/HTTP 5xx 可重试主源;403/429 等 4xx 不重试
+          retryable: status >= 500,
+          error: `${source} ${status}`,
+        }
+      }
+      let data
+      try {
+        data = await res.json()
+      } catch (e) {
+        if (cancelled) return { ok: false, ac: null, source: null, retryable: false, cancelled: true, error: `${source} cancelled` }
+        if (timedOut || e?.name === 'TimeoutError') {
+          return { ok: false, ac: null, source: null, retryable: true, error: `${source} timeout` }
+        }
+        if (e?.name === 'SyntaxError') {
+          // 200 但响应体不是合法 JSON:不算成功空结果,也不重试
+          return { ok: false, ac: null, source: null, retryable: false, error: `${source} bad body` }
+        }
+        // 读取 body 阶段的网络中断/连接重置属于可重试网络错误
+        return { ok: false, ac: null, source: null, retryable: true, error: `${source} network` }
+      }
+      const ac = Array.isArray(data?.ac)
+        ? data.ac
+        : Array.isArray(data?.aircraft)
+          ? data.aircraft
+          : null
+      if (!ac) {
+        // 200 但缺少合法数组:不得当作成功空结果缓存
+        return { ok: false, ac: null, source: null, retryable: false, error: `${source} bad body` }
+      }
+      return {
+        ok: true,
+        ac,
+        source: ac.length ? source : null,
+        retryable: false,
+        error: null,
+      }
+    } catch (e) {
+      if (cancelled) return { ok: false, ac: null, source: null, retryable: false, cancelled: true, error: `${source} cancelled` }
+      if (timedOut || e?.name === 'TimeoutError') {
+        return { ok: false, ac: null, source: null, retryable: true, error: `${source} timeout` }
+      }
+      return { ok: false, ac: null, source: null, retryable: true, error: `${source} network` }
+    } finally {
+      clearTimeout(timer)
+    }
+  })()
+  return {
+    promise,
+    abort() {
+      if (cancelled) return
+      cancelled = true
+      clearTimeout(timer)
+      try { controller.abort() } catch {}
+    },
+  }
+}
+
+// 第二窗口:主源重试与备源并行,各自独立 9s 超时。
+// 谁先返回非空有效数据就立即采用并中止另一个未完成请求;
+// 快速 403/空数组不会抢走仍在进行中的慢成功,双方都结束后才判定失败。
+function fetchFlightsParallel(primary, backup) {
+  const primaryReq = startFlightRequest(primary, 'adsb.lol')
+  const backupReq = startFlightRequest(backup, 'adsb.fi')
+  return new Promise((resolve) => {
+    const results = { primary: null, backup: null }
+    const settled = { primary: false, backup: false }
+    let settledCount = 0
+    let done = false
+    const finish = (outcome) => {
+      if (done) return
+      done = true
+      resolve(outcome)
+    }
+    const consider = (key, res) => {
+      if (done) return
+      settled[key] = true
+      results[key] = res
+      if (res.ok && res.ac.length) {
+        // 只中止尚未完成的另一请求;已完成的失败(如快速 403)无需再 abort
+        if (key === 'primary') {
+          if (!settled.backup) backupReq.abort()
+        } else if (!settled.primary) {
+          primaryReq.abort()
+        }
+        finish({ kind: 'success', result: { ac: res.ac, source: res.source } })
+        return
+      }
+      settledCount++
+      if (settledCount < 2) return
+      const p = results.primary
+      const b = results.backup
+      if (p?.ok) {
+        finish({ kind: 'success', result: { ac: p.ac, source: p.source } })
+        return
+      }
+      if (b?.ok) {
+        finish({ kind: 'success', result: { ac: b.ac, source: b.source } })
+        return
+      }
+      // 并行失败时按主源、备源的固定顺序收集原因,与谁先失败无关
+      const errors = []
+      if (p && !p.cancelled) errors.push(p.error)
+      if (b && !b.cancelled) errors.push(b.error)
+      finish({ kind: 'failure', errors })
+    }
+    primaryReq.promise.then((res) => consider('primary', res))
+    backupReq.promise.then((res) => consider('backup', res))
   })
-  if (!res.ok) throw new Error(`${url.includes('adsb.fi') ? 'adsb.fi' : 'adsb.lol'} ${res.status}`)
-  const data = await res.json()
-  const ac = Array.isArray(data?.ac) ? data.ac : Array.isArray(data?.aircraft) ? data.aircraft : []
-  if (ac.length) return { ac, source: url === fallbackUrl ? 'adsb.fi' : 'adsb.lol' }
-  return { ac, source: null }
 }
 
 async function handleFlights(url, env, ctx) {
@@ -431,15 +552,28 @@ async function handleFlights(url, env, ctx) {
 
   let result = null
   const errs = []
-  try {
-    result = await fetchAircraft(primary)
-  } catch (e) { errs.push(e.message) }
-  // 主源失败或空结果时用 adsb.fi 补位
-  if (!result?.ac.length) {
-    try {
-      const fb = await fetchAircraft(backup, backup)
-      if (fb.ac.length || !result) result = fb
-    } catch (e) { errs.push(e.message) }
+  const first = await startFlightRequest(primary, 'adsb.lol').promise
+  if (first.ok && first.ac.length) {
+    // 主源成功且非空:直接返回,不请求备源
+    result = { ac: first.ac, source: first.source }
+  } else if (first.ok) {
+    // 主源成功但空数组:沿用现有逻辑请求一次备源;备源空/失败则保留主源空结果 200
+    const fb = await startFlightRequest(backup, 'adsb.fi').promise
+    if (fb.ok && fb.ac.length) result = { ac: fb.ac, source: fb.source }
+    else result = { ac: [], source: null }
+  } else {
+    errs.push(first.error)
+    if (first.retryable) {
+      // 主源超时/网络/5xx:第二个 9s 窗口并行发起主源重试 + 备源
+      const race = await fetchFlightsParallel(primary, backup)
+      if (race.kind === 'success') result = race.result
+      else errs.push(...race.errors)
+    } else {
+      // HTTP 4xx(403/429)/坏响应:不重试主源,备源仍尝试一次
+      const fb = await startFlightRequest(backup, 'adsb.fi').promise
+      if (fb.ok) result = { ac: fb.ac, source: fb.source }
+      else errs.push(fb.error)
+    }
   }
 
   if (!result) {
@@ -519,7 +653,7 @@ export function sanitizeAisStatus(raw, keyConfigured = false) {
   }
 }
 
-export { AISHub } from './AISHub.js'
+export { AISHub, AIS_OPEN_TIMEOUT_MS } from './AISHub.js'
 export { TrailHub } from './TrailHub.js'
 
 export default {

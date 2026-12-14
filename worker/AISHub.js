@@ -13,6 +13,8 @@
 
 const RECONNECT_MIN = 2000
 const RECONNECT_MAX = 30000
+// 上游 WebSocket 握手 open 超时:aisstream 长时间不 open 时不能一直挂在“连接中”
+export const AIS_OPEN_TIMEOUT_MS = 10000
 // 结构损坏但无法确认是 error 帧的,连续 3 条才断开,避免单条噪音触发抖动
 const INVALID_FRAME_LIMIT = 3
 
@@ -104,6 +106,7 @@ export class AISHub {
     this.state = state
     this.env = env
     this.upstream = null
+    this.openTimer = null
     this.clients = new Set()
     this.clientBox = new Map() // 客户端 → 视野 bbox(null = 不过滤)
     this.connecting = false
@@ -188,9 +191,17 @@ export class AISHub {
     this.saveStateSoon()
   }
 
+  clearOpenTimer() {
+    if (this.openTimer !== null) {
+      clearTimeout(this.openTimer)
+      this.openTimer = null
+    }
+  }
+
   // 主动摘除旧连接引用并立即排程,不依赖 close 回调最终到达(避免空转/延迟重连)。
   teardownUpstream(ws, code, reason) {
     if (this.upstream !== ws) return
+    this.clearOpenTimer()
     this.upstream = null
     this.connecting = false
     this.subscribed = false
@@ -223,6 +234,7 @@ export class AISHub {
     try {
       let ws
       let subscribed = false
+      let opened = false
       const subscribe = () => {
         if (this.upstream !== ws) {
           try { ws.close(1011, 'stale connection') } catch {}
@@ -255,7 +267,29 @@ export class AISHub {
       // 用标准 WebSocket 连接(本地同 key 验证可用)
       ws = new WebSocket('wss://stream.aisstream.io/v0/stream')
       this.upstream = ws
-      ws.addEventListener('open', subscribe)
+      this.clearOpenTimer()
+      const openTimer = setTimeout(() => {
+        // 只清理自己的 timer 句柄,绝不误伤之后新建连接的 timer
+        if (this.openTimer === openTimer) this.openTimer = null
+        // 超时后若仍是当前连接且尚未 open:记稳定类别 timeout 并沿用退避重连
+        if (this.upstream !== ws || opened) return
+        console.warn('ais upstream open timeout', { category: 'timeout' })
+        this.consecutiveErrors++
+        this.lastError = { category: 'timeout', at: Date.now() }
+        this.teardownUpstream(ws, 1011, 'open timeout')
+        if (!this.clients.size) this.saveStateSoon()
+      }, AIS_OPEN_TIMEOUT_MS)
+      this.openTimer = openTimer
+      ws.addEventListener('open', () => {
+        if (this.upstream !== ws) {
+          // 旧连接迟到的 open:不得清理新连接的握手 timer
+          try { ws.close(1011, 'stale connection') } catch {}
+          return
+        }
+        opened = true
+        this.clearOpenTimer()
+        subscribe()
+      })
       ws.addEventListener('message', async (e) => {
         // 旧连接迟到的消息:绝不能影响新连接的状态或扇出
         if (this.upstream !== ws) return
@@ -316,6 +350,7 @@ export class AISHub {
       })
       ws.addEventListener('close', (ev) => {
         if (this.upstream !== ws) return
+        this.clearOpenTimer()
         // 只记录状态码,不记录 reason(可能被上游回显敏感内容)
         console.log('ais upstream close code:', ev?.code ?? 'unknown')
         this.upstream = null
@@ -325,11 +360,13 @@ export class AISHub {
       })
       ws.addEventListener('error', () => {
         if (this.upstream !== ws) return
+        this.clearOpenTimer()
         console.warn('ais upstream error')
         // 先摘掉引用再 close:随后的 close 事件会因 upstream !== ws 直接返回,不会二次排程
         this.teardownUpstream(ws, 1011, 'upstream error')
       })
     } catch (e) {
+      this.clearOpenTimer()
       this.connecting = false
       this.upstream = null
       this.subscribed = false
@@ -382,6 +419,7 @@ export class AISHub {
       // 最后一个访客离开后关闭上游,避免 DO 空转计费;下次连接重新建立
       if (!this.clients.size && this.upstream) {
         const ws = this.upstream
+        this.clearOpenTimer()
         this.upstream = null
         this.subscribed = false
         this.connecting = false

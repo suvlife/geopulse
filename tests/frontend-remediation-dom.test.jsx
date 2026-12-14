@@ -390,6 +390,35 @@ describe('RED-02 Retry-After 与 SATCAT 失败可见（SSR）', () => {
     expect(html).not.toMatch(/Retry-After|X-Cache/i)
   })
 
+  it('TyphoonPanel：history + noActive（当年已核实无活跃台风）显示当前无活跃台风；失败仍保留原因与等待', () => {
+    const noActive = renderTyphoon({ source: 'history', noActive: true })
+    expect(noActive).toContain('已停编')
+    expect(noActive).toContain('当前无活跃台风')
+    expect(noActive).toContain('当前没有活跃台风')
+    expect(noActive).toContain('以下为最近已停编的台风记录')
+    expect(noActive).toContain('不是实时数据')
+    expect(noActive).not.toContain('当前展示的是历史记录，不是实时数据。')
+
+    const failed = renderTyphoon({
+      source: 'history', noActive: true, error: new Error('HTTP 503'), retryAfterS: 1800,
+    })
+    expect(failed).toContain('当前没有活跃台风')
+    expect(failed).toContain('刷新失败：服务暂时不可用（HTTP 503）')
+    expect(failed).toContain('上游要求等待约 30 分钟后再试')
+    expect(failed.split('服务暂时不可用（HTTP 503）').length - 1).toBe(1)
+    expect(failed).not.toMatch(/Retry-After|X-Cache/i)
+  })
+
+  it('TyphoonPanel：history 未核实当年（noActive 缺省/false）不误报当前无活跃台风', () => {
+    for (const props of [{ source: 'history' }, { source: 'history', noActive: false }]) {
+      const html = renderTyphoon(props)
+      expect(html).toContain('历史快照')
+      expect(html).toContain('当前展示的是历史记录，不是实时数据。')
+      expect(html).not.toContain('当前无活跃台风')
+      expect(html).not.toContain('当前没有活跃台风')
+    }
+  })
+
   it('TyphoonPanel：ERROR / STALE_ERROR 的等待说明可见且原因不重复', () => {
     const failed = renderTyphoon({
       typhoons: [], typhoon: null, error: new Error('HTTP 503'), retryAfterS: 45,

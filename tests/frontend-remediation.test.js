@@ -1,7 +1,7 @@
 // 前端修复项回归：纯逻辑 / 图层 / 路由 / 契约守卫。
 // 运行时不依赖浏览器；无法在 node 中驱动的 effect 与 DOM 行为用 SSR 测试
 //（frontend-remediation-dom.test.jsx）或源码接线守卫锁定，不把静态守卫当作浏览器通过。
-import { describe, it, expect, vi } from 'vitest'
+import { describe, it, expect, vi, afterEach } from 'vitest'
 import { readFileSync, mkdtempSync, cpSync, writeFileSync, rmSync } from 'node:fs'
 import { spawnSync } from 'node:child_process'
 import { tmpdir } from 'node:os'
@@ -10,7 +10,8 @@ import { fileURLToPath } from 'node:url'
 
 import { normalize, resolveFlightTiming } from '../src/hooks/useFlights.js'
 import { FRONTEND_TIMEOUTS, isRetryDeferred, retryAfterUntil } from '../src/hooks/timeouts.js'
-import { fetchList, fetchFirst } from '../src/hooks/useTyphoons.js'
+import { fetchList, fetchFirst, buildTyphoonOrigin } from '../src/hooks/useTyphoons.js'
+import { createShipStream, SHIP_CONNECT_TIMEOUT_MS } from '../src/hooks/useShips.js'
 import {
   UPSTREAM, flightsWorstCaseMs, typhoonListWorstCaseMs, typhoonDetailWorstCaseMs,
   satcatWorstCaseMs, tleWorstCaseMs,
@@ -334,6 +335,279 @@ describe('A-10 AIS 客户端错误帧与演示回退（接线守卫）', () => {
     expect(msg).toContain('重新连接')
     expect(ships).toMatch(/catch \(e\) \{[\s\S]{0,260}setError\(COPY\.ship\.degraded\.demo\(COPY\.ship\.degraded\.reasons\.unsupported\)\)[\s\S]{0,80}initDemo\(\)/)
     expect(ships).toMatch(/const markLive = \(\) => \{\s*if \(gotData\) return/)
+  })
+})
+
+// ── 船舶浏览器握手超时：静态守卫 + 假 WebSocket 可执行状态机 ─────────────
+describe('船舶浏览器握手超时（A-10 补充）', () => {
+  const ships = read('src/hooks/useShips.js')
+
+  class FakeWebSocket {
+    static CONNECTING = 0
+    static OPEN = 1
+    static CLOSING = 2
+    static CLOSED = 3
+    static instances = []
+
+    constructor(url) {
+      this.url = url
+      this.readyState = FakeWebSocket.CONNECTING
+      this.closeCalls = 0
+      this.sent = []
+      FakeWebSocket.instances.push(this)
+    }
+
+    close() {
+      this.closeCalls++
+      this.readyState = FakeWebSocket.CLOSED
+    }
+
+    send(data) {
+      this.sent.push(data)
+    }
+  }
+
+  const makeHarness = (WebSocketImpl, connectTimeoutMs = SHIP_CONNECT_TIMEOUT_MS) => {
+    const state = { modes: [], errors: [], demos: 0, viewports: 0 }
+    const shipsRef = { current: new Map() }
+    const pendingStaticRef = { current: new Map() }
+    const wsRef = { current: null }
+    const controller = createShipStream({
+      shipsRef,
+      pendingStaticRef,
+      wsRef,
+      rememberStatic: (mmsi, st) => pendingStaticRef.current.set(mmsi, {
+        ...(pendingStaticRef.current.get(mmsi) || {}), ...st,
+      }),
+      sendViewport: () => { state.viewports++ },
+      initDemo: () => { state.demos++ },
+      setMode: (m) => state.modes.push(m),
+      setError: (e) => state.errors.push(e),
+      WebSocketImpl,
+      connectTimeoutMs,
+    })
+    return {
+      controller, state, shipsRef, pendingStaticRef, wsRef,
+      errors: () => state.errors.filter(Boolean),
+    }
+  }
+
+  const validPosition = (mmsi = 123456789) => JSON.stringify({
+    MessageType: 'PositionReport',
+    Message: { PositionReport: { UserID: mmsi, Latitude: 20, Longitude: 120, Cog: 90, Sog: 12 } },
+    MetaData: { ShipName: 'TEST VESSEL' },
+  })
+
+  afterEach(() => {
+    vi.useRealTimers()
+    FakeWebSocket.instances = []
+  })
+
+  it('握手超时常量集中导出且 sources 登记一致', () => {
+    expect(SHIP_CONNECT_TIMEOUT_MS).toBe(10000)
+    expect(ships).toMatch(/export const SHIP_CONNECT_TIMEOUT_MS = 10000/)
+    const sources = read('src/content/sources.js')
+    expect(sources).toContain('浏览器握手超时')
+    expect(sources).toMatch(/value: 10000[\s\S]{0,120}code: 'SHIP_CONNECT_TIMEOUT_MS = 10000'/)
+    // 接线：connect 创建 socket 后启动 handler 内部的 connectTimer；open/close/refresh/stop 清理
+    expect(ships).toMatch(/ctrl\.connectTimer = setTimeout\(\(\) => \{/)
+    expect(ships).toMatch(/ws\.onopen = \(\) => \{[\s\S]{0,360}?clearTimeout\(ctrl\.connectTimer\)/)
+    expect(ships).toMatch(/ws\.onclose = \(\) => \{[\s\S]{0,360}?clearTimeout\(ctrl\.connectTimer\)/)
+    expect(ships).toMatch(/const refresh = \(\) => \{[\s\S]{0,200}?clearTimeout\(ctrl\.connectTimer\)/)
+    expect(ships).toMatch(/const stop = \(\) => \{[\s\S]{0,260}?clearTimeout\(ctrl\.connectTimer\)/)
+  })
+
+  it('CONNECTING 超过 10s：关闭 socket 并可靠进入重连，不双重递增/schedule，文案不含“30 秒内未收到数据”', () => {
+    vi.useFakeTimers()
+    const h = makeHarness(FakeWebSocket)
+    h.controller.start()
+    expect(FakeWebSocket.instances).toHaveLength(1)
+    const ws1 = FakeWebSocket.instances[0]
+    expect(ws1.url).toBe('wss://geopulse-api.guofeng.me/ais')
+    expect(h.controller.ctrl.connectTimer).not.toBeNull()
+    expect(h.state.modes).toContain('connecting')
+
+    vi.advanceTimersByTime(SHIP_CONNECT_TIMEOUT_MS - 1)
+    expect(ws1.closeCalls).toBe(0)
+    expect(h.errors()).toHaveLength(0)
+
+    vi.advanceTimersByTime(1)
+    expect(ws1.closeCalls).toBe(1)
+    expect(h.controller.ctrl.connectTimer).toBeNull()
+    expect(h.controller.retryRef.current).toBe(1)
+    const errs = h.errors()
+    expect(errs).toHaveLength(1)
+    expect(errs[0]).toContain('AIS 实时流连接中断')
+    expect(errs[0]).toContain('将在 3 秒后重连（第 1 次）')
+    expect(errs[0]).not.toContain('30 秒内未收到数据')
+    expect(h.state.modes).not.toContain('live')
+
+    // 真实 close 事件晚到/重复触发：不产生第二次 retry/error/schedule
+    ws1.readyState = FakeWebSocket.CLOSED
+    ws1.onclose()
+    ws1.onclose()
+    expect(h.controller.retryRef.current).toBe(1)
+    expect(h.errors()).toHaveLength(1)
+
+    vi.advanceTimersByTime(2999)
+    expect(FakeWebSocket.instances).toHaveLength(1)
+    vi.advanceTimersByTime(1)
+    expect(FakeWebSocket.instances).toHaveLength(2)
+    expect(h.state.modes).not.toContain('live')
+  })
+
+  it('onopen 清理握手 timer 且只 arm 30s 无消息 watchdog，不清零重连计数；有效消息才 live 并重置 retry', async () => {
+    vi.useFakeTimers()
+    const h = makeHarness(FakeWebSocket)
+    h.controller.start()
+    const ws1 = FakeWebSocket.instances[0]
+    ws1.readyState = FakeWebSocket.OPEN
+    ws1.onopen()
+    expect(h.controller.ctrl.connectTimer).toBeNull()
+    expect(h.controller.ctrl.msgTimer).not.toBeNull()
+    expect(h.controller.retryRef.current).toBe(0)
+    expect(h.state.modes).not.toContain('live')
+
+    // 握手 timer 已清理：超过 10s 不会关闭 socket
+    vi.advanceTimersByTime(SHIP_CONNECT_TIMEOUT_MS)
+    expect(ws1.closeCalls).toBe(0)
+    // 既有 30s 无消息 watchdog 仍按原时序触发
+    vi.advanceTimersByTime(30000 - SHIP_CONNECT_TIMEOUT_MS)
+    expect(ws1.closeCalls).toBe(1)
+    ws1.readyState = FakeWebSocket.CLOSED
+    ws1.onclose()
+    expect(h.errors()[0]).toContain('30 秒内未收到数据')
+    expect(h.errors()[0]).toContain('第 1 次')
+
+    // 重连后 onopen 不得清零 retry：再次断开应是第 2 次
+    vi.advanceTimersByTime(3000)
+    expect(FakeWebSocket.instances).toHaveLength(2)
+    const ws2 = FakeWebSocket.instances[1]
+    ws2.readyState = FakeWebSocket.OPEN
+    ws2.onopen()
+    expect(h.controller.retryRef.current).toBe(1)
+    ws2.readyState = FakeWebSocket.CLOSED
+    ws2.onclose()
+    expect(h.errors().at(-1)).toContain('第 2 次')
+
+    // 无效帧不 markLive/不重置 retry；有效位置消息才 live
+    vi.advanceTimersByTime(4500)
+    const ws3 = FakeWebSocket.instances[2]
+    ws3.readyState = FakeWebSocket.OPEN
+    ws3.onopen()
+    await ws3.onmessage({ data: JSON.stringify({ error: 'upstream error' }) })
+    expect(h.state.modes).not.toContain('live')
+    expect(h.controller.retryRef.current).toBe(2)
+    await ws3.onmessage({ data: validPosition() })
+    expect(h.state.modes.filter((m) => m === 'live')).toHaveLength(1)
+    expect(h.controller.retryRef.current).toBe(0)
+    expect(h.shipsRef.current.size).toBe(1)
+    ws3.readyState = FakeWebSocket.CLOSED
+    ws3.onclose()
+    expect(h.errors().at(-1)).toContain('第 1 次')
+  })
+
+  it('手动 refresh 清理握手 timer 并重连；旧 socket 迟到事件不影响新连接/新 timer', async () => {
+    vi.useFakeTimers()
+    const h = makeHarness(FakeWebSocket)
+    h.controller.start()
+    const ws1 = FakeWebSocket.instances[0]
+    h.controller.refresh()
+    expect(h.controller.ctrl.connectTimer).toBeNull()
+    expect(ws1.closeCalls).toBe(1)
+    expect(h.controller.retryRef.current).toBe(1)
+    expect(h.errors()[0]).toContain('第 1 次')
+
+    vi.advanceTimersByTime(3000)
+    expect(FakeWebSocket.instances).toHaveLength(2)
+    const ws2 = FakeWebSocket.instances[1]
+    const timer2 = h.controller.ctrl.connectTimer
+    expect(timer2).not.toBeNull()
+
+    // 旧 socket 迟到的 open/close/有效消息都应被忽略
+    ws1.readyState = FakeWebSocket.OPEN
+    ws1.onopen()
+    ws1.readyState = FakeWebSocket.CLOSED
+    ws1.onclose()
+    await ws1.onmessage({ data: validPosition(999) })
+    expect(h.controller.ctrl.ws).toBe(ws2)
+    expect(h.controller.ctrl.connectTimer).toBe(timer2)
+    expect(h.controller.ctrl.msgTimer).toBeNull()
+    expect(h.controller.retryRef.current).toBe(1)
+    expect(h.state.modes).not.toContain('live')
+    expect(h.shipsRef.current.size).toBe(0)
+
+    // 新 timer 仍按 ws2 创建后的 10s 触发
+    vi.advanceTimersByTime(SHIP_CONNECT_TIMEOUT_MS - 1)
+    expect(ws2.closeCalls).toBe(0)
+    vi.advanceTimersByTime(1)
+    expect(ws2.closeCalls).toBe(1)
+    expect(h.controller.retryRef.current).toBe(2)
+  })
+
+  it('卸载/StrictMode cleanup 清理握手 timer；旧 controller 的 socket 迟到事件不影响新连接', async () => {
+    vi.useFakeTimers()
+    const h1 = makeHarness(FakeWebSocket)
+    h1.controller.start()
+    const ws1 = FakeWebSocket.instances[0]
+    expect(h1.controller.ctrl.connectTimer).not.toBeNull()
+    h1.controller.stop()
+    expect(h1.controller.ctrl.connectTimer).toBeNull()
+    expect(ws1.closeCalls).toBe(1)
+
+    const h2 = makeHarness(FakeWebSocket)
+    h2.controller.start()
+    const ws2 = FakeWebSocket.instances[1]
+    const timer2 = h2.controller.ctrl.connectTimer
+    expect(timer2).not.toBeNull()
+
+    ws1.readyState = FakeWebSocket.OPEN
+    ws1.onopen()
+    ws1.readyState = FakeWebSocket.CLOSED
+    ws1.onclose()
+    await ws1.onmessage({ data: validPosition() })
+    expect(h2.controller.ctrl.ws).toBe(ws2)
+    expect(h2.controller.ctrl.connectTimer).toBe(timer2)
+    expect(h2.controller.ctrl.msgTimer).toBeNull()
+    expect(h2.controller.retryRef.current).toBe(0)
+    expect(h2.state.modes).not.toContain('live')
+    expect(h1.controller.retryRef.current).toBe(0)
+    expect(h1.errors()).toHaveLength(0)
+
+    vi.advanceTimersByTime(SHIP_CONNECT_TIMEOUT_MS)
+    expect(ws1.closeCalls).toBe(1)
+    expect(ws2.closeCalls).toBe(1)
+    expect(h2.controller.retryRef.current).toBe(1)
+  })
+
+  it('连续失败超过 SHIP_RETRY_LIMIT 仍切演示数据，退避序列未被握手超时破坏', () => {
+    vi.useFakeTimers()
+    const h = makeHarness(FakeWebSocket)
+    h.controller.start()
+    const delays = []
+    for (let attempt = 1; attempt <= 7; attempt++) {
+      const ws = FakeWebSocket.instances.at(-1)
+      ws.readyState = FakeWebSocket.OPEN
+      ws.onopen()
+      ws.readyState = FakeWebSocket.CLOSED
+      ws.onclose()
+      if (attempt <= 6) {
+        expect(h.controller.retryRef.current).toBe(attempt)
+        const err = h.errors().at(-1)
+        expect(err).toContain(`第 ${attempt} 次`)
+        const m = err.match(/将在 (\d+) 秒后重连/)
+        expect(m).toBeTruthy()
+        delays.push(Number(m[1]))
+        vi.advanceTimersByTime(shipRetryDelayMs(attempt))
+        expect(FakeWebSocket.instances).toHaveLength(attempt + 1)
+      } else {
+        expect(h.controller.retryRef.current).toBe(7)
+        expect(h.state.demos).toBe(1)
+        expect(h.errors().at(-1)).toContain('连续多次重连失败')
+        expect(h.controller.ctrl.retryTimer).toBeNull()
+      }
+    }
+    expect(delays).toEqual([3, 5, 7, 10, 15, 23])
   })
 })
 
@@ -1103,6 +1377,84 @@ describe('A-38 响应头解析与文案消费', () => {
     const recovered = await loader.load()
     expect(workerCalls()).toBe(3)
     expect(recovered.retryAfterS).toBe(1800)
+  })
+})
+
+// ── 台风当年列表核实标记：无活跃台风 vs 往年回退 ──────────────────────────
+describe('台风 currentYearOk / noActive 口径', () => {
+  const yearOf = (url) => (url.includes('year=')
+    ? Number(url.split('year=')[1])
+    : Number((url.match(/(\d{4})\.json/) || [])[1]))
+  const jsonRes = (data) => ({ ok: true, headers: { get: () => null }, json: async () => data })
+
+  it('当年成功返回全部已停编（非空）→ meta.currentYearOk=true，origin 正确且保留 year/来源', async () => {
+    const cur = new Date().getFullYear()
+    const fetchStub = vi.fn(async (url) => jsonRes(
+      yearOf(url) === cur ? [{ tfbh: `${cur}31`, name: '已停编台风', is_current: 0 }] : [],
+    ))
+    vi.stubGlobal('fetch', fetchStub)
+    try {
+      const meta = {}
+      const list = await fetchList(null, meta)
+      expect(list).toHaveLength(1)
+      expect(meta.currentYearOk).toBe(true)
+      expect(meta.year).toBe(cur)
+      expect(meta.via).toBe('direct')
+      const origin = buildTyphoonOrigin(meta, {})
+      expect(origin.currentYearOk).toBe(true)
+      expect(origin.year).toBe(cur)
+      expect(origin.via).toBe('direct')
+      expect(fetchStub.mock.calls.length).toBe(1)
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('当年成功但空数组、回退上一年成功 → meta.currentYearOk=true，meta.year 仍为上一年', async () => {
+    const cur = new Date().getFullYear()
+    vi.stubGlobal('fetch', vi.fn(async (url) => jsonRes(
+      yearOf(url) === cur ? [] : [{ tfbh: `${cur - 1}31`, name: '旧台风', is_current: 0 }],
+    )))
+    try {
+      const meta = {}
+      const list = await fetchList(null, meta)
+      expect(list).toHaveLength(1)
+      expect(meta.currentYearOk).toBe(true)
+      expect(meta.year).toBe(cur - 1)
+      const origin = buildTyphoonOrigin(meta, {})
+      expect(origin.currentYearOk).toBe(true)
+      expect(origin.year).toBe(cur - 1)
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('当年请求抛错、仅回退上一年成功 → meta.currentYearOk=false（origin 同步 false）', async () => {
+    const cur = new Date().getFullYear()
+    vi.stubGlobal('fetch', vi.fn(async (url) => {
+      if (yearOf(url) === cur) throw new Error('network down')
+      return jsonRes([{ tfbh: `${cur - 1}31`, name: '旧台风', is_current: 0 }])
+    }))
+    try {
+      const meta = {}
+      const list = await fetchList(null, meta)
+      expect(list).toHaveLength(1)
+      expect(meta.currentYearOk).toBe(false)
+      expect(meta.year).toBe(cur - 1)
+      const origin = buildTyphoonOrigin(meta, {})
+      expect(origin.currentYearOk).toBe(false)
+      expect(origin.year).toBe(cur - 1)
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('App 的 typhoon status 与 TyphoonPanel 兜底 statusCopy 都传 noActive（由 origin.currentYearOk === true 推导）', () => {
+    expect(appSrc).toMatch(/typhoon: statusCopy[\s\S]{0,520}?noActive:\s*ty\.origin\?\.currentYearOk === true/)
+    expect(appSrc).toMatch(/<TyphoonPanel[\s\S]{0,600}?noActive=\{ty\.origin\?\.currentYearOk === true\}/)
+    const panelSrc = read('src/components/TyphoonPanel.jsx')
+    expect(panelSrc).toMatch(/const effectiveNoActive[\s\S]{0,320}?origin\.currentYearOk === true/)
+    expect(panelSrc).toMatch(/statusCopy\([\s\S]{0,620}?noActive:\s*effectiveNoActive/)
   })
 })
 

@@ -22,15 +22,20 @@ export async function fetchList(signal, meta = null) {
   const y = new Date().getFullYear()
   let lastErr
   let retryAfterS = null
+  // 当年列表是否成功取得(即使是空数组):只有核实过当年列表,UI 才能断言“当前无活跃台风”;
+  // 当年请求失败/抛错、只回退到上一年度成功时必须保持 false。
+  let currentYearOk = false
   for (const year of [y, y - 1]) {
     try {
       const yearMeta = meta ? {} : null
       const list = await fetchFirst(listUrls(year), signal, FRONTEND_TIMEOUTS.typhoonList, yearMeta)
-      const all = (Array.isArray(list) ? list : []).filter((t) => t.tfbh || t.ident)
+      const isArray = Array.isArray(list)
+      const all = (isArray ? list : []).filter((t) => t.tfbh || t.ident)
+      if (year === y && isArray) currentYearOk = true
       if (all.length) {
         // X-Source(primary/fallback)与 X-Cache 随成功年份一起交给 UI,
         // 让“回退到上一年度”这件事在来源说明里可观察。
-        if (meta && yearMeta) Object.assign(meta, yearMeta, { year })
+        if (meta && yearMeta) Object.assign(meta, yearMeta, { year, currentYearOk })
         return all
       }
     } catch (e) {
@@ -54,6 +59,20 @@ const detailUrls = (id) => [
   `${DIRECT}/${id}.json`,
   `${API}/typhoon/detail?id=${id}`,
 ]
+
+// 列表成功来源优先(direct/worker+primary/fallback);详情头只补充缓存信号
+export function buildTyphoonOrigin(listMeta = {}, detailMeta = {}) {
+  return {
+    via: listMeta.via || detailMeta.via || null,
+    source: listMeta.source ?? detailMeta.source ?? null,
+    cache: listMeta.cache ?? detailMeta.cache ?? null,
+    stale: Boolean(listMeta.stale || detailMeta.stale),
+    staleAgeMs: listMeta.staleAgeMs ?? detailMeta.staleAgeMs ?? null,
+    year: listMeta.year ?? null,
+    // 仅当当年列表请求成功返回数组(含空数组)时为 true;往年回退/当年请求失败为 false
+    currentYearOk: listMeta.currentYearOk === true,
+  }
+}
 
 const AGENCY_MAP = {
   中国: 'CMA', 中央气象台: 'CMA',
@@ -287,15 +306,8 @@ export function useTyphoons(enabled = true) {
         throw err
       }
       const detailMeta = detailResults.map((r) => r.meta).find((m) => m && (m.via || m.source || m.cache)) || {}
-      // 列表成功来源优先(direct/worker+primary/fallback);详情头只补充缓存信号
-      const origin = {
-        via: listMeta.via || detailMeta.via || null,
-        source: listMeta.source ?? detailMeta.source ?? null,
-        cache: listMeta.cache ?? detailMeta.cache ?? null,
-        stale: Boolean(listMeta.stale || detailMeta.stale),
-        staleAgeMs: listMeta.staleAgeMs ?? detailMeta.staleAgeMs ?? null,
-        year: listMeta.year ?? null,
-      }
+      const origin = buildTyphoonOrigin(listMeta, detailMeta)
+
       const normalizedRetry = applyRetryAfter(retryAfterS)
       setState({
         typhoons, source: current.length ? 'live' : 'history', error: null,
